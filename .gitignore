@@ -1,0 +1,39 @@
+# Python & OS
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+
+# PHI, Audio, Transcripts & Manifests (keep strictly local / encrypted AWS S3)
+*.m4a
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.mp4
+*.docx
+*.txt
+!requirements.txt
+*.csv
+*.jsonl
+*.parquet
+*.arrow
+
+# Data, Output & Model Folders
+Applebaum/
+nov_2026/
+*_paired_files/
+*_raw_audio/
+*_raw_docx/
+*_raw_transcripts/
+*_split_audio/
+*_split_transcripts/
+dataset/
+dataset_smoke/
+dataset_arrow/
+adapters/
+checkpoints/
+runs/
+merged/
+ct2/

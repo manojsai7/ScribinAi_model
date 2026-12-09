@@ -1,0 +1,10 @@
+python-docx
+torch==2.8.0
+torchaudio==2.8.0
+silero-vad==6.3
+soundfile==0.14.0
+pandas
+numpy
+datasets[audio]
+faster-whisper
+av

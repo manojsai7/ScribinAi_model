@@ -15,6 +15,7 @@ Thumbs.db
 *.docx
 *.txt
 !requirements.txt
+!requirements_gpu.txt
 *.csv
 *.jsonl
 *.parquet
@@ -23,6 +24,8 @@ Thumbs.db
 # Data, Output & Model Folders
 Applebaum/
 nov_2026/
+NOV_2026_Scribin_Model_Raw_files/
+raw_archive/
 *_paired_files/
 *_raw_audio/
 *_raw_docx/
@@ -32,8 +35,13 @@ nov_2026/
 dataset/
 dataset_smoke/
 dataset_arrow/
+models/
+outputs/
+qc_out/
+splits/
 adapters/
 checkpoints/
 runs/
 merged/
 ct2/
+quarantine_manifest.json

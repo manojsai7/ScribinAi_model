@@ -1,44 +1,54 @@
-# ScribinAI Medical ASR Pipeline (`B:\scribinAi_model`)
+# ScribinAI Medical ASR Pipeline (`B:\ScribinAi_model`)
 
-Organized, secure, low-RAM Step 1 data preparation workspace for per-doctor medical dictations (`<doctor>_<month>_<year>` prefix convention).
-Original source archives (`Applebaum/` and `nov_2026/`) remain completely untouched.
+Organized, HIPAA-conscious, S3-ready data preparation and QC workspace for per-doctor Whisper LoRA fine-tuning (Strategy B).
 
-## Directory Structure (`Applebaum_nov_2026` — Doctor 1)
+> **Data Safety:** All PHI audio, `.docx`, `.txt`, `.csv`, `dataset/`, `models/`, `outputs/`, and `raw_archive/` directories are strictly excluded via `.gitignore`. Only Python scripts, requirements, and documentation belong in Git.
+
+## Local & S3-Mirrored Layout
 
 ```text
-B:\scribinAi_model\
-├── Applebaum\                              # Source archive (read-only): DC-*.docx files
-├── nov_2026\                               # Source archive (read-only): *.m4a files + documents/*.docx
-├── Applebaum_nov_2026_paired_files\        # Objective 1+2 view: <file_id>.m4a, .docx, .txt adjacent by ID
-├── Applebaum_nov_2026_raw_audio\           # Matched raw .m4a recordings (sorted chronologically by ID)
-├── Applebaum_nov_2026_raw_docx\            # Matched .docx transcripts (exact matching IDs)
-├── Applebaum_nov_2026_raw_transcripts\     # Objective 2: Verbatim UTF-8 .txt transcripts converted from .docx
-├── Applebaum_nov_2026_split_audio\         # Objective 3: Whisper-compatible 16 kHz mono PCM_16 .wav clips (<= 28 s)
-├── Applebaum_nov_2026_split_transcripts\   # Objective 3: Matching split .txt files (clean, no filler words)
-├── Applebaum_nov_2026_raw_transcripts.csv  # Master index of paired recordings + durations + provenance
-├── Applebaum_nov_2026_unmatched_report.csv # Audit log of unmatched files (not silently dropped)
-├── Applebaum_nov_2026_manifest.csv         # Objective 3: 1-to-1 mapped CSV (audio_file, transcript_file, transcription, duration, source_file)
-├── Applebaum_nov_2026_skipped.csv          # Audit log of dropped clips & reasons
-├── organize_and_convert.py                 # Objective 1 & 2 script (exact ID pairing + python-docx -> verbatim .txt)
-├── split_dataset.py                        # Objective 3 script (Silero VAD + faster-whisper anchor splitter)
-├── verify_manifest.py                      # Gate check verifying split audio, split transcripts, and manifest CSV
-├── build_manifest.py                       # Helper to rebuild <prefix>_raw_transcripts.csv
-├── requirements.txt                        # Pinned Python dependencies
-└── .venv\                                  # Isolated Python virtual environment
+B:\ScribinAi_model\
+├── dataset\                                  -> Upload to s3://<bucket>/dataset/
+│   └── DC-22248\nov_2026\                    # Doctor 1 (DA) — pure Hugging Face AudioFolder
+│       ├── train\                            # 479 clips (2.30 hrs, 102 recordings) + metadata.csv
+│       ├── validation\                       # 59 clips  (0.29 hrs, 11 recordings)  + metadata.csv
+│       └── test\                             # 59 clips  (0.29 hrs, 12 recordings, held out) + metadata.csv
+├── models\                                   -> Upload to s3://<bucket>/models/
+│   ├── adapters\DC-22248\                    # Per-doctor LoRA adapter weights
+│   └── merged\DC-22248\                      # Merged / CTranslate2 inference models
+├── outputs\                                  -> Upload to s3://<bucket>/outputs/
+│   ├── qc\DC-22248\nov_2026\                 # dataset_manifest.csv, qc_metrics.csv, flagged.csv, rejected.csv
+│   ├── evaluations\                          # Baseline vs tuned WER/CER/header accuracy reports
+│   └── logs\                                 # SageMaker / EC2 training logs
+├── raw_archive\                              # Local cold archive (optional encrypted S3 backup)
+│   ├── client_original\                      # Untouched source downloads (Applebaum/, nov_2026/)
+│   └── DC-22248_nov_2026\                    # Matched raw .m4a + verbatim .txt + raw_transcripts.csv
+├── organize_and_convert.py                   # ID pairing + python-docx -> verbatim .txt
+├── build_manifest.py                         # Rebuild raw_transcripts.csv from raw_audio/ + raw_transcripts/
+├── split_dataset.py                          # Silero VAD + faster-whisper anchor splitter (<= 28s, 16 kHz)
+├── verify_manifest.py                        # Gate check for flat split_audio/ + manifest.csv
+├── verify_dataset.py                         # Gate check for S3 AudioFolder train/validation/test splits
+├── qc_dataset.py                             # Dataset QC pipeline (metrics, flags, quarantine, text cleanup)
+├── restore.py                                # Restore quarantined pairs from qc_out/quarantine_manifest.json
+├── test_qc_dataset.py                        # Unit tests for QC helpers
+├── requirements.txt                          # Pinned Python dependencies
+└── .venv\                                    # Isolated Python virtual environment
 ```
 
-## Runbook
+## Verification & S3 Upload
 
 ```powershell
-cd B:\scribinAi_model
+cd B:\ScribinAi_model
 .\.venv\Scripts\Activate.ps1
 
-# 1. Organize exact ID matches + convert .docx -> verbatim .txt
-python organize_and_convert.py --prefix Applebaum_nov_2026
+# 1. Verify S3 AudioFolder splits (1-to-1 WAV/CSV, 16 kHz mono PCM_16, zero source leakage)
+python verify_dataset.py --dataset-dir dataset/DC-22248/nov_2026
 
-# 2. Split audio <= 28s & transcripts cleanly + build filler-free manifest CSV
-python split_dataset.py --prefix Applebaum_nov_2026
+# 2. Run QC unit tests
+python -m unittest test_qc_dataset.py -v
 
-# 3. Verify 1-to-1 mapping, 16 kHz mono WAV format, and clean text
-python verify_manifest.py --prefix Applebaum_nov_2026
+# 3. Upload S3-ready folders using a dedicated AWS profile (never touching default)
+aws s3 sync .\dataset s3://<your-bucket>/dataset --profile scribinai
+aws s3 sync .\models  s3://<your-bucket>/models  --profile scribinai
+aws s3 sync .\outputs s3://<your-bucket>/outputs --profile scribinai
 ```

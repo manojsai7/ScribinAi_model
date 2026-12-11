@@ -189,6 +189,7 @@ class SpeechSeq2SeqCollator:
     decoder_start_token_id: int
     expected_mel_bins: int = 128
     max_target_positions: int = 448
+    input_dtype: Optional[Any] = None
 
     def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, Any]:
         batch = self.processor.feature_extractor(
@@ -198,6 +199,8 @@ class SpeechSeq2SeqCollator:
             raise ValueError(
                 f"Expected {self.expected_mel_bins} Mel bins, got {batch['input_features'].shape[1]}"
             )
+        if self.input_dtype is not None:
+            batch["input_features"] = batch["input_features"].to(dtype=self.input_dtype)
         lab = self.processor.tokenizer.pad([{"input_ids": f["labels"]} for f in features], return_tensors="pt")
         labels = lab["input_ids"].masked_fill(lab["attention_mask"].ne(1), -100)
         if labels.shape[1] > 0 and (labels[:, 0] == self.decoder_start_token_id).all().item():
@@ -357,6 +360,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         decoder_start_token_id=base.config.decoder_start_token_id,
         expected_mel_bins=expected_mel_bins,
         max_target_positions=max_target_positions,
+        input_dtype=dtype,
     )
 
     strategy = "steps" if args.dry_run else "epoch"

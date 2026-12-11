@@ -96,6 +96,10 @@ def test_collator_masks_only_padding_strips_bos_and_checks_mels_and_448():
     assert out["labels"][0].tolist() == [10, 20, 50257]
     assert out["labels"][1].tolist() == [10, 50257, -100]
 
+    coll_bf16 = T.SpeechSeq2SeqCollator(proc, decoder_start_token_id=50258, expected_mel_bins=128, input_dtype=torch.bfloat16)
+    out_bf16 = coll_bf16([{"audio": np.zeros(1600, np.float32), "labels": [50258, 10, 50257]}])
+    assert out_bf16["input_features"].dtype == torch.bfloat16
+
     # Reject wrong Mel bins (e.g. 80 vs 128)
     coll_bad = T.SpeechSeq2SeqCollator(FakeProc(n_mels=80), decoder_start_token_id=50258, expected_mel_bins=128)
     with pytest.raises(ValueError, match="Mel bins"):

@@ -1,0 +1,366 @@
+"""
+infer.py: Unified local/cloud inference engine for ScribinAI fine-tuned Whisper models.
+
+Supports 3 model layouts automatically (priority order for speed & low RAM):
+  1. models/ct2/<doctor_id>/      (CTranslate2 faster-whisper INT8/FP16 — fastest on CPU & GPU)
+  2. models/merged/<doctor_id>/   (Merged Hugging Face Whisper checkpoint)
+  3. models/adapters/<doctor_id>/ (Base Whisper + PEFT LoRA adapter — Strategy B)
+
+Handles full-length recordings (>30s) via Silero VAD speech-pause chunking, locks
+language="en" & task="transcribe", and applies Layer-2 deterministic post-processing.
+
+Usage:
+    python infer.py --audio path/to/recording.m4a --doctor DC-22248
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import soundfile as sf
+
+from eval_metrics import split_header
+from postprocess import clean_ws, postprocess_prediction
+
+SR = 16000
+MAX_DIRECT_SEC = 28.0
+TARGET_CHUNK_SEC = 24.0
+PAD_SEC = 0.12
+DEFAULT_BASE_MODEL = "openai/whisper-large-v3-turbo"
+
+
+def decode_audio_16k(audio_path: str | Path) -> np.ndarray:
+    """Decode .wav, .m4a, .mp3, .webm, .ogg, .flac into 16 kHz mono float32 numpy array."""
+    path = Path(audio_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Audio file not found: {path}")
+
+    if path.suffix.lower() == ".wav":
+        try:
+            info = sf.info(str(path))
+            if info.samplerate == SR and info.channels == 1:
+                arr, _ = sf.read(str(path), dtype="float32")
+                return arr
+        except Exception:
+            pass
+
+    cmd = [
+        "ffmpeg", "-nostdin", "-threads", "1", "-i", str(path),
+        "-f", "f32le", "-ac", "1", "-acodec", "pcm_f32le", "-ar", str(SR),
+        "-loglevel", "error", "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"ffmpeg failed decoding {path.name}: {err or 'unknown error'}")
+    audio = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    if audio.size == 0:
+        raise ValueError(f"Decoded audio is empty: {path.name}")
+    return audio
+
+
+def vad_chunk_audio(
+    audio: np.ndarray,
+    vad_model: Any = None,
+    max_chunk_sec: float = TARGET_CHUNK_SEC,
+    max_direct_sec: float = MAX_DIRECT_SEC,
+    pad_sec: float = PAD_SEC,
+) -> List[Tuple[float, float]]:
+    """Split >28s audio at natural Silero VAD speech pauses so every chunk is <=28s."""
+    total_sec = len(audio) / SR
+    if total_sec <= max_direct_sec:
+        return [(0.0, total_sec)]
+
+    if vad_model is None:
+        from silero_vad import load_silero_vad
+        vad_model = load_silero_vad()
+
+    from silero_vad import get_speech_timestamps
+    import torch
+
+    speech_ts = get_speech_timestamps(
+        torch.from_numpy(audio),
+        vad_model,
+        sampling_rate=SR,
+        min_silence_duration_ms=350,
+        speech_pad_ms=80,
+    )
+    if not speech_ts:
+        # Fallback fixed 24s windows if VAD detects no speech segments
+        chunks = []
+        t = 0.0
+        while t < total_sec:
+            end = min(total_sec, t + max_chunk_sec)
+            chunks.append((t, end))
+            t = end
+        return chunks
+
+    spans = [(s["start"] / SR, s["end"] / SR) for s in speech_ts]
+    grouped: List[Tuple[float, float]] = []
+    cur_s, cur_e = spans[0]
+
+    for s, e in spans[1:]:
+        if (e - cur_s) <= max_chunk_sec:
+            cur_e = e
+        else:
+            grouped.append((cur_s, cur_e))
+            cur_s, cur_e = s, e
+    grouped.append((cur_s, cur_e))
+
+    # Split any single oversized continuous speech segment > max_direct_sec
+    final_chunks: List[Tuple[float, float]] = []
+    for s, e in grouped:
+        if (e - s) <= max_direct_sec:
+            final_chunks.append((max(0.0, s - pad_sec), min(total_sec, e + pad_sec)))
+        else:
+            t = s
+            while t < e:
+                nxt = min(e, t + max_chunk_sec)
+                final_chunks.append((max(0.0, t - pad_sec), min(total_sec, nxt + pad_sec)))
+                t = nxt
+    return final_chunks
+
+
+def discover_doctors(models_root: str | Path = "models") -> List[Dict[str, Any]]:
+    """List available fine-tuned doctor IDs and their available backends under models/."""
+    root = Path(models_root)
+    by_doc: Dict[str, Dict[str, Any]] = {}
+
+    for kind, marker in (("ct2", "model.bin"), ("merged", "config.json"), ("adapters", "adapter_config.json")):
+        sub = root / kind
+        if not sub.is_dir():
+            continue
+        for entry in sorted(sub.iterdir()):
+            if entry.is_dir() and (entry / marker).is_file():
+                rec = by_doc.setdefault(entry.name, {"doctor_id": entry.name, "backends": []})
+                rec["backends"].append(kind)
+
+    return [by_doc[k] for k in sorted(by_doc)]
+
+
+def resolve_model_source(
+    doctor_id: str,
+    models_root: str | Path = "models",
+    allow_base_fallback: bool = False,
+    base_model_id: str = DEFAULT_BASE_MODEL,
+) -> Tuple[str, str]:
+    """Return (backend_type, path_or_model_id) for doctor_id."""
+    root = Path(models_root)
+    ct2_dir = root / "ct2" / doctor_id
+    if (ct2_dir / "model.bin").is_file():
+        return "ct2", str(ct2_dir)
+
+    merged_dir = root / "merged" / doctor_id
+    if (merged_dir / "config.json").is_file():
+        return "hf_merged", str(merged_dir)
+
+    adapter_dir = root / "adapters" / doctor_id
+    if (adapter_dir / "adapter_config.json").is_file():
+        return "hf_adapter", str(adapter_dir)
+
+    if allow_base_fallback:
+        return "ct2_base", "Systran/faster-whisper-large-v3-turbo"
+
+    raise FileNotFoundError(
+        f"No fine-tuned model found locally for '{doctor_id}' under '{root}/'. "
+        f"Download from S3 first (e.g. aws s3 sync s3://scribinai-dataset-us/models/adapters/{doctor_id} "
+        f"models/adapters/{doctor_id}) or enable base fallback for UI testing."
+    )
+
+
+@dataclass
+class _LoadedBackend:
+    backend: str
+    source: str
+    device: str
+    compute_type: str
+    model: Any
+    processor: Any = None
+
+
+class TranscriberEngine:
+    """Lazy-loading, RAM-conscious inference engine caching one active model + Silero VAD."""
+
+    def __init__(self, models_root: str | Path = "models", base_model_id: str = DEFAULT_BASE_MODEL):
+        self.models_root = Path(models_root)
+        self.base_model_id = base_model_id
+        self._cache: Dict[Tuple[str, bool], _LoadedBackend] = {}
+        self._vad_model: Any = None
+
+    def _get_vad(self):
+        if self._vad_model is None:
+            from silero_vad import load_silero_vad
+            self._vad_model = load_silero_vad()
+        return self._vad_model
+
+    def _load_backend(self, doctor_id: str, allow_base_fallback: bool) -> _LoadedBackend:
+        backend, source = resolve_model_source(
+            doctor_id, self.models_root, allow_base_fallback=allow_base_fallback, base_model_id=self.base_model_id
+        )
+        key = (backend, source)
+        if key in self._cache:
+            return self._cache[key]
+
+        # Keep at most 1 model loaded in memory on 14 GB laptop RAM
+        self._cache.clear()
+        import torch
+
+        has_cuda = torch.cuda.is_available()
+        device = "cuda" if has_cuda else "cpu"
+
+        if backend in ("ct2", "ct2_base"):
+            from faster_whisper import WhisperModel
+            compute_type = "float16" if has_cuda else "int8"
+            fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
+            loaded = _LoadedBackend(backend, source, device, compute_type, fw_model)
+        else:
+            from transformers import WhisperForConditionalGeneration, WhisperProcessor
+            dtype = torch.bfloat16 if (has_cuda and torch.cuda.is_bf16_supported()) else (
+                torch.float16 if has_cuda else torch.float32
+            )
+            compute_type = str(dtype).replace("torch.", "")
+            if backend == "hf_merged":
+                processor = WhisperProcessor.from_pretrained(source, language="en", task="transcribe")
+                hf_model = WhisperForConditionalGeneration.from_pretrained(source, torch_dtype=dtype)
+            else:
+                from peft import PeftModel
+                base_id = self.base_model_id
+                cfg_path = Path(source) / "adapter_config.json"
+                if cfg_path.is_file():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    base_id = cfg.get("base_model_name_or_path", base_id)
+                processor = WhisperProcessor.from_pretrained(base_id, language="en", task="transcribe")
+                base = WhisperForConditionalGeneration.from_pretrained(base_id, torch_dtype=dtype)
+                hf_model = PeftModel.from_pretrained(base, source).merge_and_unload()
+
+            hf_model.config.forced_decoder_ids = None
+            hf_model.generation_config.forced_decoder_ids = None
+            hf_model.generation_config.language = "en"
+            hf_model.generation_config.task = "transcribe"
+            hf_model.to(device).eval()
+            loaded = _LoadedBackend(backend, source, device, compute_type, hf_model, processor)
+
+        self._cache[key] = loaded
+        return loaded
+
+    def _transcribe_chunk(
+        self, loaded: _LoadedBackend, chunk_audio: np.ndarray, initial_prompt: str = ""
+    ) -> str:
+        if loaded.backend in ("ct2", "ct2_base"):
+            kw: Dict[str, Any] = {"language": "en", "task": "transcribe", "beam_size": 1, "vad_filter": False}
+            if initial_prompt.strip():
+                kw["initial_prompt"] = initial_prompt.strip()
+            segs, _ = loaded.model.transcribe(chunk_audio, **kw)
+            return clean_ws(" ".join(s.text for s in segs))
+
+        import torch
+        dtype = next(loaded.model.parameters()).dtype
+        feats = loaded.processor.feature_extractor(chunk_audio, sampling_rate=SR, return_tensors="pt").input_features
+        feats = feats.to(device=loaded.device, dtype=dtype)
+        gen_kw: Dict[str, Any] = {
+            "input_features": feats,
+            "max_new_tokens": 225,
+            "language": "en",
+            "task": "transcribe",
+        }
+        if initial_prompt.strip():
+            raw_pids = loaded.processor.get_prompt_ids(initial_prompt.strip(), return_tensors="pt")
+            gen_kw["prompt_ids"] = torch.as_tensor(raw_pids, dtype=torch.long, device=loaded.device).reshape(-1)
+        with torch.inference_mode():
+            pred_ids = loaded.model.generate(**gen_kw)
+        return clean_ws(loaded.processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)[0])
+
+    def transcribe_file(
+        self,
+        audio_path: str | Path,
+        doctor_id: str = "DC-22248",
+        initial_prompt: str = "",
+        apply_postprocess: bool = True,
+        rewrite_commands: bool = True,
+        normalize_dates: bool = True,
+        allow_base_fallback: bool = False,
+    ) -> Dict[str, Any]:
+        t0 = time.time()
+        audio = decode_audio_16k(audio_path)
+        audio_dur = round(len(audio) / SR, 2)
+        vad_model = None if audio_dur <= MAX_DIRECT_SEC else self._get_vad()
+        chunks = vad_chunk_audio(audio, vad_model=vad_model)
+
+        loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
+        segments = []
+        for idx, (s_sec, e_sec) in enumerate(chunks):
+            clip = audio[int(s_sec * SR) : int(e_sec * SR)]
+            if len(clip) < int(0.3 * SR):
+                continue
+            raw_seg = self._transcribe_chunk(loaded, clip, initial_prompt=initial_prompt)
+            clean_seg = (
+                postprocess_prediction(raw_seg, rewrite_commands=rewrite_commands, normalize_dates=normalize_dates)
+                if apply_postprocess
+                else raw_seg
+            )
+            segments.append({
+                "index": idx,
+                "start_sec": round(s_sec, 2),
+                "end_sec": round(e_sec, 2),
+                "raw": raw_seg,
+                "clean": clean_seg,
+            })
+
+        raw_text = clean_ws(" ".join(seg["raw"] for seg in segments if seg["raw"]))
+        clean_text = clean_ws(" ".join(seg["clean"] for seg in segments if seg["clean"]))
+        hdr = split_header(clean_text if apply_postprocess else raw_text)
+        elapsed = round(time.time() - t0, 2)
+        rtf = round(elapsed / audio_dur, 3) if audio_dur > 0 else 0.0
+
+        return {
+            "doctor_id": doctor_id,
+            "backend": loaded.backend,
+            "model_source": loaded.source,
+            "device": loaded.device,
+            "compute_type": loaded.compute_type,
+            "audio_duration_sec": audio_dur,
+            "processing_sec": elapsed,
+            "realtime_factor": rtf,
+            "num_chunks": len(segments),
+            "raw_text": raw_text,
+            "clean_text": clean_text,
+            "header": {
+                "found": hdr.found,
+                "patient_name": hdr.name,
+                "visit_date": hdr.date_raw or hdr.date,
+                "visit_tag": hdr.tag,
+            },
+            "body_text": hdr.body if hdr.found else clean_text,
+            "segments": segments,
+        }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Transcribe clinical audio using fine-tuned doctor model.")
+    ap.add_argument("--audio", required=True, help="Path to audio file (.m4a, .wav, .mp3, .webm)")
+    ap.add_argument("--doctor", default="DC-22248", help="Doctor ID")
+    ap.add_argument("--models-root", default="models")
+    ap.add_argument("--initial-prompt", default="", help="Optional Whisper prompt (empty default for LoRA)")
+    ap.add_argument("--allow-base-fallback", action="store_true", help="Fallback to base turbo if local adapter missing")
+    args = ap.parse_args()
+
+    engine = TranscriberEngine(models_root=args.models_root)
+    result = engine.transcribe_file(
+        args.audio,
+        doctor_id=args.doctor,
+        initial_prompt=args.initial_prompt,
+        allow_base_fallback=args.allow_base_fallback,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

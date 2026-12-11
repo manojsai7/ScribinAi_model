@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScribinAI — Medical Dictation ASR</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>ScribinAI <span class="badge-pro">Whisper LoRA</span></h1>
+        <p class="subtitle">2-Layer Clinical Dictation Pipeline &middot; Private Local / Cloud Inference</p>
+      </div>
+    </div>
+    <div class="status-cluster">
+      <span id="status-device" class="pill pill-muted">Checking engine...</span>
+      <span id="status-models" class="pill pill-muted">Models: scanning...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Input & Controls -->
+    <section class="panel input-panel">
+      <div class="panel-head">
+        <h2>1. Audio Input</h2>
+        <span class="hint">16 kHz auto-resampled &middot; VAD chunked</span>
+      </div>
+
+      <!-- Live Microphone Box -->
+      <div class="mic-card">
+        <div class="mic-top">
+          <button id="mic-btn" class="btn-mic" type="button">
+            <span class="mic-pulse"></span>
+            <span id="mic-btn-label">Start Live Recording</span>
+          </button>
+          <span id="mic-timer" class="timer">00:00</span>
+        </div>
+        <canvas id="mic-wave" width="420" height="44"></canvas>
+      </div>
+
+      <div class="divider"><span>OR UPLOAD RECORDING</span></div>
+
+      <!-- Drag & Drop Zone -->
+      <label id="drop-zone" class="drop-zone" for="file-input">
+        <input id="file-input" type="file" accept=".wav,.m4a,.mp3,.ogg,.flac,.webm,.mp4,audio/*" hidden />
+        <div class="drop-icon">&#127908;</div>
+        <div id="drop-title" class="drop-title">Drop doctor audio here or click to browse</div>
+        <div class="drop-sub">Supports .m4a, .wav, .mp3, .webm, .ogg, .flac</div>
+      </label>
+
+      <audio id="audio-preview" class="audio-player hidden" controls></audio>
+
+      <!-- Settings -->
+      <div class="controls-grid">
+        <div class="field">
+          <label for="doctor-select">Doctor Adapter</label>
+          <select id="doctor-select">
+            <option value="DC-22248">DC-22248 (Applebaum)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="prompt-input">Optional Initial Prompt</label>
+          <input id="prompt-input" type="text" placeholder="Leave blank for trained LoRA" />
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label class="toggle"><input id="chk-postprocess" type="checkbox" checked /> <span>Layer-2 Post-Processing (Header + Commands)</span></label>
+        <label class="toggle"><input id="chk-dates" type="checkbox" checked /> <span>Normalize Dates to M/D/YY</span></label>
+        <label class="toggle"><input id="chk-fallback" type="checkbox" /> <span>Fallback to Base Whisper if local weights missing</span></label>
+      </div>
+
+      <button id="run-btn" class="btn-primary" type="button" disabled>
+        <span id="run-spinner" class="spinner hidden"></span>
+        <span id="run-label">Transcribe Clinical Note</span>
+      </button>
+
+      <div id="error-banner" class="error-banner hidden"></div>
+    </section>
+
+    <!-- Right Column: Output & Clinical Parse -->
+    <section class="panel output-panel">
+      <div class="panel-head">
+        <h2>2. Clinical Transcript</h2>
+        <div class="telemetry">
+          <span id="tel-backend" class="pill pill-muted">--</span>
+          <span id="tel-speed" class="pill pill-muted">--</span>
+        </div>
+      </div>
+
+      <!-- Parsed Header Strip -->
+      <div class="header-cards">
+        <div class="mini-card">
+          <span class="mini-label">Patient Name</span>
+          <strong id="hdr-name" class="mini-val">--</strong>
+        </div>
+        <div class="mini-card">
+          <span class="mini-label">Visit Date</span>
+          <strong id="hdr-date" class="mini-val">--</strong>
+        </div>
+        <div class="mini-card">
+          <span class="mini-label">Visit Tag</span>
+          <strong id="hdr-tag" class="mini-val">--</strong>
+        </div>
+      </div>
+
+      <!-- Output Tabs -->
+      <div class="tabs-bar">
+        <div class="tabs">
+          <button class="tab active" data-tab="clean" type="button">Layer 2 &middot; Clean Note</button>
+          <button class="tab" data-tab="raw" type="button">Layer 1 &middot; Raw LoRA</button>
+          <button class="tab" data-tab="segments" type="button">VAD Timeline</button>
+        </div>
+        <div class="actions">
+          <button id="copy-btn" class="btn-ghost" type="button" disabled>Copy</button>
+          <button id="download-btn" class="btn-ghost" type="button" disabled>Export .txt</button>
+        </div>
+      </div>
+
+      <div id="tab-clean" class="note-box empty-state">
+        Record or upload an audio file and click <b>Transcribe Clinical Note</b> to see live output.
+      </div>
+      <div id="tab-raw" class="note-box hidden"></div>
+      <div id="tab-segments" class="segments-box hidden"></div>
+
+      <div class="footer-stats">
+        <span id="stat-duration">Audio: --</span>
+        <span id="stat-latency">Inference: --</span>
+        <span id="stat-chunks">Chunks: --</span>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

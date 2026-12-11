@@ -18,6 +18,7 @@ new_py_test/
 *.txt
 !requirements.txt
 !requirements_gpu.txt
+!requirements_app.txt
 *.csv
 *.jsonl
 *.parquet

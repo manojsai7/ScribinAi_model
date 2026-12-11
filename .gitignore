@@ -1,9 +1,11 @@
 # Python & OS
 .venv/
 __pycache__/
+.pytest_cache/
 *.py[cod]
 .DS_Store
 Thumbs.db
+new_py_test/
 
 # PHI, Audio, Transcripts & Manifests (keep strictly local / encrypted AWS S3)
 *.m4a

@@ -1,33 +1,52 @@
 """
-eval_metrics.py: Clinical ASR evaluation metrics (without Whisper EnglishTextNormalizer).
+eval_metrics.py: Clinical ASR evaluation suite for doctor dictation models
+trained on formatted transcripts (never invokes Whisper EnglishTextNormalizer).
 
-Computes all benchmark criteria:
-  - Acoustic Word Error Rate (norm_wer_pct) & Character Error Rate (norm_cer_pct)
-  - Formatting-preserving Raw WER & Raw CER (raw_wer_pct, raw_cer_pct)
-  - Patient Header/Name Exact Match %, Name CER %, and Name Char Similarity
-  - Date Semantic Accuracy %, Exact Clinic Format (M/D/YY) Accuracy %, and Date CER %
-  - Numbers & Measurements Accuracy %
-  - Medical/Clinical Terminology & Abbreviation Accuracy %
-  - Formatting Compliance (punctuation F1 %, period/comma/colon match %)
-  - Processing Speed (total_audio_min, sec_per_audio_min, realtime_factor)
+Design rules:
+  * RAW model output (postprocess=False) is the headline score.
+    evaluate_both() reports raw and Layer-2 postprocessed side-by-side.
+  * Tracks all comparison criteria:
+    - Lexical WER / CER + Body-only WER + Case- & Punctuation-Strict WER / CER
+    - Names: exact %, case-insensitive %, case errors, Name CER %, 95% bootstrap CI
+    - Dates: semantic value %, exact clinic M/D/YY format %, Date CER %, 95% bootstrap CI
+    - Visit tags (e.g. OV:), Numbers/dosages accuracy %, Medical/clinical terminology accuracy %
+    - Positional word-aligned punctuation precision/recall/F1 (period, comma, colon, micro-F1)
+    - Processing speed (total_audio_min, elapsed_sec, sec_per_audio_min, realtime_factor)
 """
 from __future__ import annotations
 
+import argparse
+import csv
 import difflib
+import json
+import random
 import re
-from pathlib import Path
-from typing import Any
+import sys
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Sequence
 
-from jiwer import cer as jiwer_cer
-from jiwer import wer as jiwer_wer
+import jiwer
 
-from postprocess import postprocess_transcript
+from postprocess import DATE_RE, clean_ws, collapse_spelled_letters, postprocess_prediction
 
-DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b")
-NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
-ACRONYM_RE = re.compile(r"\b(?:[A-Z]{2,8}|[A-Z]/[A-Z])\b")
-PUNCT_CHARS = (".", ",", ":", "?")
+__all__ = [
+    "Header", "clean_ws", "split_header", "canonical_date", "normalize_lexical",
+    "collapse_spelled_letters", "postprocess_prediction", "evaluate", "evaluate_both",
+    "evaluate_by_group", "bootstrap_ci",
+]
 
+_TAG_RE = re.compile(r"\s*([A-Za-z]{1,6})\s*:")
+_NAME_CHARS = re.compile(r"^[A-Za-z .,'\-]*$")
+_NOT_NAME = {
+    "the", "an", "was", "is", "were", "on", "in", "at", "of", "for", "to", "and", "with", "seen",
+    "patient", "today", "date", "dated", "since", "from", "by", "her", "his", "she", "he",
+}
+
+_TRAIL = re.compile(r"[.,:;?!]+$")
+_SYMBOLS = {"period": ".", "comma": ",", "colon": ":"}
+
+_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
+_ACRONYM_RE = re.compile(r"\b(?:[A-Z]{2,8}|[A-Z]/[A-Z])\b")
 _COMMON_UPPER_WORDS = {
     "THE", "AND", "FOR", "WITH", "SHE", "HER", "HIS", "HAS", "HAD", "WAS", "ARE",
     "NOT", "NEW", "OLD", "YES", "ALL", "ANY", "BUT", "CAN", "DID", "OUT", "OFF",
@@ -51,74 +70,144 @@ _DEFAULT_CLINICAL_TERMS = {
     "hyperpigmentation", "keloid", "comedones", "telangiectasia", "cryotherapy",
     "excision", "curettage", "suture", "sutures", "ulcer", "scaling", "crusting",
     "cheek", "forehead", "temple", "nasolabial", "scalp", "eyelid", "mandible",
-    "perioral", "glabella", "bilateral", "unilateral", "follow-up", "repeat",
+    "perioral", "glabella", "bilateral", "unilateral", "submalar", "hematoma",
+    "flap", "flaps", "viable", "dressing",
 }
 
 
-def load_custom_medical_terms(path: str | Path | None = None) -> set[str]:
-    terms = set(_DEFAULT_CLINICAL_TERMS)
-    if path:
-        p = Path(path)
-        if p.exists():
-            for line in p.read_text(encoding="utf-8").splitlines():
-                w = line.strip().lower()
-                if w and not w.startswith("#"):
-                    terms.add(w)
-    return terms
+def canonical_date(month: str, day: str, year: str) -> str:
+    """'11','03','2026' -> '11/3/26' (no zero padding, 2-digit year)."""
+    return f"{int(month)}/{int(day)}/{year[-2:]}"
 
 
-def normalize_for_wer(text: str) -> str:
-    """Lowercase and strip punctuation for acoustic-only WER/CER (never alters stored labels)."""
-    s = text.lower()
-    s = re.sub(r"[^\w\s]", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
+def _canon_match(m: re.Match) -> str:
+    return canonical_date(m.group(1), m.group(2), m.group(3))
 
 
-def extract_first_date_raw(text: str) -> str | None:
-    m = DATE_RE.search(text)
-    return m.group(0) if m else None
+@dataclass
+class Header:
+    found: bool = False
+    name: str = ""
+    date_raw: str = ""
+    date: str = ""
+    tag: str = ""
+    body: str = ""
 
 
-def canonicalize_date(date_str: str | None) -> str | None:
-    if not date_str:
-        return None
-    m = DATE_RE.search(date_str)
+def split_header(text: str, max_name_tokens: int = 8) -> Header:
+    """Header = [name] date [TAG:] at start of clip. Sentences with internal dates return found=False."""
+    t = clean_ws(text)
+    m = DATE_RE.search(t)
     if not m:
-        return None
-    mo, da, yr = int(m.group(1)), int(m.group(2)), m.group(3)
-    return f"{mo}/{da}/{yr[-2:]}"
+        return Header(body=t)
+    before = t[:m.start()]
+    words = before.split()
+    if (
+        len(words) > max_name_tokens
+        or not _NAME_CHARS.match(before)
+        or any(w.lower().strip(".,'-") in _NOT_NAME for w in words)
+    ):
+        return Header(body=t)
+    rest = t[m.end():]
+    tag = ""
+    tm = _TAG_RE.match(rest)
+    if tm:
+        tag, rest = tm.group(1), rest[tm.end():]
+    return Header(True, before.strip(" ,:;-"), m.group(0), _canon_match(m), tag, rest.strip())
 
 
-def extract_header_name(text: str) -> str:
-    m = DATE_RE.search(text)
-    if not m:
-        return ""
-    return normalize_for_wer(text[: m.start()])
+def _expand(text: str, abbrev: Optional[Dict[str, str]]) -> str:
+    if not abbrev:
+        return text
+    table = {k.lower(): v.lower() for k, v in abbrev.items()}
+    pattern = "|".join(re.escape(k) for k in sorted(table, key=len, reverse=True))
+    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", lambda m: table[m.group(0)], text)
 
 
-def extract_clinical_tokens(text: str, clinical_terms: set[str]) -> list[str]:
-    """Extract clinical acronyms/abbreviations and domain medical terms present in text."""
-    found: list[str] = []
-    for ac in ACRONYM_RE.findall(text):
+def _plain(text: str) -> str:
+    t = DATE_RE.sub(lambda m: _canon_match(m).replace("/", "_"), text.lower())
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", t)).strip()
+
+
+def _body_norm(body: str, abbrev: Optional[Dict[str, str]]) -> str:
+    return _plain(_expand(body.lower(), abbrev))
+
+
+def normalize_lexical(
+    text: str,
+    abbrev: Optional[Dict[str, str]] = None,
+    header: Optional[Header] = None,
+    max_name_tokens: int = 8,
+) -> str:
+    """Normalized text for acoustic WER/CER. Expands abbreviations in BODY only."""
+    h = header or split_header(text, max_name_tokens)
+    parts: List[str] = []
+    if h.found:
+        if h.name:
+            parts.append(_plain(h.name))
+        parts.append(h.date.replace("/", "_"))
+        if h.tag:
+            parts.append(h.tag.lower())
+        body = h.body
+    else:
+        body = clean_ws(text)
+    parts.append(_body_norm(body, abbrev))
+    return " ".join(p for p in parts if p)
+
+
+def _tokens(text: str):
+    toks = []
+    for raw in clean_ws(text).split():
+        m = _TRAIL.search(raw)
+        mark = m.group(0) if m else ""
+        core = raw[: len(raw) - len(mark)]
+        key = re.sub(r"[^\w']", "", core.lower())
+        if key:
+            toks.append((core, mark, key))
+    return toks
+
+
+def _align(ref, pred):
+    sm = difflib.SequenceMatcher(None, [t[2] for t in ref], [t[2] for t in pred], autojunk=False)
+    pairs = []
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+            pairs += [(ref[i1 + k], pred[j1 + k], op == "equal") for k in range(i2 - i1)]
+    return pairs
+
+
+def _letters(s: str) -> str:
+    return re.sub(r"[^a-z]", "", s.lower())
+
+
+def _pct(num: float, den: float) -> Optional[float]:
+    return round(100.0 * num / den, 2) if den else None
+
+
+def _prf(tp: int, fp: int, fn: int) -> Dict[str, Optional[float]]:
+    f1 = None if (tp + fp + fn) == 0 else round(100.0 * 2 * tp / (2 * tp + fp + fn), 2)
+    return {"precision": _pct(tp, tp + fp), "recall": _pct(tp, tp + fn), "f1": f1, "support": tp + fn}
+
+
+def _extract_non_date_numbers(text: str) -> List[str]:
+    return _NUMBER_RE.findall(DATE_RE.sub(" ", text))
+
+
+def _extract_clinical_tokens(text: str, extra_terms: set[str]) -> List[str]:
+    found: List[str] = []
+    for ac in _ACRONYM_RE.findall(text):
         if ac not in _COMMON_UPPER_WORDS:
             found.append(ac.lower())
     for m in _MEDICAL_SUFFIX_RE.findall(text):
         found.append(m.lower())
-    for tok in re.findall(r"\b[a-zA-Z][a-zA-Z\-]{2,}\b", text):
+    for tok in re.findall(r"\b[A-Za-z][A-Za-z\-]{2,}\b", text):
         tl = tok.lower()
-        if tl in clinical_terms:
+        if tl in extra_terms:
             found.append(tl)
     return found
 
 
-def _extract_non_date_numbers(text: str) -> list[str]:
-    """Extract numeric tokens outside header date expressions (dosages, ages, counts)."""
-    no_dates = DATE_RE.sub(" ", text)
-    return NUMBER_RE.findall(no_dates)
-
-
-def _multiset_recall(ref_items: list[str], hyp_items: list[str]) -> tuple[int, int]:
-    """Return (matched_count, total_ref_count) preserving multiplicities."""
+def _multiset_recall(ref_items: List[str], hyp_items: List[str]) -> tuple[int, int]:
     if not ref_items:
         return 0, 0
     pool = list(hyp_items)
@@ -130,181 +219,259 @@ def _multiset_recall(ref_items: list[str], hyp_items: list[str]) -> tuple[int, i
     return matched, len(ref_items)
 
 
-def _punct_counts(text: str) -> dict[str, int]:
-    return {ch: text.count(ch) for ch in PUNCT_CHARS}
+def bootstrap_ci(
+    values: Sequence[float],
+    n_boot: int = 2000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> Optional[List[float]]:
+    vals = list(values)
+    n = len(vals)
+    if n < 2:
+        return None
+    rng = random.Random(seed)
+    means = sorted(sum(vals[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot))
+    lo = means[int(alpha / 2 * n_boot)]
+    hi = means[int((1 - alpha / 2) * n_boot) - 1]
+    return [round(100 * lo, 2), round(100 * hi, 2)]
 
 
-def compute_dataset_metrics(
-    references: list[str],
-    hypotheses: list[str],
-    apply_postprocess: bool = True,
+def _word_stats(refs: List[str], hyps: List[str]) -> Optional[Dict[str, float]]:
+    pairs = [(r, h) for r, h in zip(refs, hyps) if r]
+    if not pairs:
+        return None
+    out = jiwer.process_words([r for r, _ in pairs], [h for _, h in pairs])
+    n_ref = out.hits + out.substitutions + out.deletions
+    return {
+        "wer": round(100 * out.wer, 2),
+        "sub": out.substitutions,
+        "del": out.deletions,
+        "ins": out.insertions,
+        "ref_words": n_ref,
+    }
+
+
+def _cer(refs: List[str], hyps: List[str]) -> Optional[float]:
+    pairs = [(r, h) for r, h in zip(refs, hyps) if r]
+    if not pairs:
+        return None
+    return round(100 * jiwer.cer([r for r, _ in pairs], [h for _, h in pairs]), 2)
+
+
+def evaluate(
+    references: Sequence[str],
+    predictions: Sequence[str],
+    *,
+    abbrev: Optional[Dict[str, str]] = None,
+    names: Optional[Iterable[str]] = None,
+    keywords: Optional[Iterable[str]] = None,
+    postprocess: bool = False,
+    rewrite_commands: bool = True,
     normalize_dates: bool = True,
-    medical_terms_path: str | Path | None = None,
-    durations_sec: list[float] | None = None,
-    elapsed_sec: float | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Compute all clinical ASR comparison metrics across a dataset split."""
-    if len(references) != len(hypotheses):
-        raise ValueError("references and hypotheses must have identical length.")
-
-    clinical_terms = load_custom_medical_terms(medical_terms_path)
-    proc_hyps = [
-        postprocess_transcript(h, normalize_dates=normalize_dates) if apply_postprocess else h
-        for h in hypotheses
+    durations_sec: Optional[Sequence[float]] = None,
+    elapsed_sec: Optional[float] = None,
+    return_per_clip: bool = False,
+):
+    """Evaluate predictions. postprocess=False (default) scores RAW model output."""
+    if len(references) != len(predictions):
+        raise ValueError(f"{len(references)} references but {len(predictions)} predictions")
+    refs = [clean_ws(r) for r in references]
+    preds = [
+        postprocess_prediction(p, names, rewrite_commands=rewrite_commands, normalize_dates=normalize_dates)
+        if postprocess
+        else clean_ws(p)
+        for p in predictions
     ]
 
-    norm_refs = [normalize_for_wer(r) for r in references]
-    norm_hyps = [normalize_for_wer(h) for h in proc_hyps]
+    clinical_terms = set(_DEFAULT_CLINICAL_TERMS)
+    if keywords:
+        clinical_terms |= {k.strip().lower() for k in keywords if k.strip()}
 
-    valid_norm = [(r, h) for r, h in zip(norm_refs, norm_hyps) if r]
-    norm_wer = float(jiwer_wer([r for r, _ in valid_norm], [h for _, h in valid_norm])) if valid_norm else 0.0
-    norm_cer = float(jiwer_cer([r for r, _ in valid_norm], [h for _, h in valid_norm])) if valid_norm else 0.0
+    lex_r: List[str] = []; lex_p: List[str] = []
+    str_r: List[str] = []; str_p: List[str] = []
+    body_r: List[str] = []; body_p: List[str] = []
+    name_ref_lc: List[str] = []; name_pred_lc: List[str] = []
+    date_ref_raw: List[str] = []; date_pred_raw: List[str] = []
+    v_name, v_name_ci, v_date, v_date_fmt, v_tag = [], [], [], [], []
+    case_errors = missing_header = false_header = header_clips = no_header_ref = 0
+    num_hits = num_total = med_hits = med_total = 0
+    pc = {s: {"tp": 0, "fp": 0, "fn": 0} for s in _SYMBOLS}
+    aligned = ref_tokens = case_ok = case_total = 0
+    per_clip: List[dict] = []
 
-    # Raw (punctuation + casing preserved) WER/CER without EnglishTextNormalizer
-    valid_raw = [(r.strip(), h.strip()) for r, h in zip(references, proc_hyps) if r.strip()]
-    raw_wer = float(jiwer_wer([r for r, _ in valid_raw], [h for _, h in valid_raw])) if valid_raw else 0.0
-    raw_cer = float(jiwer_cer([r for r, _ in valid_raw], [h for _, h in valid_raw])) if valid_raw else 0.0
+    for i, (r, p) in enumerate(zip(refs, preds)):
+        rh = split_header(r, 8)
+        ph = split_header(p, 40 if rh.found else 8)
+        lr = normalize_lexical(r, abbrev, rh)
+        lp = normalize_lexical(p, abbrev, ph)
+        rec: dict = {"index": i, "wer_lexical": None, "header_in_reference": rh.found, "header_in_prediction": ph.found}
 
-    date_total, date_sem_hits, date_fmt_hits = 0, 0, 0
-    date_ref_strs: list[str] = []
-    date_hyp_strs: list[str] = []
+        if lr:
+            lex_r.append(lr); lex_p.append(lp)
+            rec["wer_lexical"] = round(100 * jiwer.wer(lr, lp), 2) if lp else 100.0
+        if r:
+            str_r.append(r); str_p.append(p)
 
-    header_total, header_exact = 0, 0
-    header_sims: list[float] = []
-    header_ref_strs: list[str] = []
-    header_hyp_strs: list[str] = []
-
-    num_hits, num_total = 0, 0
-    med_hits, med_total = 0, 0
-
-    punct_tp, punct_ref_sum, punct_hyp_sum = 0, 0, 0
-    period_exact, period_total = 0, 0
-    comma_exact, comma_total = 0, 0
-    colon_exact, colon_total = 0, 0
-
-    per_row: list[dict[str, Any]] = []
-
-    for ref, hyp, nr, nh in zip(references, proc_hyps, norm_refs, norm_hyps):
-        clip_wer = float(jiwer_wer(nr, nh)) if nr else 0.0
-        clip_cer = float(jiwer_cer(nr, nh)) if nr else 0.0
-
-        # Dates (semantic M/D/YY + exact string format + Date CER)
-        ref_d_raw = extract_first_date_raw(ref)
-        hyp_d_raw = extract_first_date_raw(hyp)
-        ref_d_can = canonicalize_date(ref_d_raw)
-        hyp_d_can = canonicalize_date(hyp_d_raw)
-        date_ok: bool | None = None
-        if ref_d_can is not None:
-            date_total += 1
-            date_ok = ref_d_can == hyp_d_can
-            if date_ok:
-                date_sem_hits += 1
-            if ref_d_raw == hyp_d_raw:
-                date_fmt_hits += 1
-            date_ref_strs.append(ref_d_raw or "")
-            date_hyp_strs.append(hyp_d_raw or "")
-
-        # Patient Names / Headers (Exact Match + Char Similarity + Header CER)
-        ref_h = extract_header_name(ref)
-        hyp_h = extract_header_name(hyp)
-        h_sim: float | None = None
-        h_cer: float | None = None
-        if ref_h:
-            header_total += 1
-            cmp_hyp_h = hyp_h or " ".join(nh.split()[: max(len(ref_h.split()), 2)])
-            h_sim = float(difflib.SequenceMatcher(None, ref_h.replace(" ", ""), cmp_hyp_h.replace(" ", "")).ratio())
-            header_sims.append(h_sim)
-            if ref_h == hyp_h:
-                header_exact += 1
-            h_cer = float(jiwer_cer(ref_h, cmp_hyp_h))
-            header_ref_strs.append(ref_h)
-            header_hyp_strs.append(cmp_hyp_h)
-
-        # Numbers & Medical terminology
-        nh_hit, nh_tot = _multiset_recall(_extract_non_date_numbers(ref), _extract_non_date_numbers(hyp))
-        num_hits += nh_hit
-        num_total += nh_tot
+        nh_hit, nh_tot = _multiset_recall(_extract_non_date_numbers(r), _extract_non_date_numbers(p))
+        num_hits += nh_hit; num_total += nh_tot
 
         mh_hit, mh_tot = _multiset_recall(
-            extract_clinical_tokens(ref, clinical_terms),
-            extract_clinical_tokens(hyp, clinical_terms),
+            _extract_clinical_tokens(r, clinical_terms),
+            _extract_clinical_tokens(p, clinical_terms),
         )
-        med_hits += mh_hit
-        med_total += mh_tot
+        med_hits += mh_hit; med_total += mh_tot
 
-        # Punctuation / Formatting compliance
-        rp = _punct_counts(ref)
-        hp = _punct_counts(hyp)
-        for ch in PUNCT_CHARS:
-            punct_tp += min(rp[ch], hp[ch])
-            punct_ref_sum += rp[ch]
-            punct_hyp_sum += hp[ch]
-        if rp["."] > 0:
-            period_total += 1
-            if rp["."] == hp["."]:
-                period_exact += 1
-        if rp[","] > 0:
-            comma_total += 1
-            if rp[","] == hp[","]:
-                comma_exact += 1
-        if rp[":"] > 0:
-            colon_total += 1
-            if rp[":"] == hp[":"]:
-                colon_exact += 1
+        if rh.found:
+            header_clips += 1
+            br = _body_norm(rh.body, abbrev)
+            if br:
+                body_r.append(br); body_p.append(_body_norm(ph.body if ph.found else p, abbrev))
+            if not ph.found:
+                missing_header += 1
+            v_date.append(float(ph.found and rh.date == ph.date))
+            v_date_fmt.append(float(ph.found and rh.date_raw == ph.date_raw))
+            date_ref_raw.append(rh.date_raw)
+            date_pred_raw.append(ph.date_raw if ph.found else "")
+            rec["date_value_ok"], rec["date_format_ok"] = bool(v_date[-1]), bool(v_date_fmt[-1])
+            if rh.name:
+                exact = ph.found and rh.name == ph.name
+                ci = ph.found and _letters(rh.name) == _letters(ph.name)
+                v_name.append(float(exact)); v_name_ci.append(float(ci))
+                case_errors += int(ci and not exact)
+                name_ref_lc.append(rh.name.lower())
+                name_pred_lc.append(ph.name.lower() if ph.found else "")
+                rec["name_exact"], rec["name_case_insensitive"] = bool(exact), bool(ci)
+            if rh.tag:
+                v_tag.append(float(ph.found and rh.tag == ph.tag))
+        else:
+            no_header_ref += 1
+            false_header += int(ph.found)
 
-        per_row.append({
-            "norm_wer": round(clip_wer, 4),
-            "norm_cer": round(clip_cer, 4),
-            "date_match": date_ok,
-            "header_char_sim": round(h_sim, 4) if h_sim is not None else None,
-            "header_cer": round(h_cer, 4) if h_cer is not None else None,
-            "ref_periods": rp["."],
-            "hyp_periods": hp["."],
-            "processed_hyp": hyp,
-        })
+        rt, pt = _tokens(r), _tokens(p)
+        ref_tokens += len(rt)
+        for (rc, rm, _), (pc_, pm, _), identical in _align(rt, pt):
+            aligned += 1
+            if identical:
+                case_total += 1
+                case_ok += int(rc == pc_)
+            for sym_name, sym in _SYMBOLS.items():
+                a, b = rm == sym, pm == sym
+                if a and b:
+                    pc[sym_name]["tp"] += 1
+                elif a:
+                    pc[sym_name]["fn"] += 1
+                elif b:
+                    pc[sym_name]["fp"] += 1
+        per_clip.append(rec)
 
-    punct_prec = (punct_tp / punct_hyp_sum) if punct_hyp_sum else 1.0
-    punct_rec = (punct_tp / punct_ref_sum) if punct_ref_sum else 1.0
-    punct_f1 = (2 * punct_prec * punct_rec / (punct_prec + punct_rec)) if (punct_prec + punct_rec) else 0.0
+    lex = _word_stats(lex_r, lex_p)
+    strict = _word_stats(str_r, str_p)
+    body = _word_stats(body_r, body_p)
 
-    header_cer_pct = round(float(jiwer_cer(header_ref_strs, header_hyp_strs)) * 100.0, 2) if header_ref_strs else None
-    date_cer_pct = round(float(jiwer_cer(date_ref_strs, date_hyp_strs)) * 100.0, 2) if date_ref_strs else None
-
-    total_audio_min = round(sum(durations_sec) / 60.0, 2) if durations_sec else None
+    total_sec = float(sum(durations_sec)) if durations_sec else None
+    total_audio_min = round(total_sec / 60.0, 2) if total_sec else None
     sec_per_audio_min = (
         round(elapsed_sec / total_audio_min, 2) if (elapsed_sec is not None and total_audio_min) else None
     )
     rtf = (
-        round(elapsed_sec / sum(durations_sec), 4)
-        if (elapsed_sec is not None and durations_sec and sum(durations_sec) > 0)
-        else None
+        round(elapsed_sec / total_sec, 4) if (elapsed_sec is not None and total_sec and total_sec > 0) else None
     )
 
-    summary = {
-        "num_clips": len(references),
-        "norm_wer_pct": round(norm_wer * 100.0, 2),
-        "norm_cer_pct": round(norm_cer * 100.0, 2),
-        "raw_wer_pct": round(raw_wer * 100.0, 2),
-        "raw_cer_pct": round(raw_cer * 100.0, 2),
-        "medical_term_acc_pct": round(100.0 * med_hits / med_total, 2) if med_total else None,
+    res: Dict[str, object] = {
+        "num_clips": len(refs),
+        "empty_references_skipped": len(refs) - len(lex_r),
+        "wer_lexical_pct": lex["wer"] if lex else None,
+        "wer_lexical_substitutions": lex["sub"] if lex else None,
+        "wer_lexical_deletions": lex["del"] if lex else None,
+        "wer_lexical_insertions": lex["ins"] if lex else None,
+        "cer_lexical_pct": _cer(lex_r, lex_p),
+        "wer_strict_pct": strict["wer"] if strict else None,
+        "cer_strict_pct": _cer(str_r, str_p),
+        "wer_lexical_body_pct": body["wer"] if body else None,
+        "medical_term_acc_pct": _pct(med_hits, med_total),
         "medical_term_samples": med_total,
-        "numbers_acc_pct": round(100.0 * num_hits / num_total, 2) if num_total else None,
+        "numbers_acc_pct": _pct(num_hits, num_total),
         "numbers_samples": num_total,
-        "date_semantic_acc_pct": round(100.0 * date_sem_hits / date_total, 2) if date_total else None,
-        "date_exact_format_acc_pct": round(100.0 * date_fmt_hits / date_total, 2) if date_total else None,
-        "date_cer_pct": date_cer_pct,
-        "date_samples": date_total,
-        "header_exact_match_pct": round(100.0 * header_exact / header_total, 2) if header_total else None,
-        "header_cer_pct": header_cer_pct,
-        "header_mean_char_sim": round(sum(header_sims) / len(header_sims), 4) if header_sims else None,
-        "header_samples": header_total,
-        "punct_f1_pct": round(punct_f1 * 100.0, 2),
-        "period_count_match_pct": round(100.0 * period_exact / period_total, 2) if period_total else None,
-        "comma_count_match_pct": round(100.0 * comma_exact / comma_total, 2) if comma_total else None,
-        "colon_count_match_pct": round(100.0 * colon_exact / colon_total, 2) if colon_total else None,
+        "header_clips": header_clips,
+        "missing_header_clips": missing_header,
+        "false_header_clips": false_header,
+        "clips_without_reference_header": no_header_ref,
+        "name_clips": len(v_name),
+        "name_exact_pct": _pct(sum(v_name), len(v_name)),
+        "name_exact_ci95": bootstrap_ci(v_name),
+        "name_case_insensitive_pct": _pct(sum(v_name_ci), len(v_name_ci)),
+        "name_case_errors": case_errors,
+        "name_cer_pct": _cer(name_ref_lc, name_pred_lc),
+        "date_clips": len(v_date),
+        "date_value_pct": _pct(sum(v_date), len(v_date)),
+        "date_value_ci95": bootstrap_ci(v_date),
+        "date_format_pct": _pct(sum(v_date_fmt), len(v_date_fmt)),
+        "date_cer_pct": _cer(date_ref_raw, date_pred_raw),
+        "tag_clips": len(v_tag),
+        "tag_exact_pct": _pct(sum(v_tag), len(v_tag)),
+        "aligned_word_pct": _pct(aligned, ref_tokens),
+        "word_case_acc_pct": _pct(case_ok, case_total),
         "total_audio_min": total_audio_min,
         "elapsed_sec": round(elapsed_sec, 2) if elapsed_sec is not None else None,
         "sec_per_audio_min": sec_per_audio_min,
         "realtime_factor": rtf,
     }
-    return summary, per_row
+    micro = {"tp": 0, "fp": 0, "fn": 0}
+    for sym_name, c in pc.items():
+        s = _prf(c["tp"], c["fp"], c["fn"])
+        for k in ("precision", "recall", "f1", "support"):
+            res[f"{sym_name}_{k}" + ("" if k == "support" else "_pct")] = s[k]
+        for k in micro:
+            micro[k] += c[k]
+    res["punct_micro_f1_pct"] = _prf(**micro)["f1"]
+    return (res, per_clip) if return_per_clip else res
+
+
+def evaluate_both(references, predictions, **kw) -> Dict[str, dict]:
+    """Raw model output (headline) and post-processed output, side by side."""
+    kw.pop("postprocess", None)
+    return {
+        "raw": evaluate(references, predictions, postprocess=False, **kw),
+        "postprocessed": evaluate(references, predictions, postprocess=True, **kw),
+    }
+
+
+def evaluate_by_group(references, predictions, groups: Sequence[str], **kw) -> Dict[str, dict]:
+    if not (len(references) == len(predictions) == len(groups)):
+        raise ValueError("references, predictions and groups must have the same length")
+    out = {}
+    for g in sorted(set(groups)):
+        idx = [i for i, x in enumerate(groups) if x == g]
+        out[g] = evaluate([references[i] for i in idx], [predictions[i] for i in idx], **kw)
+    return out
+
+
+def _cli(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Evaluate dictation predictions from a CSV file.")
+    ap.add_argument("csv")
+    ap.add_argument("--ref-col", default="reference")
+    ap.add_argument("--pred-col", default="prediction")
+    ap.add_argument("--group-col", help="optional column (e.g. doctor) for per-group metrics")
+    ap.add_argument("--names", help="text file, one canonical first/last name per line")
+    ap.add_argument("--abbrev", help='JSON file such as {"f/u": "follow up", "r": "right"}')
+    a = ap.parse_args(argv)
+    with open(a.csv, newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    refs = [r[a.ref_col] for r in rows]
+    preds = [r[a.pred_col] for r in rows]
+    kw = {}
+    if a.names:
+        kw["names"] = [ln.strip() for ln in open(a.names, encoding="utf-8") if ln.strip()]
+    if a.abbrev:
+        kw["abbrev"] = json.load(open(a.abbrev, encoding="utf-8"))
+    if a.group_col:
+        result = {"raw": evaluate_by_group(refs, preds, [r[a.group_col] for r in rows], **kw)}
+    else:
+        result = evaluate_both(refs, preds, **kw)
+    json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

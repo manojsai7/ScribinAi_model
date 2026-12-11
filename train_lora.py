@@ -1,18 +1,20 @@
 """
-train_lora.py: Fine-tune Whisper with a per-doctor LoRA adapter (Strategy B).
+train_lora.py: Per-doctor LoRA fine-tuning of Whisper on formatted dictation text (Strategy B).
 
 Safeguards enforced:
-  - Strict split isolation: trains ONLY on train/, selects checkpoint ONLY on validation/,
-    and reports final metrics ONLY on held-out test/ (asserts 0 source_file leakage).
-  - Keeps all valid clinical edge cases (never strips soft-flagged QC clips).
-  - Validates Mel bin count (128 for large-v3-turbo vs 80 for medium) and <= 448 target tokens.
+  - Reads AudioFolder dataset/<doctor>/<batch>/{train,validation}/metadata.csv cleanly.
+  - Strict split isolation: trains on train/ ONLY, selects best checkpoint on validation/
+    using RAW model predictions (no postprocessing hiding errors), never touches test/.
+  - Preserves all valid soft-flagged clinical edge cases (never drops needs_text_fix=True).
+  - Validates Mel bins (128 for large-v3-turbo vs 80 for medium) and <= 448 target tokens.
   - Masks label padding tokens with -100 while preserving <|endoftext|>.
-  - Targets both attention + MLP projections (q/k/v/out_proj + fc1/fc2) for turbo's 4-layer decoder.
-  - Locks language="en" and task="transcribe" across training and generation.
-  - Disables Whisper EnglishTextNormalizer so punctuation/casing compliance is learned and scored.
+  - Targets attention + MLP (q_proj, k_proj, v_proj, out_proj, fc1, fc2) for turbo's 4-layer decoder.
+  - Casts trainable LoRA weights to fp32 so Tesla T4 (g4dn.xlarge) fp16 GradScaler never fails.
+  - Locks language="en" and task="transcribe" across processor, generation_config, and Trainer.
 
 Usage:
-    python train_lora.py --doctor DC-22248 --batch nov_2026 --batch-size 4 --grad-accum 4 --merge
+    python train_lora.py --doctor DC-22248 --batch nov_2026 --dry-run
+    python train_lora.py --doctor DC-22248 --batch nov_2026 --merge
 """
 from __future__ import annotations
 
@@ -20,335 +22,442 @@ import argparse
 import inspect
 import json
 import math
-import os
-import time
+import sys
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-import soundfile as sf
-import torch
-from datasets import Dataset
-from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
-from transformers import (
-    BitsAndBytesConfig,
-    Seq2SeqTrainer,
-    Seq2SeqTrainingArguments,
-    WhisperForConditionalGeneration,
-    WhisperProcessor,
-)
 
-from baseline_eval import DEFAULT_PROMPT, lock_whisper_generation, transcribe_split
-from compare_runs import build_comparison
-from eval_metrics import compute_dataset_metrics, normalize_for_wer
+from baseline_eval import doctor_of, load_audio_16k
+from eval_metrics import clean_ws, evaluate
 
+try:
+    from torch.utils.data import Dataset as _DatasetBase
+except ImportError:
+    _DatasetBase = object
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train a per-doctor Whisper LoRA adapter.")
-    p.add_argument("--doctor", default="DC-22248", help="Doctor ID")
-    p.add_argument("--batch", default="nov_2026", help="Dataset batch name")
-    p.add_argument("--dataset-root", default="dataset", help="Dataset root folder")
-    p.add_argument("--models-root", default="models", help="Models root folder")
-    p.add_argument("--outputs-root", default="outputs/evaluations", help="Evaluations output folder")
-    p.add_argument("--model-id", default="openai/whisper-large-v3-turbo", help="Base Whisper model ID")
-    p.add_argument("--language", default="en", help="Locked Whisper ISO language code (default: en)")
-    p.add_argument("--epochs", type=int, default=5, help="Training epochs")
-    p.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (4 safe on 16GB T4)")
-    p.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (eff batch=16)")
-    p.add_argument("--lr", type=float, default=3e-4, help="Peak learning rate for LoRA")
-    p.add_argument("--warmup-ratio", type=float, default=0.1, help="Fraction of steps used for LR warmup")
-    p.add_argument("--lora-r", type=int, default=32, help="LoRA rank")
-    p.add_argument("--lora-alpha", type=int, default=64, help="LoRA alpha")
-    p.add_argument("--lora-dropout", type=float, default=0.05, help="LoRA dropout")
-    p.add_argument(
-        "--target-modules",
-        nargs="+",
-        default=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
-        help="LoRA target linear projections (includes fc1/fc2 for turbo 4-layer decoder)",
-    )
-    p.add_argument("--use-8bit", action="store_true", help="Load base model in 8-bit")
-    p.add_argument("--merge", action="store_true", help="Export merged HF weights to models/merged/<doctor>/")
-    p.add_argument("--baseline-summary", default=None, help="Optional baseline JSON to print Before vs After table")
-    p.add_argument("--medical-terms", default=None, help="Optional path to custom clinical lexicon file")
-    p.add_argument("--skip-test", action="store_true", help="Skip final held-out test evaluation")
-    return p.parse_args()
+SELECT_METRICS = {"wer_strict": "wer_strict_pct", "wer_lexical": "wer_lexical_pct"}
+LOGGED_METRICS = {
+    "wer_strict": "wer_strict_pct",
+    "wer_lexical": "wer_lexical_pct",
+    "cer": "cer_lexical_pct",
+    "name_exact": "name_exact_pct",
+    "name_cer": "name_cer_pct",
+    "date_value": "date_value_pct",
+    "date_format": "date_format_pct",
+    "period_f1": "period_f1_pct",
+    "comma_f1": "comma_f1_pct",
+}
 
 
-def assert_split_isolation(train_dir: str, val_dir: str, test_dir: str | None) -> None:
-    """Fail immediately if any source recording crosses train, validation, or test."""
-    def _sources(split_dir: str) -> set[str]:
-        meta = pd.read_csv(os.path.join(split_dir, "metadata.csv"), encoding="utf-8", dtype=str, keep_default_na=False)
-        return set(meta["source_file"])
+def _audio_col(df: pd.DataFrame) -> str:
+    if "file_name" in df.columns:
+        return "file_name"
+    if "audio_file" in df.columns:
+        return "audio_file"
+    raise KeyError(f"Expected 'file_name' or 'audio_file' column, got {list(df.columns)}")
 
-    tr_s = _sources(train_dir)
-    va_s = _sources(val_dir)
+
+def assert_split_isolation(train_df: pd.DataFrame, val_df: pd.DataFrame, test_df: Optional[pd.DataFrame] = None) -> None:
+    """Fail fast if any source recording appears in more than one split."""
+    if "source_file" not in train_df.columns or "source_file" not in val_df.columns:
+        return
+    tr_s = set(train_df["source_file"].astype(str))
+    va_s = set(val_df["source_file"].astype(str))
     if tr_s & va_s:
-        raise RuntimeError(f"Data leakage detected between train and validation: {len(tr_s & va_s)} sources")
-    if test_dir and os.path.isdir(test_dir):
-        te_s = _sources(test_dir)
+        raise RuntimeError(f"Data leakage between train and validation: {len(tr_s & va_s)} shared sources")
+    if test_df is not None and "source_file" in test_df.columns:
+        te_s = set(test_df["source_file"].astype(str))
         if (tr_s & te_s) or (va_s & te_s):
-            raise RuntimeError("Data leakage detected involving held-out test split!")
+            raise RuntimeError("Data leakage involving held-out test split!")
 
 
-def build_hf_split(
-    split_dir: str,
-    processor: WhisperProcessor,
-    expected_mel_bins: int,
-    max_target_positions: int,
-) -> Dataset:
-    """Load metadata.csv + wavs using soundfile and extract log-mel features + raw formatted labels."""
-    if processor.feature_extractor.feature_size != expected_mel_bins:
-        raise ValueError(
-            f"Mel bin mismatch: feature_extractor.feature_size={processor.feature_extractor.feature_size} "
-            f"!= model.config.num_mel_bins={expected_mel_bins}"
-        )
+def select_doctor(df: pd.DataFrame, doctor_id: str, split: str) -> pd.DataFrame:
+    col = _audio_col(df)
+    if "doctor_id" in df.columns:
+        out = df[df["doctor_id"].astype(str) == doctor_id]
+    else:
+        out = df[df[col].map(doctor_of) == doctor_id]
+    if out.empty:
+        raise ValueError(f"[{split}] no clips found for {doctor_id}")
+    return out.reset_index(drop=True)
 
-    meta_path = os.path.join(split_dir, "metadata.csv")
-    df = pd.read_csv(meta_path, encoding="utf-8", dtype=str, keep_default_na=False)
-    ds = Dataset.from_pandas(df[["file_name", "transcription"]], preserve_index=False)
 
-    def _prepare(batch: dict[str, Any]) -> dict[str, Any]:
-        wav_path = os.path.join(split_dir, batch["file_name"])
-        audio, sr = sf.read(wav_path, dtype="float32")
-        if sr != 16000:
-            raise ValueError(f"Expected 16000 Hz, got {sr} Hz in {wav_path}")
-        feats = processor.feature_extractor(audio, sampling_rate=16000).input_features[0]
-        if feats.shape[0] != expected_mel_bins:
-            raise ValueError(f"Feature shape {feats.shape} does not match expected {expected_mel_bins} Mel bins")
+def filter_with_qc(
+    df: pd.DataFrame,
+    qc_csv: Optional[Path | str],
+    split: str,
+    min_rms_dbfs: float = -45.0,
+    min_speech_ratio: float = 0.15,
+    min_dur: float = 0.5,
+    max_dur: float = 30.0,
+) -> pd.DataFrame:
+    """Drop ONLY hard-rejected or near-silent/invalid clips.
+    Never drops soft-flagged clinical edge cases or needs_text_fix=True (already cleaned)."""
+    qc_path = Path(qc_csv) if qc_csv else None
+    if not qc_path or not qc_path.exists():
+        return df
+    qc = pd.read_csv(qc_path, dtype=str, keep_default_na=False)
+    if "stem" not in qc.columns:
+        raise ValueError(f"{qc_csv} has no 'stem' column")
+    qc = qc.drop_duplicates("stem")
 
-        # Tokenize verbatim formatted transcription (NO EnglishTextNormalizer!)
-        label_ids = processor.tokenizer(batch["transcription"]).input_ids
-        if len(label_ids) > max_target_positions:
-            raise ValueError(
-                f"{batch['file_name']} label length {len(label_ids)} exceeds max_target_positions={max_target_positions}"
-            )
-        batch["input_features"] = feats
-        batch["labels"] = label_ids
-        return batch
+    col = _audio_col(df)
+    d = df.copy()
+    d["stem"] = d[col].map(lambda p: Path(str(p)).stem)
+    qc_cols = [c for c in ("stem", "rejected", "rms_dbfs", "speech_ratio") if c in qc.columns]
+    m = d[["stem"]].merge(qc[qc_cols], on="stem", how="left")
 
-    return ds.map(_prepare, remove_columns=ds.column_names)
+    rej = m["rejected"].astype(str).str.strip().str.lower().isin({"true", "1", "yes"}) if "rejected" in m else pd.Series(False, index=m.index)
+    rms = pd.to_numeric(m["rms_dbfs"], errors="coerce") if "rms_dbfs" in m else pd.Series(np.nan, index=m.index)
+    sr = pd.to_numeric(m["speech_ratio"], errors="coerce") if "speech_ratio" in m else pd.Series(np.nan, index=m.index)
+    dur = pd.to_numeric(df["duration"], errors="coerce") if "duration" in df.columns else pd.Series(np.nan, index=df.index)
+
+    drop = (
+        rej.to_numpy()
+        | (rms < min_rms_dbfs).fillna(False).to_numpy()
+        | (sr < min_speech_ratio).fillna(False).to_numpy()
+        | (dur < min_dur).fillna(False).to_numpy()
+        | (dur > max_dur).fillna(False).to_numpy()
+    )
+    kept = df.loc[~drop].reset_index(drop=True)
+    print(f"[{split}] QC filter: kept {len(kept)}/{len(df)} clips (hard-rejected={int(rej.sum())})")
+    return kept
+
+
+def warn_if_all_caps(texts: List[str], split: str) -> int:
+    n = sum(1 for t in texts if sum(c.isalpha() for c in t) >= 10 and t == t.upper())
+    if n:
+        print(f"WARNING [{split}]: {n} clip(s) are ALL CAPS in {split} labels.")
+    return n
+
+
+def prepare_rows(
+    df: pd.DataFrame,
+    split_root: Path,
+    tokenizer,
+    split: str,
+    max_label_tokens: int = 448,
+    max_drop_frac: float = 0.02,
+) -> List[dict]:
+    """Load 16 kHz audio and tokenize raw formatted labels without Whisper EnglishTextNormalizer."""
+    col = _audio_col(df)
+    records, dropped = [], []
+    for _, row in df.iterrows():
+        rel = str(row[col])
+        text = clean_ws("" if pd.isna(row["transcription"]) else str(row["transcription"]))
+        if not text:
+            dropped.append((rel, "empty transcription"))
+            continue
+        try:
+            audio = load_audio_16k(split_root / rel)
+        except Exception as exc:
+            dropped.append((rel, f"{type(exc).__name__}: {exc}"))
+            continue
+        labels = list(tokenizer(text).input_ids)
+        if len(labels) > max_label_tokens:
+            dropped.append((rel, f"label has {len(labels)} > {max_label_tokens} tokens"))
+            continue
+        records.append({"audio": audio, "labels": labels, "text": text, "audio_file": rel})
+
+    if dropped:
+        print(f"[{split}] dropped {len(dropped)}/{len(df)} rows, e.g. {dropped[:3]}")
+    if len(dropped) > max_drop_frac * max(len(df), 1):
+        raise RuntimeError(f"[{split}] {len(dropped)}/{len(df)} rows unusable (limit {max_drop_frac:.0%})")
+    warn_if_all_caps([r["text"] for r in records], split)
+    return records
+
+
+class ClipDataset(_DatasetBase):
+    """Stores raw 16 kHz waveforms + token IDs; computes log-Mel spectrograms on the fly in collator."""
+    def __init__(self, records: List[dict]):
+        self.records = records
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, i: int) -> Dict[str, Any]:
+        r = self.records[i]
+        return {"audio": r["audio"], "labels": r["labels"]}
 
 
 @dataclass
-class DataCollatorSpeechSeq2Seq:
-    processor: WhisperProcessor
+class SpeechSeq2SeqCollator:
+    processor: Any
     decoder_start_token_id: int
+    expected_mel_bins: int = 128
     max_target_positions: int = 448
 
-    def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
-        input_features = [{"input_features": f["input_features"]} for f in features]
-        batch = self.processor.feature_extractor.pad(input_features, return_tensors="pt")
-
-        label_features = [{"input_ids": f["labels"]} for f in features]
-        labels_batch = self.processor.tokenizer.pad(label_features, return_tensors="pt")
-        labels = labels_batch["input_ids"].masked_fill(labels_batch["attention_mask"].ne(1), -100)
-
-        # Strip duplicated decoder_start_token_id at position 0 (Whisper shifts labels right internally)
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, Any]:
+        batch = self.processor.feature_extractor(
+            [f["audio"] for f in features], sampling_rate=16000, return_tensors="pt"
+        )
+        if batch["input_features"].shape[1] != self.expected_mel_bins:
+            raise ValueError(
+                f"Expected {self.expected_mel_bins} Mel bins, got {batch['input_features'].shape[1]}"
+            )
+        lab = self.processor.tokenizer.pad([{"input_ids": f["labels"]} for f in features], return_tensors="pt")
+        labels = lab["input_ids"].masked_fill(lab["attention_mask"].ne(1), -100)
         if labels.shape[1] > 0 and (labels[:, 0] == self.decoder_start_token_id).all().item():
             labels = labels[:, 1:]
-
         if labels.shape[1] > self.max_target_positions:
             raise ValueError(
-                f"Collated label batch length {labels.shape[1]} exceeds Whisper max_target_positions={self.max_target_positions}"
+                f"Collated labels length {labels.shape[1]} exceeds max_target_positions={self.max_target_positions}"
             )
-
         batch["labels"] = labels
         return batch
 
 
-def main() -> None:
-    args = parse_args()
+def make_compute_metrics(tokenizer, names=None, abbrev=None, keywords=None):
+    """Score RAW predictions during validation (masks -100 on both preds and labels)."""
+    def compute_metrics(pred) -> Dict[str, float]:
+        pred_ids = pred.predictions[0] if isinstance(pred.predictions, tuple) else pred.predictions
+        pad = tokenizer.pad_token_id
+        pred_ids = np.where(np.asarray(pred_ids) != -100, pred_ids, pad)
+        label_ids = np.where(np.asarray(pred.label_ids) != -100, pred.label_ids, pad)
+        preds = [p.strip() for p in tokenizer.batch_decode(pred_ids, skip_special_tokens=True)]
+        refs = tokenizer.batch_decode(label_ids, skip_special_tokens=True)
+        m = evaluate(refs, preds, names=names, abbrev=abbrev, keywords=keywords, postprocess=False)
+        return {k: (float("nan") if m[v] is None else float(m[v])) for k, v in LOGGED_METRICS.items()}
+    return compute_metrics
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Per-doctor LoRA fine-tuning of Whisper.")
+    ap.add_argument("--doctor", default="DC-22248", help="Doctor ID")
+    ap.add_argument("--batch", default="nov_2026", help="Batch folder under dataset/<doctor>/")
+    ap.add_argument("--dataset-root", default="dataset", help="Dataset root directory")
+    ap.add_argument("--qc-csv", default=None, help="Optional qc_metrics.csv (default: outputs/qc/<doctor>/<batch>/qc_metrics.csv)")
+    ap.add_argument("--model-id", default="openai/whisper-large-v3-turbo", help="Base Whisper checkpoint")
+    ap.add_argument("--adapter-out-dir", default=None, help="Default: models/adapters/<doctor>")
+    ap.add_argument("--merged-out-dir", default=None, help="Default: models/merged/<doctor>")
+    ap.add_argument("--checkpoints-dir", default=None, help="Default: checkpoints/<doctor>")
+    ap.add_argument("--init-adapter", default=None, help="Optional warm-start LoRA adapter")
+    ap.add_argument("--language", default="en", help="Locked Whisper ISO language code (default: en)")
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (4 safe on 16GB T4)")
+    ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (eff batch=16)")
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--warmup-ratio", type=float, default=0.1)
+    ap.add_argument("--lora-r", type=int, default=32)
+    ap.add_argument("--lora-alpha", type=int, default=64)
+    ap.add_argument("--lora-dropout", type=float, default=0.05)
+    ap.add_argument(
+        "--target-modules",
+        nargs="+",
+        default=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+    )
+    ap.add_argument("--select-metric", choices=list(SELECT_METRICS), default="wer_strict")
+    ap.add_argument("--patience", type=int, default=3, help="Early stopping patience in epochs (0=off)")
+    ap.add_argument("--no-grad-ckpt", action="store_true")
+    ap.add_argument("--merge", action="store_true", help="Also export merged weights to models/merged/<doctor>")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--names", default=None)
+    ap.add_argument("--abbrev", default=None)
+    ap.add_argument("--keywords", default=None)
+    ap.add_argument("--dry-run", action="store_true", help="1-step smoke test on 4 clips")
+    args = ap.parse_args(argv)
+
+    batch_root = Path(args.dataset_root) / args.doctor / args.batch
+    train_root = batch_root / "train"
+    val_root = batch_root / "validation"
+    test_root = batch_root / "test"
+    qc_csv = Path(args.qc_csv) if args.qc_csv else Path("outputs/qc") / args.doctor / args.batch / "qc_metrics.csv"
+
+    adapter_out = Path(args.adapter_out_dir or f"models/adapters/{args.doctor}")
+    merged_out = Path(args.merged_out_dir or f"models/merged/{args.doctor}")
+    ckpt_dir = Path(args.checkpoints_dir or f"checkpoints/{args.doctor}")
+
+    names = [x.strip() for x in open(args.names, encoding="utf-8") if x.strip()] if args.names else None
+    abbrev = json.load(open(args.abbrev, encoding="utf-8")) if args.abbrev else None
+    keywords = load_keywords(args.keywords) if args.keywords else None
+
+    train_df = select_doctor(pd.read_csv(train_root / "metadata.csv", dtype=str, keep_default_na=False), args.doctor, "train")
+    val_df = select_doctor(pd.read_csv(val_root / "metadata.csv", dtype=str, keep_default_na=False), args.doctor, "validation")
+    test_df = pd.read_csv(test_root / "metadata.csv", dtype=str, keep_default_na=False) if (test_root / "metadata.csv").is_file() else None
+    assert_split_isolation(train_df, val_df, test_df)
+
+    train_df = filter_with_qc(train_df, qc_csv, "train")
+    if args.dry_run:
+        print("[DRY RUN] 4 clips per split, 1 step")
+        train_df, val_df = train_df.head(4), val_df.head(4)
+
+    import torch
+    import transformers
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from transformers import (
+        EarlyStoppingCallback,
+        Seq2SeqTrainer,
+        Seq2SeqTrainingArguments,
+        WhisperForConditionalGeneration,
+        WhisperProcessor,
+    )
+
     if not torch.cuda.is_available():
-        raise RuntimeError("No CUDA GPU detected. Run train_lora.py on an AWS GPU instance (e.g. g4dn.xlarge).")
+        raise RuntimeError("No CUDA GPU detected. Launch on EC2 GPU (e.g. g4dn.xlarge) or use --help for syntax.")
+
+    english_only = args.model_id.endswith(".en") or "distil" in args.model_id.lower()
+    lang_kwargs = {} if english_only else {"language": args.language, "task": "transcribe"}
+    processor = WhisperProcessor.from_pretrained(args.model_id, **lang_kwargs)
 
     use_bf16 = torch.cuda.is_bf16_supported()
+    use_fp16 = not use_bf16
     dtype = torch.bfloat16 if use_bf16 else torch.float16
-    print(f"Training {args.doctor}/{args.batch} | base={args.model_id} | lang={args.language} | bf16={use_bf16} | 8bit={args.use_8bit}")
 
-    processor = WhisperProcessor.from_pretrained(args.model_id, language=args.language, task="transcribe")
-
-    if args.use_8bit:
-        bnb_cfg = BitsAndBytesConfig(load_in_8bit=True)
-        model = WhisperForConditionalGeneration.from_pretrained(
-            args.model_id, quantization_config=bnb_cfg, device_map="auto"
+    base = WhisperForConditionalGeneration.from_pretrained(args.model_id, torch_dtype=dtype)
+    expected_mel_bins = int(getattr(base.config, "num_mel_bins", 128))
+    max_target_positions = int(getattr(base.config, "max_target_positions", 448))
+    if processor.feature_extractor.feature_size != expected_mel_bins:
+        raise ValueError(
+            f"Mel bin mismatch: feature_extractor={processor.feature_extractor.feature_size} != model={expected_mel_bins}"
         )
-        model = prepare_model_for_kbit_training(model)
+
+    base.config.use_cache = False
+    base.config.forced_decoder_ids = None
+    base.config.suppress_tokens = []
+    base.generation_config.forced_decoder_ids = None
+    if not english_only:
+        base.generation_config.language = args.language
+        base.generation_config.task = "transcribe"
+
+    grad_ckpt = not args.no_grad_ckpt
+    if grad_ckpt:
+        try:
+            base.model.encoder.conv1.register_forward_hook(lambda mod, inp, out: out.requires_grad_(True))
+        except AttributeError:
+            pass
+
+    if args.init_adapter:
+        model = PeftModel.from_pretrained(base, args.init_adapter, is_trainable=True)
     else:
-        model = WhisperForConditionalGeneration.from_pretrained(args.model_id, torch_dtype=dtype)
-
-    expected_mel_bins = int(getattr(model.config, "num_mel_bins", 128))
-    max_target_positions = int(getattr(model.config, "max_target_positions", 448))
-    lock_whisper_generation(model, args.language)
-    model.config.use_cache = False
-
-    train_dir = os.path.join(args.dataset_root, args.doctor, args.batch, "train")
-    val_dir = os.path.join(args.dataset_root, args.doctor, args.batch, "validation")
-    test_dir = os.path.join(args.dataset_root, args.doctor, args.batch, "test")
-
-    assert_split_isolation(train_dir, val_dir, test_dir)
-    train_ds = build_hf_split(train_dir, processor, expected_mel_bins, max_target_positions)
-    val_ds = build_hf_split(val_dir, processor, expected_mel_bins, max_target_positions)
-    print(f"Loaded isolated splits: train={len(train_ds)} clips | validation={len(val_ds)} clips (Mel bins={expected_mel_bins})")
-
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
-        bias="none",
-        target_modules=args.target_modules,
-    )
-    model = get_peft_model(model, lora_cfg)
-    model.enable_input_require_grads()
+        model = get_peft_model(
+            base,
+            LoraConfig(
+                r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                bias="none",
+                target_modules=args.target_modules,
+            ),
+        )
+    # Critical for Tesla T4 FP16 mixed precision: trainable LoRA params must stay FP32 for GradScaler
+    for p in model.parameters():
+        if p.requires_grad and p.dtype != torch.float32:
+            p.data = p.data.float()
     model.print_trainable_parameters()
 
-    from jiwer import wer as jiwer_wer
+    train_ds = ClipDataset(prepare_rows(train_df, train_root, processor.tokenizer, "train", max_target_positions))
+    val_ds = ClipDataset(prepare_rows(val_df, val_root, processor.tokenizer, "validation", max_target_positions))
+    print(f"train clips: {len(train_ds)} | val clips: {len(val_ds)} | mel_bins: {expected_mel_bins}")
 
-    def compute_metrics(pred):
-        pred_ids = pred.predictions
-        label_ids = np.where(pred.label_ids != -100, pred.label_ids, processor.tokenizer.pad_token_id)
-        raw_preds = [t.strip() for t in processor.batch_decode(pred_ids, skip_special_tokens=True)]
-        raw_refs = [t.strip() for t in processor.batch_decode(label_ids, skip_special_tokens=True)]
-
-        norm_pairs = [(normalize_for_wer(r), normalize_for_wer(p)) for r, p in zip(raw_refs, raw_preds) if normalize_for_wer(r)]
-        norm_wer = jiwer_wer([r for r, _ in norm_pairs], [p for _, p in norm_pairs]) if norm_pairs else 0.0
-
-        fmt_pairs = [(r, p) for r, p in zip(raw_refs, raw_preds) if r]
-        raw_wer = jiwer_wer([r for r, _ in fmt_pairs], [p for _, p in fmt_pairs]) if fmt_pairs else 0.0
-        return {
-            "wer": round(float(norm_wer) * 100.0, 2),
-            "raw_wer": round(float(raw_wer) * 100.0, 2),
-        }
-
-    ckpt_dir = os.path.join("checkpoints", args.doctor)
-    adapter_out = os.path.join(args.models_root, "adapters", args.doctor)
-    os.makedirs(adapter_out, exist_ok=True)
-
-    steps_per_epoch = max(1, math.ceil(len(train_ds) / (args.batch_size * args.grad_accum)))
-    total_steps = steps_per_epoch * args.epochs
-    warmup_steps = max(1, int(total_steps * args.warmup_ratio))
-
-    training_args = Seq2SeqTrainingArguments(
-        output_dir=ckpt_dir,
-        per_device_train_batch_size=args.batch_size,
-        per_device_eval_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.grad_accum,
-        learning_rate=args.lr,
-        warmup_steps=warmup_steps,
-        num_train_epochs=args.epochs,
-        bf16=use_bf16,
-        fp16=not use_bf16,
-        gradient_checkpointing=True,
-        eval_strategy="epoch",
-        save_strategy="epoch",
-        predict_with_generate=True,
-        generation_max_length=225,
-        generation_config=model.generation_config,
-        logging_steps=10,
-        load_best_model_at_end=True,
-        metric_for_best_model="wer",
-        greater_is_better=False,
-        save_total_limit=2,
-        remove_unused_columns=False,
-        label_names=["labels"],
-        report_to="none",
+    collator = SpeechSeq2SeqCollator(
+        processor=processor,
+        decoder_start_token_id=base.config.decoder_start_token_id,
+        expected_mel_bins=expected_mel_bins,
+        max_target_positions=max_target_positions,
     )
 
-    trainer_kwargs: dict[str, Any] = {
-        "model": model,
-        "args": training_args,
-        "train_dataset": train_ds,
-        "eval_dataset": val_ds,
-        "data_collator": DataCollatorSpeechSeq2Seq(processor, model.config.decoder_start_token_id, max_target_positions),
-        "compute_metrics": compute_metrics,
-    }
-    if "processing_class" in inspect.signature(Seq2SeqTrainer.__init__).parameters:
-        trainer_kwargs["processing_class"] = processor.feature_extractor
+    strategy = "steps" if args.dry_run else "epoch"
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / (args.batch_size * args.grad_accum)))
+    warmup_steps = 1 if args.dry_run else max(1, int(steps_per_epoch * args.epochs * args.warmup_ratio))
+
+    kw = dict(
+        output_dir=str(ckpt_dir),
+        per_device_train_batch_size=1 if args.dry_run else args.batch_size,
+        per_device_eval_batch_size=1 if args.dry_run else args.batch_size,
+        gradient_accumulation_steps=1 if args.dry_run else args.grad_accum,
+        learning_rate=args.lr,
+        warmup_steps=warmup_steps,
+        num_train_epochs=1 if args.dry_run else args.epochs,
+        max_steps=1 if args.dry_run else -1,
+        lr_scheduler_type="cosine",
+        bf16=use_bf16,
+        fp16=use_fp16,
+        seed=args.seed,
+        save_strategy=strategy,
+        save_steps=1,
+        save_total_limit=2,
+        load_best_model_at_end=True,
+        metric_for_best_model=args.select_metric,
+        greater_is_better=False,
+        predict_with_generate=True,
+        generation_max_length=225,
+        generation_config=base.generation_config,
+        logging_steps=1 if args.dry_run else 10,
+        report_to="none",
+        remove_unused_columns=False,
+        label_names=["labels"],
+        dataloader_num_workers=0 if args.dry_run else 2,
+        gradient_checkpointing=grad_ckpt,
+    )
+    targs_sig = inspect.signature(Seq2SeqTrainingArguments.__init__).parameters
+    if "eval_strategy" in targs_sig:
+        kw["eval_strategy"] = strategy
     else:
-        trainer_kwargs["tokenizer"] = processor.feature_extractor
+        kw["evaluation_strategy"] = strategy
+    if "gradient_checkpointing_kwargs" in targs_sig and grad_ckpt:
+        kw["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+    kw["eval_steps"] = 1
+    targs = Seq2SeqTrainingArguments(**kw)
 
-    trainer = Seq2SeqTrainer(**trainer_kwargs)
+    trainer_kw = dict(
+        args=targs,
+        model=model,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        data_collator=collator,
+        compute_metrics=make_compute_metrics(processor.tokenizer, names, abbrev, keywords),
+        callbacks=[EarlyStoppingCallback(args.patience)] if (args.patience and not args.dry_run) else [],
+    )
+    if "processing_class" in inspect.signature(Seq2SeqTrainer.__init__).parameters:
+        trainer_kw["processing_class"] = processor.feature_extractor
+    else:
+        trainer_kw["tokenizer"] = processor.feature_extractor
+    trainer = Seq2SeqTrainer(**trainer_kw)
+
     trainer.train()
+    final_val = trainer.evaluate()
 
-    model.save_pretrained(adapter_out)
-    processor.save_pretrained(adapter_out)
-    print(f"Saved best LoRA adapter to {adapter_out}")
+    adapter_out.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(adapter_out))
+    processor.save_pretrained(str(adapter_out))
+    size_mb = sum(f.stat().st_size for f in adapter_out.glob("adapter_model*")) / 2**20
+
+    info = {
+        "doctor_id": args.doctor,
+        "batch": args.batch,
+        "base_model": args.model_id,
+        "init_adapter": args.init_adapter,
+        "args": vars(args),
+        "train_clips": len(train_ds),
+        "val_clips": len(val_ds),
+        "best_checkpoint": trainer.state.best_model_checkpoint,
+        "best_metric": trainer.state.best_metric,
+        "val_metrics_best_checkpoint": final_val,
+        "adapter_size_mb": round(size_mb, 2),
+        "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
+        "log_history": trainer.state.log_history,
+    }
+    with open(adapter_out / "training_info.json", "w", encoding="utf-8") as fh:
+        json.dump(info, fh, indent=2, default=str)
+    print(f"\nSaved adapter ({size_mb:.1f} MB) and training_info.json to {adapter_out}")
 
     if args.merge:
-        if args.use_8bit:
-            print("[warn] Skipping --merge because base model was loaded in 8-bit; reloading FP16/BF16 base to merge...")
-            base_fp = WhisperForConditionalGeneration.from_pretrained(args.model_id, torch_dtype=dtype)
-            merged_model = PeftModel.from_pretrained(base_fp, adapter_out).merge_and_unload()
-        else:
-            merged_model = model.merge_and_unload()
-        merged_out = os.path.join(args.models_root, "merged", args.doctor)
-        os.makedirs(merged_out, exist_ok=True)
-        lock_whisper_generation(merged_model, args.language)
-        merged_model.save_pretrained(merged_out)
-        processor.save_pretrained(merged_out)
+        merged_out.mkdir(parents=True, exist_ok=True)
+        merged_model = model.merge_and_unload()
+        merged_model.save_pretrained(str(merged_out))
+        processor.save_pretrained(str(merged_out))
         print(f"Saved merged model to {merged_out}")
 
-    if not args.skip_test and os.path.isdir(test_dir):
-        eval_out = os.path.join(args.outputs_root, args.doctor)
-        os.makedirs(eval_out, exist_ok=True)
-        eval_model = WhisperForConditionalGeneration.from_pretrained(args.model_id, torch_dtype=dtype)
-        eval_model = PeftModel.from_pretrained(eval_model, adapter_out).merge_and_unload()
-        lock_whisper_generation(eval_model, args.language)
-        eval_model.to("cuda").eval()
-
-        t0 = time.time()
-        df_test, hyps = transcribe_split(
-            test_dir, processor, eval_model, "cuda", dtype, args.batch_size, DEFAULT_PROMPT, args.language
-        )
-        elapsed = round(time.time() - t0, 2)
-        durations = pd.to_numeric(df_test["duration"], errors="coerce").fillna(0.0).tolist()
-
-        summary, per_row = compute_dataset_metrics(
-            df_test["transcription"].tolist(),
-            hyps,
-            apply_postprocess=True,
-            normalize_dates=True,
-            medical_terms_path=args.medical_terms,
-            durations_sec=durations,
-            elapsed_sec=elapsed,
-        )
-        summary["split"] = "test"
-        summary["model_id"] = args.model_id
-        summary["adapter_dir"] = adapter_out
-
-        df_test[["file_name", "source_file", "duration", "transcription"]].assign(
-            raw_prediction=hyps,
-            processed_prediction=[r["processed_hyp"] for r in per_row],
-            norm_wer=[r["norm_wer"] for r in per_row],
-            norm_cer=[r["norm_cer"] for r in per_row],
-            date_match=[r["date_match"] for r in per_row],
-            header_char_sim=[r["header_char_sim"] for r in per_row],
-            header_cer=[r["header_cer"] for r in per_row],
-        ).to_csv(os.path.join(eval_out, "lora_test_predictions.csv"), index=False, encoding="utf-8")
-
-        summary_path = os.path.join(eval_out, "lora_test_summary.json")
-        with open(summary_path, "w", encoding="utf-8") as fh:
-            json.dump(summary, fh, indent=2)
-        print(f"\nHeld-out test summary: {json.dumps(summary, indent=2)}")
-
-        if args.baseline_summary and os.path.exists(args.baseline_summary):
-            with open(args.baseline_summary, encoding="utf-8") as fb:
-                b_raw = json.load(fb)
-            base_test = b_raw["test"] if "test" in b_raw and isinstance(b_raw["test"], dict) else b_raw
-            comp_rows = build_comparison(base_test, summary)
-            comp_lines = [
-                "# Baseline vs Fine-Tuned Comparison (test split)\n",
-                "| Metric | Baseline | Fine-Tuned | Delta |",
-                "| :--- | ---: | ---: | ---: |",
-            ]
-            for r in comp_rows:
-                d_str = f"{r['delta']:+.2f}" if r["delta"] is not None else "n/a"
-                comp_lines.append(f"| {r['metric']} | {r['baseline']} | {r['finetuned']} | {d_str} |")
-            comp_txt = "\n".join(comp_lines)
-            print("\n" + comp_txt)
-            with open(os.path.join(eval_out, "comparison_test.md"), "w", encoding="utf-8") as fc:
-                fc.write(comp_txt + "\n")
+    print("\nNext, evaluate on held-out test split with the EXACT same baseline_eval.py path:")
+    print(
+        f"  python baseline_eval.py --doctor {args.doctor} --batch {args.batch} --model-id {args.model_id} "
+        f"--adapter {adapter_out} --splits validation test --final --batch-size {args.batch_size}"
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

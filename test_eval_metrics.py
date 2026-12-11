@@ -1,130 +1,176 @@
-"""
-test_eval_metrics.py: Comprehensive tests for postprocess.py and eval_metrics.py.
+"""Run with: pytest -q test_eval_metrics.py"""
+import pytest
 
-Run:
-    python -m unittest test_eval_metrics.py -v
-"""
-import unittest
-
-from eval_metrics import compute_dataset_metrics, extract_first_date_raw, normalize_for_wer
-from postprocess import (
-    apply_dictation_commands,
-    collapse_spelled_names,
-    format_dates_mdyy,
-    postprocess_transcript,
+from eval_metrics import (
+    collapse_spelled_letters, evaluate, evaluate_both, evaluate_by_group,
+    normalize_lexical, postprocess_prediction, split_header,
 )
+from postprocess import apply_dictation_commands, format_dates_mdyy
+
+REF = "Linda Weiss 11/19/26 OV: The patient is well. Dressing was removed, and flaps are viable."
 
 
-class TestPostProcessProtection(unittest.TestCase):
-    def test_spelled_names_and_acronym_protection(self):
-        self.assertEqual(collapse_spelled_names("Patient J U D I T H 11/3/26"), "Patient JUDITH 11/3/26")
-        self.assertEqual(collapse_spelled_names("J. U. D. I. T. H. 11/3/26"), "JUDITH 11/3/26")
-        self.assertEqual(collapse_spelled_names("J-U-D-I-T-H"), "JUDITH")
-        self.assertEqual(collapse_spelled_names("R O double S"), "ROSS")
-        self.assertEqual(collapse_spelled_names("Patient has C O P D and HIV."), "Patient has COPD and HIV.")
-
-        # Must NOT corrupt valid clinical phrases or sentence boundaries
-        self.assertEqual(collapse_spelled_names("Vitamin D and B 12"), "Vitamin D and B 12")
-        self.assertEqual(collapse_spelled_names("History of A fib"), "History of A fib")
-        self.assertEqual(collapse_spelled_names("Vitamin D. I saw her R cheek and L ear."), "Vitamin D. I saw her R cheek and L ear.")
-        self.assertEqual(collapse_spelled_names("Use a Q tip or a F patch"), "Use a Q tip or a F patch")
-        self.assertEqual(collapse_spelled_names("Patient has double vision"), "Patient has double vision")
-
-    def test_context_aware_dictation_commands(self):
-        # Spoken formatting commands at clause/sentence boundaries
-        self.assertEqual(
-            apply_dictation_commands("Plan follow-up in two weeks period"),
-            "Plan follow-up in two weeks.",
-        )
-        self.assertEqual(
-            apply_dictation_commands("Doing well period Follow up comma one month period"),
-            "Doing well. Follow up, one month.",
-        )
-        self.assertEqual(
-            apply_dictation_commands("OV colon Patient presents with rash new paragraph Plan biopsy period"),
-            "OV: Patient presents with rash\n\nPlan biopsy.",
-        )
-
-        # Clinical nouns 'period' and 'colon' MUST NOT be replaced
-        self.assertEqual(
-            apply_dictation_commands("The patient missed her period last month."),
-            "The patient missed her period last month.",
-        )
-        self.assertEqual(
-            apply_dictation_commands("Over a period of six months symptoms improved."),
-            "Over a period of six months symptoms improved.",
-        )
-        self.assertEqual(
-            apply_dictation_commands("Sigmoid colon is normal with no colon polyp."),
-            "Sigmoid colon is normal with no colon polyp.",
-        )
-
-    def test_date_formatting_mdyy(self):
-        self.assertEqual(format_dates_mdyy("JUDITH 11/03/2026 OV:"), "JUDITH 11/3/26 OV:")
-        self.assertEqual(format_dates_mdyy("JUDITH November 3, 2026 OV:"), "JUDITH 11/3/26 OV:")
-        self.assertEqual(format_dates_mdyy("Vision 20/20 and score 5/10"), "Vision 20/20 and score 5/10")
-
-    def test_end_to_end_postprocess(self):
-        raw = "Patient J U D I T H November 3, 2026 OV colon Follow up in 2 weeks period"
-        self.assertEqual(
-            postprocess_transcript(raw),
-            "Patient JUDITH 11/3/26 OV: Follow up in 2 weeks.",
-        )
+def test_header_basic():
+    h = split_header(REF)
+    assert (h.found, h.name, h.date, h.tag) == (True, "Linda Weiss", "11/19/26", "OV")
+    assert h.body.startswith("The patient is well.")
 
 
-class TestClinicalMetrics(unittest.TestCase):
-    def test_preserves_punctuation_in_raw_metrics(self):
-        refs = ["Patient: JUDITH. Follow up in 2 weeks."]
-        hyp_exact = ["Patient: JUDITH. Follow up in 2 weeks."]
-        hyp_no_punct = ["patient judith follow up in 2 weeks"]
-
-        s_exact, _ = compute_dataset_metrics(refs, hyp_exact, apply_postprocess=False)
-        s_nopunct, _ = compute_dataset_metrics(refs, hyp_no_punct, apply_postprocess=False)
-
-        self.assertEqual(s_exact["raw_wer_pct"], 0.0)
-        self.assertEqual(s_exact["punct_f1_pct"], 100.0)
-        # norm_wer treats them equal acoustically, while raw_wer & punct_f1 catch formatting loss
-        self.assertEqual(s_nopunct["norm_wer_pct"], 0.0)
-        self.assertGreater(s_nopunct["raw_wer_pct"], 25.0)
-        self.assertEqual(s_nopunct["punct_f1_pct"], 0.0)
-
-    def test_name_cer_alongside_wer(self):
-        refs = ["JUDITH 11/3/26 OV: Doing well."]
-        hyp1 = ["JUDETH 11/3/26 OV: Doing well."]  # 1/6 char wrong = 16.67% CER
-        hyp2 = ["JUDE 11/3/26 OV: Doing well."]    # 2/6 chars wrong = 33.33% CER
-
-        s1, _ = compute_dataset_metrics(refs, hyp1, apply_postprocess=False)
-        s2, _ = compute_dataset_metrics(refs, hyp2, apply_postprocess=False)
-
-        self.assertEqual(s1["header_exact_match_pct"], 0.0)
-        self.assertEqual(s2["header_exact_match_pct"], 0.0)
-        self.assertAlmostEqual(s1["header_cer_pct"], 16.67, places=1)
-        self.assertAlmostEqual(s2["header_cer_pct"], 50.0, places=1)
-        self.assertLess(s1["header_cer_pct"], s2["header_cer_pct"])
-
-    def test_dates_numbers_medical_terms_and_speed(self):
-        refs = ["ROSS 11/3/26 OV: Biopsy of R cheek lesion, apply tretinoin 0.05% for 2 weeks. F/U NTTX."]
-        hyps = ["R O double S November 3, 2026 OV colon Biopsy of R cheek lesion, apply tretinoin 0.05% for 2 weeks period F/U NTTX."]
-        summary, _ = compute_dataset_metrics(
-            refs,
-            hyps,
-            apply_postprocess=True,
-            normalize_dates=True,
-            durations_sec=[30.0],
-            elapsed_sec=6.0,
-        )
-        self.assertEqual(summary["date_semantic_acc_pct"], 100.0)
-        self.assertEqual(summary["date_exact_format_acc_pct"], 100.0)
-        self.assertEqual(summary["date_cer_pct"], 0.0)
-        self.assertEqual(summary["numbers_acc_pct"], 100.0)
-        self.assertEqual(summary["medical_term_acc_pct"], 100.0)
-        self.assertEqual(summary["header_exact_match_pct"], 100.0)
-        self.assertEqual(summary["total_audio_min"], 0.5)
-        self.assertEqual(summary["sec_per_audio_min"], 12.0)
-        self.assertEqual(summary["realtime_factor"], 0.2)
-        self.assertEqual(extract_first_date_raw("Patient 11/3/26"), "11/3/26")
-        self.assertEqual(normalize_for_wer("Hello, World!"), "hello world")
+def test_header_without_visit_tag():
+    h = split_header("Linda Weiss 11/19/26 The patient is well.")
+    assert h.found and h.name == "Linda Weiss" and h.tag == "" and h.body.startswith("The patient")
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_header_last_comma_first():
+    assert split_header("Weiss, Linda 11/19/26 OV: ok.").name == "Weiss, Linda"
+
+
+def test_multi_visit_chunk_starts_with_date_only():
+    h = split_header("11/10/26 OV: Patient returns today.")
+    assert h.found and h.name == "" and h.date == "11/10/26" and h.tag == "OV"
+
+
+def test_date_inside_a_sentence_is_not_a_header():
+    assert not split_header("The patient was seen on 11/3/26 for follow up and is doing well.").found
+
+
+def test_date_format_variants_are_canonical():
+    assert split_header("Ann Lee 11/03/2026 OV: x").date == "11/3/26"
+
+
+def test_name_scored_even_when_visit_tag_is_missing():
+    pred = "Linda Weiss 11/19/26 The patient is well. Dressing was removed, and flaps are viable."
+    m = evaluate([REF], [pred])
+    assert m["name_exact_pct"] == 100.0 and m["date_value_pct"] == 100.0
+    assert m["tag_exact_pct"] == 0.0
+
+
+def test_lowercase_name_is_a_case_error_not_a_pass():
+    m = evaluate([REF], [REF.replace("Linda Weiss", "linda weiss")])
+    assert m["name_exact_pct"] == 0.0 and m["name_case_insensitive_pct"] == 100.0
+    assert m["name_case_errors"] == 1
+    assert m["wer_lexical_pct"] == 0.0
+    assert m["wer_strict_pct"] > 0
+
+
+def test_name_cer_alongside_wer():
+    r = "Judith Lee 11/3/26 OV: Doing well."
+    m1 = evaluate([r], ["Judeth Lee 11/3/26 OV: Doing well."])
+    m2 = evaluate([r], ["Jude Lee 11/3/26 OV: Doing well."])
+    assert m1["name_exact_pct"] == 0.0 and m2["name_exact_pct"] == 0.0
+    assert m1["name_cer_pct"] < m2["name_cer_pct"]
+
+
+def test_date_format_difference_is_not_a_word_error_but_is_a_format_error():
+    m = evaluate(["Ann Lee 11/3/26 OV: ok."], ["Ann Lee 11/03/2026 OV: ok."])
+    assert m["wer_lexical_pct"] == 0.0
+    assert m["date_value_pct"] == 100.0 and m["date_format_pct"] == 0.0
+    assert m["date_cer_pct"] > 0.0
+
+
+def test_period_in_wrong_place_is_penalised():
+    m = evaluate(["a b. c d"], ["a b c d."])
+    assert m["period_precision_pct"] == 0.0 and m["period_recall_pct"] == 0.0 and m["period_f1_pct"] == 0.0
+
+
+def test_correct_punctuation_scores_100():
+    m = evaluate([REF], [REF])
+    assert m["period_f1_pct"] == 100.0 and m["comma_f1_pct"] == 100.0 and m["colon_f1_pct"] == 100.0
+    assert m["wer_strict_pct"] == 0.0 and m["word_case_acc_pct"] == 100.0
+
+
+def test_date_slashes_do_not_count_as_punctuation():
+    m = evaluate(["seen on 11/3/26 today"], ["seen on 12/9/25 today"])
+    assert m["period_support"] == 0 and m["period_f1_pct"] is None
+
+
+def test_context_safe_spoken_command_layer2():
+    # Clinical nouns MUST be protected even when Layer-2 postprocessing runs
+    clin = "Her last menstrual period was in May. Over a period of six months sigmoid colon cancer improved."
+    assert apply_dictation_commands(clin) == clin
+    assert postprocess_prediction(clin) == clin
+
+    # Actual spoken trailing/clause commands ARE repaired cleanly in Layer 2
+    spoken = "Linda Weiss November 3, 2026 OV colon Biopsy done period Follow up comma one month period"
+    assert postprocess_prediction(spoken) == "Linda Weiss 11/3/26 OV: Biopsy done. Follow up, one month."
+    # Ratios like 20/20 are never turned into dates
+    assert format_dates_mdyy("Vision 20/20 and ratio 5/10") == "Vision 20/20 and ratio 5/10"
+
+
+def test_abbreviations_expand_in_body_only():
+    ab = {"f/u": "follow up", "r": "right"}
+    assert normalize_lexical("Ronnie R Price 11/3/26 OV: R side, F/U soon.", ab) == \
+        "ronnie r price 11_3_26 ov right side follow up soon"
+    m = evaluate(["Ann Lee 11/3/26 OV: Will F/U next week."], ["Ann Lee 11/3/26 OV: Will follow up next week."], abbrev=ab)
+    assert m["wer_lexical_pct"] == 0.0
+    m2 = evaluate(["Ann Lee 11/3/26 OV: Will F/U next week."], ["Ann Lee 11/3/26 OV: Will follow up next week."])
+    assert m2["wer_lexical_pct"] > 0
+
+
+def test_numbers_medical_terms_and_speed():
+    ref = "Linda Weiss 11/3/26 OV: Biopsy of R cheek lesion, apply tretinoin 0.05% for 2 weeks. NTTX."
+    m = evaluate([ref], [ref], durations_sec=[30.0], elapsed_sec=6.0)
+    assert m["numbers_acc_pct"] == 100.0 and m["numbers_samples"] == 2
+    assert m["medical_term_acc_pct"] == 100.0 and m["medical_term_samples"] >= 4
+    assert m["total_audio_min"] == 0.5 and m["sec_per_audio_min"] == 12.0 and m["realtime_factor"] == 0.2
+
+
+def test_hallucinated_and_missing_headers_are_counted():
+    body = "The patient is well."
+    m = evaluate([body, "Ann Lee 11/3/26 OV: ok."], ["Bob Ray 1/1/26 OV: " + body, "ok."])
+    assert m["false_header_clips"] == 1 and m["missing_header_clips"] == 1
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("J U D I T H", "Judith"),
+    ("J. U. D. I. T. H.", "Judith"),
+    ("J-U-D-I-T-H", "Judith"),
+    ("Linda W E I S S", "Linda Weiss"),
+    ("L-I-N-D-A, W-E-I-S-S", "Linda Weiss"),
+    ("Weiss W E I S S", "Weiss"),
+    ("W E I double S", "Weiss"),
+    ("Mary-Ann Lee", "Mary-Ann Lee"),
+])
+def test_collapse_without_name_list(raw, expected):
+    assert collapse_spelled_letters(raw) == expected
+
+
+def test_collapse_splits_first_and_last_name_with_name_list():
+    names = ["Ronnie", "Price", "O'Brien"]
+    assert collapse_spelled_letters("R O N N I E P R I C E", names) == "Ronnie Price"
+    assert collapse_spelled_letters("O B R I E N", names) == "O'Brien"
+
+
+def test_postprocess_touches_header_letters_only_and_protects_body():
+    pred = "R O N N I E P R I C E 11/3/26 OV: Take Vitamin D and B 12 for A fib, also A B C."
+    out = postprocess_prediction(pred, ["Ronnie", "Price"])
+    assert out == "Ronnie Price 11/3/26 OV: Take Vitamin D and B 12 for A fib, also A B C."
+
+
+def test_postprocess_changes_headline_score_only_when_asked():
+    ref = "Ronnie Price 11/3/26 OV: Doing well."
+    pred = "R O N N I E P R I C E 11/3/26 OV: Doing well."
+    both = evaluate_both([ref], [pred], names=["Ronnie", "Price"])
+    assert both["raw"]["name_exact_pct"] == 0.0
+    assert both["postprocessed"]["name_exact_pct"] == 100.0
+
+
+def test_empty_and_robustness():
+    m = evaluate(["Ann Lee 11/3/26 OV: ok."], [""])
+    assert m["wer_lexical_pct"] == 100.0 and m["missing_header_clips"] == 1
+    m2 = evaluate(["", "a b"], ["x", "a b"])
+    assert m2["wer_lexical_pct"] == 0.0 and m2["empty_references_skipped"] == 1
+    with pytest.raises(ValueError):
+        evaluate(["a"], ["a", "b"])
+    ref = "The patient's flap is viable."
+    pred = "The patient\u2019s\u00a0flap is viable."
+    assert evaluate([ref], [pred])["wer_strict_pct"] == 0.0
+
+
+def test_per_clip_records_and_groups():
+    refs = [REF, "Ann Lee 11/3/26 OV: ok."]
+    preds = [REF, "Ann Lee 11/3/26 OV: not ok."]
+    m, rows = evaluate(refs, preds, return_per_clip=True)
+    assert len(rows) == 2 and rows[0]["wer_lexical"] == 0.0 and rows[1]["wer_lexical"] > 0
+    g = evaluate_by_group(refs, preds, ["dr1", "dr2"])
+    assert g["dr1"]["wer_lexical_pct"] == 0.0 and g["dr2"]["wer_lexical_pct"] > 0

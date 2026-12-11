@@ -1,10 +1,10 @@
 """
-compare_runs.py: Print and save a side-by-side comparison between baseline and
-fine-tuned evaluation summaries across all clinical ASR metrics.
+compare_runs.py: Side-by-side comparison between baseline and fine-tuned
+metrics.json (comparing RAW headline output and optional postprocessed output).
 
 Usage:
-    python compare_runs.py --baseline outputs/evaluations/DC-22248/baseline_whisper-large-v3-turbo_summary.json ^
-        --finetuned outputs/evaluations/DC-22248/lora_test_summary.json --split test
+    python compare_runs.py --baseline outputs/evaluations/DC-22248/baseline/metrics.json ^
+        --finetuned outputs/evaluations/DC-22248/lora/metrics.json --split test --mode raw
 """
 from __future__ import annotations
 
@@ -13,24 +13,37 @@ import json
 import os
 
 METRICS = [
-    ("norm_wer_pct", "Normalized WER (%)", "lower"),
-    ("raw_wer_pct", "Raw WER w/ Punct (%)", "lower"),
-    ("norm_cer_pct", "Normalized CER (%)", "lower"),
-    ("raw_cer_pct", "Raw CER (%)", "lower"),
-    ("medical_term_acc_pct", "Medical/Clinical Terms Acc (%)", "higher"),
+    ("wer_lexical_pct", "Lexical WER (%)", "lower"),
+    ("wer_strict_pct", "Strict WER w/ Case+Punct (%)", "lower"),
+    ("wer_lexical_body_pct", "Body Lexical WER (%)", "lower"),
+    ("cer_lexical_pct", "Lexical CER (%)", "lower"),
+    ("cer_strict_pct", "Strict CER (%)", "lower"),
+    ("medical_term_acc_pct", "Medical Terminology Acc (%)", "higher"),
     ("numbers_acc_pct", "Numbers Acc (%)", "higher"),
-    ("date_semantic_acc_pct", "Date Semantic Acc (%)", "higher"),
-    ("date_exact_format_acc_pct", "Date M/D/YY Format Acc (%)", "higher"),
+    ("name_exact_pct", "Patient Name Exact Match (%)", "higher"),
+    ("name_case_insensitive_pct", "Patient Name Case-Insensitive (%)", "higher"),
+    ("name_cer_pct", "Patient Name CER (%)", "lower"),
+    ("date_value_pct", "Date Value Acc (%)", "higher"),
+    ("date_format_pct", "Date M/D/YY Format Acc (%)", "higher"),
     ("date_cer_pct", "Date CER (%)", "lower"),
-    ("header_exact_match_pct", "Patient Name Exact Match (%)", "higher"),
-    ("header_cer_pct", "Patient Name CER (%)", "lower"),
-    ("punct_f1_pct", "Punctuation Compliance F1 (%)", "higher"),
+    ("tag_exact_pct", "Visit Tag Exact Acc (%)", "higher"),
+    ("word_case_acc_pct", "Word Case Acc (%)", "higher"),
+    ("period_f1_pct", "Period Punct F1 (%)", "higher"),
+    ("comma_f1_pct", "Comma Punct F1 (%)", "higher"),
+    ("colon_f1_pct", "Colon Punct F1 (%)", "higher"),
+    ("punct_micro_f1_pct", "Punctuation Micro-F1 (%)", "higher"),
     ("sec_per_audio_min", "Processing Time (sec / audio min)", "lower"),
 ]
 
 
-def _pick_split(data: dict, split: str) -> dict:
-    return data[split] if split in data and isinstance(data[split], dict) else data
+def _extract_metrics(data: dict, split: str, mode: str) -> dict:
+    if "splits" in data and split in data["splits"]:
+        split_obj = data["splits"][split]
+        return split_obj[mode] if mode in split_obj else split_obj
+    if split in data and isinstance(data[split], dict):
+        obj = data[split]
+        return obj[mode] if mode in obj else obj
+    return data[mode] if mode in data and isinstance(data[mode], dict) else data
 
 
 def build_comparison(base_summary: dict, tuned_summary: dict) -> list[dict]:
@@ -50,21 +63,22 @@ def build_comparison(base_summary: dict, tuned_summary: dict) -> list[dict]:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Compare baseline vs fine-tuned Whisper summaries.")
-    p.add_argument("--baseline", required=True, help="Path to baseline summary JSON")
-    p.add_argument("--finetuned", required=True, help="Path to fine-tuned summary JSON")
-    p.add_argument("--split", default="test", help="Split key to compare (default: test)")
+    p = argparse.ArgumentParser(description="Compare baseline vs fine-tuned Whisper metrics.json.")
+    p.add_argument("--baseline", required=True, help="Path to baseline metrics.json")
+    p.add_argument("--finetuned", required=True, help="Path to fine-tuned metrics.json")
+    p.add_argument("--split", default="test", help="Split name (default: test)")
+    p.add_argument("--mode", default="raw", choices=["raw", "postprocessed"], help="Headline raw vs postprocessed")
     p.add_argument("--out", default=None, help="Optional output markdown report path")
     args = p.parse_args()
 
     with open(args.baseline, encoding="utf-8") as fb:
-        base = _pick_split(json.load(fb), args.split)
+        base = _extract_metrics(json.load(fb), args.split, args.mode)
     with open(args.finetuned, encoding="utf-8") as ft:
-        tuned = _pick_split(json.load(ft), args.split)
+        tuned = _extract_metrics(json.load(ft), args.split, args.mode)
 
     rows = build_comparison(base, tuned)
     lines = [
-        f"# Baseline vs Fine-Tuned Comparison ({args.split} split)\n",
+        f"# Baseline vs Fine-Tuned Comparison ({args.split} split, mode={args.mode})\n",
         "| Metric | Baseline | Fine-Tuned | Delta |",
         "| :--- | ---: | ---: | ---: |",
     ]
@@ -75,7 +89,7 @@ def main() -> None:
     report = "\n".join(lines)
     print(report)
 
-    out_path = args.out or os.path.join(os.path.dirname(args.finetuned), f"comparison_{args.split}.md")
+    out_path = args.out or os.path.join(os.path.dirname(args.finetuned), f"comparison_{args.split}_{args.mode}.md")
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(report + "\n")
     print(f"\nSaved comparison to {out_path}")

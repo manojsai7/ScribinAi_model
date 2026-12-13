@@ -254,7 +254,14 @@ class TranscriberEngine:
         self, loaded: _LoadedBackend, chunk_audio: np.ndarray, initial_prompt: str = ""
     ) -> str:
         if loaded.backend in ("ct2", "ct2_base"):
-            kw: Dict[str, Any] = {"language": "en", "task": "transcribe", "beam_size": 1, "vad_filter": False}
+            kw: Dict[str, Any] = {
+                "language": "en",
+                "task": "transcribe",
+                "beam_size": 1,
+                "vad_filter": False,
+                "suppress_tokens": None,
+                "condition_on_previous_text": False,
+            }
             if initial_prompt.strip():
                 kw["initial_prompt"] = initial_prompt.strip()
             segs, _ = loaded.model.transcribe(chunk_audio, **kw)

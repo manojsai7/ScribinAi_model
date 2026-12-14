@@ -26,7 +26,7 @@ SPLITS = ("train", "validation", "test")
 EXPECTED_SR = 16000
 MAX_DUR = 28.0
 FILLER_RE = re.compile(r"\b(?:um+|uh+|er+|eh+)\b", re.IGNORECASE)
-FOOTER_RE = re.compile(r"(?:[A-Z]{2,5}/pmt|dictated\s+but\s+not\s+proofread)", re.IGNORECASE)
+FOOTER_RE = re.compile(r"(?:(?:[A-Z]{2,5})?/pmt|dictated\s+but\s+not\s+proof\s*read)", re.IGNORECASE)
 
 
 def main():

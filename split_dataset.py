@@ -60,7 +60,10 @@ MIN_RMS = 1e-4
 MIN_SPEECH_RATIO = 0.25
 MIN_CPS, MAX_CPS = 1.0, 25.0
 
-FOOTER_LINE_RE = re.compile(r"^[A-Z]{2,5}/pmt\s+dictated\s+but\s+not\s+proofread\.?$", re.IGNORECASE)
+FOOTER_LINE_RE = re.compile(
+    r"^(?:(?:[A-Z]{2,5})?/pmt(?:\s+dictated\s+but\s+not\s+proof\s*read\.?)?|dictated\s+but\s+not\s+proof\s*read\.?)$",
+    re.IGNORECASE,
+)
 UNSURE_TAG_RE = re.compile(r"</?UNSURE>", re.IGNORECASE)
 UNIN_TAG_RE = re.compile(r"<(?:UNIN|INAUDIBLE_SPEECH)\s*/?>", re.IGNORECASE)
 BLANK_MARKER_RE = re.compile(r"_{2,}(?:\s*\d{1,2}:\d{2})?")
@@ -217,12 +220,93 @@ def load_audio_16k_mono(path):
     return np.frombuffer(raw, dtype=np.float32).copy()
 
 
+# ----------------------------- chunk/header boundaries ----------------------
+_HEADER_KEY_PREFIX_RE = re.compile(
+    r"^(?:patient|name|date|dos|dob|visit|mrn|id|account|acct|doctor|physician|provider|age|sex|gender|re)\b",
+    re.IGNORECASE,
+)
+_SINGLE_UPPER_RE = re.compile(r"^[A-Z]\.?$")
+_SINGLE_UPPER_NEXT_RE = re.compile(r"^[A-Z][.,;:]?$")
+
+
+def tag_header_and_atomic_tokens(doc_entries):
+    """Mark opening patient-name/metadata header spans and atomic tokens so make_chunks
+    never cuts mid-patient-name, mid-header-key-value, or mid-spelled-letter run."""
+    if not doc_entries:
+        return doc_entries
+
+    paras = []
+    cur = []
+    for idx, entry in enumerate(doc_entries):
+        entry.setdefault("in_header", False)
+        entry.setdefault("no_split_after", False)
+        entry.setdefault("header_boundary", False)
+        cur.append(idx)
+        if entry.get("para_end"):
+            paras.append(cur)
+            cur = []
+    if cur:
+        paras.append(cur)
+
+    header_para_idxs = set()
+    if paras:
+        p0 = paras[0]
+        # Line 0 is the opening patient name / title line unless transcript lacks line breaks
+        if len(p0) <= 12:
+            header_para_idxs.add(0)
+        for p_idx in range(1, min(4, len(paras))):
+            if (p_idx - 1) not in header_para_idxs:
+                break
+            p_indices = paras[p_idx]
+            if len(p_indices) > 10:
+                break
+            p_texts = [doc_entries[i]["text"] for i in p_indices]
+            has_colon_key = any(t.endswith(":") for t in p_texts[:5])
+            starts_meta = bool(p_texts and _HEADER_KEY_PREFIX_RE.match(p_texts[0]))
+            ends_sentence = bool(p_texts and p_texts[-1][-1] in ".?!" and len(p_texts) > 5)
+            if has_colon_key or (starts_meta and not ends_sentence):
+                header_para_idxs.add(p_idx)
+            else:
+                break
+
+    for p_idx in sorted(header_para_idxs):
+        p_indices = paras[p_idx]
+        for pos, i in enumerate(p_indices):
+            doc_entries[i]["in_header"] = True
+            if pos < len(p_indices) - 1:
+                doc_entries[i]["no_split_after"] = True
+        if (p_idx + 1) in header_para_idxs and p_indices:
+            doc_entries[p_indices[-1]]["header_boundary"] = True
+
+    # Document-wide atomic protections: colon labels and spelled single uppercase letters (e.g. J O H N)
+    for i in range(len(doc_entries)):
+        txt = doc_entries[i]["text"]
+        if txt.endswith(":") and i < len(doc_entries) - 1:
+            doc_entries[i]["no_split_after"] = True
+        if (
+            i < len(doc_entries) - 1
+            and _SINGLE_UPPER_RE.match(txt)
+            and _SINGLE_UPPER_NEXT_RE.match(doc_entries[i + 1]["text"])
+        ):
+            doc_entries[i]["no_split_after"] = True
+
+    return doc_entries
+
+
 # ----------------------------- anchor alignment -----------------------------
 def align_via_asr(audio, body_lines, asr_model, speech_ts):
     """Align transcript words onto audio timeline using faster-whisper word timestamps
     plus SequenceMatcher anchor filtering & smooth linear interpolation."""
     total_dur = len(audio) / TARGET_SR
-    segs, _ = asr_model.transcribe(audio, word_timestamps=True, vad_filter=False)
+    segs, _ = asr_model.transcribe(
+        audio,
+        word_timestamps=True,
+        vad_filter=True,
+        beam_size=1,
+        best_of=1,
+        temperature=0.0,
+        condition_on_previous_text=False,
+    )
     asr_words = []
     for s in segs:
         for w in (s.words or []):
@@ -234,10 +318,10 @@ def align_via_asr(audio, body_lines, asr_model, speech_ts):
     if not words or not asr_words:
         return []
 
-    doc_entries = [
+    doc_entries = tag_header_and_atomic_tokens([
         {"text": w, "start": None, "end": None, "has_unin": bool(u), "para_end": bool(pe)}
         for w, u, pe in zip(words, flags, para_ends)
-    ]
+    ])
 
     doc_flat, doc_map = [], []
     for idx, w in enumerate(words):
@@ -333,6 +417,15 @@ def align_via_asr(audio, body_lines, asr_model, speech_ts):
 
 
 # ----------------------------- chunking & checks ----------------------------
+def _score_split_boundary(window, cur, k):
+    gap = max(0.0, cur[k + 1]["start"] - window[k]["end"])
+    last_ch = window[k]["text"][-1]
+    sent_bonus = 3.0 if last_ch in ".?!" else (-2.0 if last_ch == ":" else 0.0)
+    para_bonus = 4.0 if window[k].get("para_end") else 0.0
+    hdr_penalty = -25.0 if window[k].get("header_boundary") else 0.0
+    return gap + sent_bonus + para_bonus + hdr_penalty
+
+
 def make_chunks(words):
     chunks, cur = [], []
     for w in words:
@@ -340,17 +433,24 @@ def make_chunks(words):
         while cur[-1]["end"] - cur[0]["start"] > MAX_CHUNK_DUR and len(cur) > 1:
             window = cur[:-1]
             lo = cur[0]["start"] + 0.50 * MAX_CHUNK_DUR
-            best, best_score = len(window) - 1, -1.0
+            best, best_score = None, -1e9
             for k in range(len(window)):
-                if window[k]["end"] < lo:
+                if window[k]["end"] < lo or window[k].get("no_split_after"):
                     continue
-                gap = max(0.0, cur[k + 1]["start"] - window[k]["end"])
-                last_ch = window[k]["text"][-1]
-                sent_bonus = 3.0 if last_ch in ".?!" else (-2.0 if last_ch == ":" else 0.0)
-                para_bonus = 4.0 if window[k].get("para_end") else 0.0
-                score = gap + sent_bonus + para_bonus
+                score = _score_split_boundary(window, cur, k)
                 if score > best_score:
                     best, best_score = k, score
+            if best is None:
+                # Avoid cutting inside an opening patient name / header / spelled-letter run
+                for k in range(len(window) - 1, -1, -1):
+                    if window[k].get("no_split_after"):
+                        continue
+                    pos_bias = 0.05 * ((window[k]["end"] - cur[0]["start"]) / MAX_CHUNK_DUR)
+                    score = _score_split_boundary(window, cur, k) + pos_bias
+                    if score > best_score:
+                        best, best_score = k, score
+            if best is None:
+                best = len(window) - 1
             chunks.append(cur[:best + 1])
             cur = cur[best + 1:]
     if cur:

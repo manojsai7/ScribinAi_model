@@ -109,6 +109,18 @@ def test_collator_masks_only_padding_strips_bos_and_checks_mels_and_448():
     with pytest.raises(ValueError, match="448"):
         coll([{"audio": np.zeros(1600, np.float32), "labels": [50258] + list(range(450))}])
 
+    # When label_smoothing > 0 is enabled, collator must emit shifted decoder_input_ids
+    coll_ls = T.SpeechSeq2SeqCollator(
+        proc, decoder_start_token_id=50258, expected_mel_bins=128, pad_token_id=0, include_decoder_input_ids=True
+    )
+    out_ls = coll_ls([
+        {"audio": np.zeros(1600, np.float32), "labels": [50258, 10, 20, 50257]},
+        {"audio": np.zeros(1600, np.float32), "labels": [50258, 10, 50257]},
+    ])
+    assert out_ls["labels"].shape == out_ls["decoder_input_ids"].shape
+    assert out_ls["decoder_input_ids"][0].tolist() == [50258, 10, 20]
+    assert out_ls["decoder_input_ids"][1].tolist() == [50258, 10, 50257]
+
 
 def _audio_root(tmp_path, n=3, sr=16000):
     root = tmp_path / "split"

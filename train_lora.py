@@ -266,6 +266,8 @@ class SpeechSeq2SeqCollator:
     expected_mel_bins: int = 128
     max_target_positions: int = 448
     input_dtype: Optional[Any] = None
+    pad_token_id: Optional[int] = None
+    include_decoder_input_ids: bool = False
 
     def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, Any]:
         batch = self.processor.feature_extractor(
@@ -286,6 +288,14 @@ class SpeechSeq2SeqCollator:
                 f"Collated labels length {labels.shape[1]} exceeds max_target_positions={self.max_target_positions}"
             )
         batch["labels"] = labels
+        if self.include_decoder_input_ids and labels.shape[1] > 0:
+            import torch
+            pad_id = self.pad_token_id if self.pad_token_id is not None else self.processor.tokenizer.pad_token_id
+            dec_ids = torch.empty_like(labels)
+            dec_ids[:, 1:] = labels[:, :-1]
+            dec_ids[:, 0] = self.decoder_start_token_id
+            dec_ids = dec_ids.masked_fill(dec_ids == -100, int(pad_id))
+            batch["decoder_input_ids"] = dec_ids
         return batch
 
 
@@ -461,6 +471,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         expected_mel_bins=expected_mel_bins,
         max_target_positions=max_target_positions,
         input_dtype=dtype,
+        pad_token_id=base.config.pad_token_id,
+        include_decoder_input_ids=(args.label_smoothing > 0),
     )
 
     strategy = "steps" if args.dry_run else "epoch"

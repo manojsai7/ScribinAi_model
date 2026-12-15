@@ -174,3 +174,17 @@ def test_per_clip_records_and_groups():
     assert len(rows) == 2 and rows[0]["wer_lexical"] == 0.0 and rows[1]["wer_lexical"] > 0
     g = evaluate_by_group(refs, preds, ["dr1", "dr2"])
     assert g["dr1"]["wer_lexical_pct"] == 0.0 and g["dr2"]["wer_lexical_pct"] > 0
+
+
+def test_structured_clinic_headers_and_preserve_date_style():
+    hdr_text = "FOLLOWUP NOTE Patient Name: Gladys Vidro Record #: 23456 Date: 11/17/2026 History of neck pain."
+    h = split_header(hdr_text)
+    assert h.found and h.name == "Gladys Vidro" and h.date_raw == "11/17/2026" and h.date == "11/17/26"
+    assert h.body == "History of neck pain."
+
+    h2 = split_header("JOHN DOE DATE OF SERVICE: 11/17/2026 Patient returns today.")
+    assert h2.found and h2.name == "JOHN DOE" and h2.date_raw == "11/17/2026"
+
+    spelled = "FOLLOWUP NOTE Patient Name: R O N N I E P R I C E Record #: 23456 Date: 11/17/2026 Neck pain."
+    out = postprocess_prediction(spelled, ["Ronnie", "Price"], date_style="preserve", name_case="title")
+    assert out == "FOLLOWUP NOTE Patient Name: Ronnie Price Record #: 23456 Date: 11/17/2026 Neck pain."

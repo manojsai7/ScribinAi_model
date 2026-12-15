@@ -123,11 +123,24 @@ _HAS_SPELLED_HINT = re.compile(
     r"|\bdouble\s+[A-Za-z]\b)",
     re.IGNORECASE,
 )
+_HEAD_DATE_LABEL_RE = re.compile(
+    r"(?:^|\s)\b(?:date(?:\s+of\s+(?:service|consultation|visit|exam|evaluation|dictation|birth))?|"
+    r"dos|dob|visit\s+date|dictation\s+date)\s*:\s*$",
+    re.IGNORECASE,
+)
+_LABELED_HEADER_NAME_RE = re.compile(
+    r"\b(?:patient\s+name|patient|name)\s*:\s*(.*?)(?=\s*\b(?:record\s*#|mrn\s*#?|chart\s*#?|id\s*#?|acct\s*#?|date(?:\s+of\s+[a-z]+)?|dos|dob|visit\s+date|dictation\s+date)\s*:|$)",
+    re.IGNORECASE,
+)
 
 
-def collapse_spelled_letters(text: str, names: Optional[Iterable[str]] = None) -> str:
+def collapse_spelled_letters(
+    text: str,
+    names: Optional[Iterable[str]] = None,
+    name_case: str = "title",
+) -> str:
     """'R O N N I E P R I C E' | 'J. U. D. I. T. H.' | 'J-U-D-I-T-H' | 'W E I double S'
-    -> Title Case words (matching clinic 'Linda Weiss' style). Intended for HEADER only."""
+    -> Title Case (or UPPER if name_case='upper'). Intended for HEADER only."""
     canon: Dict[str, str] = {}
     for nm in names or ():
         key = re.sub(r"[^a-z]", "", nm.lower())
@@ -141,7 +154,9 @@ def collapse_spelled_letters(text: str, names: Optional[Iterable[str]] = None) -
     prev: Optional[str] = None
 
     def render(word: str) -> str:
-        return canon.get(word, word.capitalize())
+        if word in canon:
+            return canon[word]
+        return word.upper() if name_case == "upper" else word.capitalize()
 
     def flush() -> None:
         nonlocal run, raw, prev
@@ -270,27 +285,47 @@ def postprocess_prediction(
     max_header_tokens: int = 40,
     rewrite_commands: bool = True,
     normalize_dates: bool = True,
+    date_style: str = "mdyy",
+    name_case: str = "title",
 ) -> str:
     """Layer-2 deterministic repair:
-      1. Collapse spelled-out letters strictly in the header (before first date; Title Case).
+      1. Collapse spelled-out letters strictly in the header (before first date).
       2. Safely normalize leftover spoken dictation commands (context-guarded).
-      3. Standardize header/calendar dates to clinic M/D/YY style.
+      3. Optionally standardize header/calendar dates ('mdyy' vs 'preserve').
     Never modifies acronyms/phrases inside the clinical body."""
     t = clean_ws(text)
     if rewrite_commands:
         t = apply_dictation_commands(t)
-    if normalize_dates:
+    if normalize_dates and date_style == "mdyy":
         t = format_dates_mdyy(t)
     m = DATE_RE.search(t)
     if not m:
         return t
     raw_head = t[:m.start()]
-    head_words = raw_head.split()
+    lm = _LABELED_HEADER_NAME_RE.search(raw_head)
+    if lm:
+        head_name = lm.group(1).strip()
+        head_words = head_name.split()
+        if (
+            len(head_words) > max_header_tokens
+            or any(w.lower().strip(".,'-") in _NOT_HEADER_WORDS for w in head_words)
+            or not _HAS_SPELLED_HINT.search(head_name)
+        ):
+            return t
+        collapsed = collapse_spelled_letters(head_name, names, name_case=name_case)
+        rebuilt_head = f"{raw_head[:lm.start(1)]}{collapsed}{raw_head[lm.end(1):]}"
+        return clean_ws(f"{rebuilt_head} {t[m.start():]}")
+
+    lbl_m = _HEAD_DATE_LABEL_RE.search(raw_head)
+    label_suffix = lbl_m.group(0).strip() if lbl_m else ""
+    head_name = raw_head[:lbl_m.start()].strip() if lbl_m else raw_head
+    head_words = head_name.split()
     if (
         len(head_words) > max_header_tokens
         or any(w.lower().strip(".,'-") in _NOT_HEADER_WORDS for w in head_words)
-        or not _HAS_SPELLED_HINT.search(raw_head)
+        or not _HAS_SPELLED_HINT.search(head_name)
     ):
         return t
-    head = collapse_spelled_letters(raw_head, names)
-    return clean_ws(f"{head} {t[m.start():]}")
+    head = collapse_spelled_letters(head_name, names, name_case=name_case)
+    mid = f" {label_suffix} " if label_suffix else " "
+    return clean_ws(f"{head}{mid}{t[m.start():]}")

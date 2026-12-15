@@ -149,15 +149,47 @@ def test_split_isolation_real_and_synthetic():
     with pytest.raises(RuntimeError, match="Data leakage"):
         T.assert_split_isolation(tr, va)
 
-    ds_dir = os.path.join("dataset", "DC-22248", "nov_2026")
-    if os.path.isdir(ds_dir):
-        tr_df = pd.read_csv(os.path.join(ds_dir, "train", "metadata.csv"), dtype=str, keep_default_na=False)
-        va_df = pd.read_csv(os.path.join(ds_dir, "validation", "metadata.csv"), dtype=str, keep_default_na=False)
-        te_df = pd.read_csv(os.path.join(ds_dir, "test", "metadata.csv"), dtype=str, keep_default_na=False)
-        T.assert_split_isolation(tr_df, va_df, te_df)
-        qc_kept = T.filter_with_qc(tr_df, os.path.join("outputs", "qc", "DC-22248", "nov_2026", "qc_metrics.csv"), "train")
-        assert len(qc_kept) == 479
-        assert (len(tr_df), len(va_df), len(te_df)) == (479, 59, 59)
+    # Different source files sharing the same patient ID must also fail isolation
+    tr_pid = pd.DataFrame([{"source_file": "DC-22089_SMITH_1001_2026-11-17T100000Z.m4a"}])
+    te_pid = pd.DataFrame([{"source_file": "DC-22089_SMITH_1001_2026-11-20T110000Z.m4a"}])
+    with pytest.raises(RuntimeError, match="Patient-ID data leakage"):
+        T.assert_split_isolation(tr_pid, pd.DataFrame([{"source_file": "DC-22089_OTHER_2002_a.m4a"}]), te_pid)
+
+    for doc, counts in (("DC-22248", (479, 59, 59)), ("DC-22089", (518, 63, 58)), ("DC-22380", (989, 127, 124))):
+        ds_dir = os.path.join("dataset", doc, "nov_2026")
+        if os.path.isdir(ds_dir):
+            tr_df = pd.read_csv(os.path.join(ds_dir, "train", "metadata.csv"), dtype=str, keep_default_na=False)
+            va_df = pd.read_csv(os.path.join(ds_dir, "validation", "metadata.csv"), dtype=str, keep_default_na=False)
+            te_df = pd.read_csv(os.path.join(ds_dir, "test", "metadata.csv"), dtype=str, keep_default_na=False)
+            T.assert_split_isolation(tr_df, va_df, te_df)
+            assert (len(tr_df), len(va_df), len(te_df)) == counts
+            if doc == "DC-22248":
+                qc_kept = T.filter_with_qc(tr_df, os.path.join("outputs", "qc", doc, "nov_2026", "qc_metrics.csv"), "train")
+                assert len(qc_kept) == counts[0]
+
+
+def test_detect_clinic_style_and_overfit_summary():
+    df_4yr = pd.DataFrame({
+        "transcription": [
+            "FOLLOWUP NOTE Patient Name: Gladys Vidro Record #: 123 Date: 11/17/2026 Pain improved.",
+            "FOLLOWUP NOTE Patient Name: Ann Lee Record #: 456 Date: 11/19/2026 Doing well.",
+        ]
+    })
+    assert T.detect_clinic_style(df_4yr) == {"date_style": "preserve", "name_case": "title"}
+
+    df_2yr = pd.DataFrame({
+        "transcription": [
+            "Linda Weiss 11/3/26 OV: Doing well.",
+            "Bob Ray 11/5/26 OV: Good healing.",
+        ]
+    })
+    assert T.detect_clinic_style(df_2yr) == {"date_style": "mdyy", "name_case": "title"}
+
+    rows = T.summarize_overfit_history([
+        {"epoch": 1.0, "loss": 0.9},
+        {"epoch": 1.0, "eval_loss": 0.4, "eval_wer_strict": 14.2, "eval_name_cer": 4.0},
+    ])
+    assert len(rows) == 1 and rows[0]["train_loss"] == 0.9 and rows[0]["eval_loss"] == 0.4
 
 
 def test_compare_runs_delta():

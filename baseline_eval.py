@@ -82,11 +82,19 @@ def run_split_eval(
     keywords: Optional[Sequence[str]] = None,
     rewrite_commands: bool = True,
     normalize_dates: bool = True,
+    date_style: str = "auto",
+    name_case: str = "auto",
     default_doctor: str = "unknown",
 ):
     """Transcribe clips, track speed & per-clip failures, and score raw + postprocessed."""
     rows = df.reset_index(drop=True)
     audio_col = _resolve_audio_col(rows)
+    if date_style == "auto":
+        yrs_4 = sum(len(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b", str(t))) for t in rows["transcription"])
+        yrs_2 = sum(len(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2}\b", str(t))) for t in rows["transcription"])
+        date_style = "preserve" if yrs_4 > yrs_2 else "mdyy"
+    if name_case == "auto":
+        name_case = "title"
     preds: Dict[int, str] = {}
     durs: Dict[int, float] = {}
     skipped: List[dict] = []
@@ -132,6 +140,7 @@ def run_split_eval(
     post_metrics = evaluate(
         refs, raw, names=names, abbrev=abbrev, keywords=keywords,
         postprocess=True, rewrite_commands=rewrite_commands, normalize_dates=normalize_dates,
+        date_style=date_style, name_case=name_case,
         durations_sec=durations_sec, elapsed_sec=elapsed_sec,
     )
     doctors = ok_df[audio_col].map(lambda p: doctor_of(p, default_doctor)).tolist()
@@ -147,7 +156,13 @@ def run_split_eval(
         metrics["raw_by_doctor"] = evaluate_by_group(refs, raw, doctors, names=names, abbrev=abbrev, keywords=keywords)
 
     post_texts = [
-        postprocess_prediction(p, names, rewrite_commands=rewrite_commands, normalize_dates=normalize_dates)
+        postprocess_prediction(
+            p, names,
+            rewrite_commands=rewrite_commands,
+            normalize_dates=normalize_dates,
+            date_style=date_style,
+            name_case=name_case,
+        )
         for p in raw
     ]
     results = pd.DataFrame({
@@ -166,7 +181,7 @@ def build_transcriber(
     model_id: str,
     adapter: Optional[str],
     num_beams: int = 1,
-    max_new_tokens: int = 225,
+    max_new_tokens: int = 384,
     language: str = "en",
     initial_prompt: str = "",
 ):

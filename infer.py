@@ -183,6 +183,21 @@ class _LoadedBackend:
     compute_type: str
     model: Any
     processor: Any = None
+    date_style: str = "mdyy"
+    name_case: str = "title"
+
+
+def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
+    p = Path(model_dir)
+    if p.is_dir():
+        meta = p / "scribinai_meta.json"
+        if meta.is_file():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                return data.get("date_style", "mdyy"), data.get("name_case", "title")
+            except Exception:
+                pass
+    return "mdyy", "title"
 
 
 class TranscriberEngine:
@@ -215,11 +230,13 @@ class TranscriberEngine:
         has_cuda = torch.cuda.is_available()
         device = "cuda" if has_cuda else "cpu"
 
+        date_style, name_case = _read_clinic_style(source)
+
         if backend in ("ct2", "ct2_base"):
             from faster_whisper import WhisperModel
             compute_type = "float16" if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
-            loaded = _LoadedBackend(backend, source, device, compute_type, fw_model)
+            loaded = _LoadedBackend(backend, source, device, compute_type, fw_model, None, date_style, name_case)
         else:
             from transformers import WhisperForConditionalGeneration, WhisperProcessor
             dtype = torch.bfloat16 if (has_cuda and torch.cuda.is_bf16_supported()) else (
@@ -245,7 +262,7 @@ class TranscriberEngine:
             hf_model.generation_config.language = "en"
             hf_model.generation_config.task = "transcribe"
             hf_model.to(device).eval()
-            loaded = _LoadedBackend(backend, source, device, compute_type, hf_model, processor)
+            loaded = _LoadedBackend(backend, source, device, compute_type, hf_model, processor, date_style, name_case)
 
         self._cache[key] = loaded
         return loaded
@@ -273,7 +290,7 @@ class TranscriberEngine:
         feats = feats.to(device=loaded.device, dtype=dtype)
         gen_kw: Dict[str, Any] = {
             "input_features": feats,
-            "max_new_tokens": 225,
+            "max_new_tokens": 384,
             "language": "en",
             "task": "transcribe",
         }
@@ -308,7 +325,13 @@ class TranscriberEngine:
                 continue
             raw_seg = self._transcribe_chunk(loaded, clip, initial_prompt=initial_prompt)
             clean_seg = (
-                postprocess_prediction(raw_seg, rewrite_commands=rewrite_commands, normalize_dates=normalize_dates)
+                postprocess_prediction(
+                    raw_seg,
+                    rewrite_commands=rewrite_commands,
+                    normalize_dates=normalize_dates,
+                    date_style=loaded.date_style,
+                    name_case=loaded.name_case,
+                )
                 if apply_postprocess
                 else raw_seg
             )

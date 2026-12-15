@@ -9,6 +9,9 @@ Safeguards enforced:
   - Validates Mel bins (128 for large-v3-turbo vs 80 for medium) and <= 448 target tokens.
   - Masks label padding tokens with -100 while preserving <|endoftext|>.
   - Targets attention + MLP (q_proj, k_proj, v_proj, out_proj, fc1, fc2) for turbo's 4-layer decoder.
+  - Protects against overfitting with LoRA r=16 (attention projections), dropout=0.1,
+    weight_decay=0.01, label_smoothing=0.05, Whisper SpecAugment, cosine LR, max 4 epochs,
+    and early stopping on validation WER.
   - Casts trainable LoRA weights to fp32 so Tesla T4 (g4dn.xlarge) fp16 GradScaler never fails.
   - Locks language="en" and task="transcribe" across processor, generation_config, and Trainer.
 
@@ -22,6 +25,7 @@ import argparse
 import inspect
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,18 +35,26 @@ import numpy as np
 import pandas as pd
 
 from baseline_eval import doctor_of, load_audio_16k
-from eval_metrics import clean_ws, evaluate
+from eval_metrics import clean_ws, evaluate, split_header
+from keyword_tools import load_keywords
 
 try:
     from torch.utils.data import Dataset as _DatasetBase
 except ImportError:
     _DatasetBase = object
 
-SELECT_METRICS = {"wer_strict": "wer_strict_pct", "wer_lexical": "wer_lexical_pct"}
+SELECT_METRICS = {
+    "wer_strict": "wer_strict_pct",
+    "wer_lexical": "wer_lexical_pct",
+    "eval_loss": "eval_loss",
+}
 LOGGED_METRICS = {
     "wer_strict": "wer_strict_pct",
     "wer_lexical": "wer_lexical_pct",
+    "wer_lexical_body": "wer_lexical_body_pct",
     "cer": "cer_lexical_pct",
+    "medical_acc": "medical_term_acc_pct",
+    "numbers_acc": "numbers_acc_pct",
     "name_exact": "name_exact_pct",
     "name_cer": "name_cer_pct",
     "date_value": "date_value_pct",
@@ -60,18 +72,82 @@ def _audio_col(df: pd.DataFrame) -> str:
     raise KeyError(f"Expected 'file_name' or 'audio_file' column, got {list(df.columns)}")
 
 
+def _patient_group(source_file: str) -> str:
+    stem = Path(str(source_file)).stem
+    m = re.match(r"^DC-\d+_[A-Za-z\-]+_(\d+)(?:_|$)", stem)
+    return f"pid_{m.group(1)}" if m else str(source_file)
+
+
 def assert_split_isolation(train_df: pd.DataFrame, val_df: pd.DataFrame, test_df: Optional[pd.DataFrame] = None) -> None:
-    """Fail fast if any source recording appears in more than one split."""
+    """Fail fast if any source recording OR numeric patient ID appears in more than one split."""
     if "source_file" not in train_df.columns or "source_file" not in val_df.columns:
         return
     tr_s = set(train_df["source_file"].astype(str))
     va_s = set(val_df["source_file"].astype(str))
     if tr_s & va_s:
         raise RuntimeError(f"Data leakage between train and validation: {len(tr_s & va_s)} shared sources")
+    tr_p = {_patient_group(s) for s in tr_s}
+    va_p = {_patient_group(s) for s in va_s}
+    if tr_p & va_p:
+        raise RuntimeError(f"Data leakage between train and validation: {len(tr_p & va_p)} shared patient IDs")
     if test_df is not None and "source_file" in test_df.columns:
         te_s = set(test_df["source_file"].astype(str))
         if (tr_s & te_s) or (va_s & te_s):
             raise RuntimeError("Data leakage involving held-out test split!")
+        te_p = {_patient_group(s) for s in te_s}
+        if (tr_p & te_p) or (va_p & te_p):
+            raise RuntimeError("Patient-ID data leakage involving held-out test split!")
+
+
+def detect_clinic_style(df: pd.DataFrame) -> Dict[str, str]:
+    """Infer clinic date ('mdyy' vs 'preserve') and header name casing ('title' vs 'upper') from labels."""
+    texts = df["transcription"].fillna("").astype(str).tolist()
+    yr4 = sum(len(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b", t)) for t in texts)
+    yr2 = sum(len(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2}\b", t)) for t in texts)
+    date_style = "preserve" if yr4 > yr2 else "mdyy"
+
+    upper_names = title_names = 0
+    for t in texts:
+        h = split_header(t)
+        if h.found and h.name:
+            alpha = [c for c in h.name if c.isalpha()]
+            if len(alpha) >= 3 and h.name == h.name.upper():
+                upper_names += 1
+            elif alpha:
+                title_names += 1
+    name_case = "upper" if upper_names > title_names else "title"
+    return {"date_style": date_style, "name_case": name_case}
+
+
+def summarize_overfit_history(log_history: List[dict]) -> List[dict]:
+    """Build per-epoch train vs validation summary and flag overfitting symptoms."""
+    by_epoch: Dict[int, dict] = {}
+    for item in log_history:
+        if "epoch" not in item:
+            continue
+        ep = max(1, int(round(float(item["epoch"]))))
+        rec = by_epoch.setdefault(ep, {"epoch": ep})
+        if "loss" in item:
+            rec["train_loss"] = round(float(item["loss"]), 4)
+        if "eval_loss" in item:
+            for k in (
+                "eval_loss", "eval_wer_strict", "eval_wer_lexical",
+                "eval_name_exact", "eval_name_cer", "eval_date_value",
+            ):
+                if k in item:
+                    v = float(item[k])
+                    rec[k] = None if math.isnan(v) else round(v, 3)
+
+    rows = [by_epoch[e] for e in sorted(by_epoch) if "eval_loss" in by_epoch[e]]
+    if rows:
+        print("\nEpoch generalization check:")
+        for r in rows:
+            print(
+                f"  ep={r['epoch']} | tr_loss={r.get('train_loss')} | val_loss={r.get('eval_loss')} | "
+                f"wer_strict={r.get('eval_wer_strict')} | wer_lex={r.get('eval_wer_lexical')} | "
+                f"name_exact={r.get('eval_name_exact')} | name_cer={r.get('eval_name_cer')} | date_val={r.get('eval_date_value')}"
+            )
+    return rows
 
 
 def select_doctor(df: pd.DataFrame, doctor_id: str, split: str) -> pd.DataFrame:
@@ -239,21 +315,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--checkpoints-dir", default=None, help="Default: checkpoints/<doctor>")
     ap.add_argument("--init-adapter", default=None, help="Optional warm-start LoRA adapter")
     ap.add_argument("--language", default="en", help="Locked Whisper ISO language code (default: en)")
-    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--epochs", type=int, default=4, help="Max training epochs (default: 4 to curb overfit)")
     ap.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (4 safe on 16GB T4)")
     ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (eff batch=16)")
-    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr", type=float, default=1.5e-4, help="Peak learning rate (default: 1.5e-4)")
     ap.add_argument("--warmup-ratio", type=float, default=0.1)
-    ap.add_argument("--lora-r", type=int, default=32)
-    ap.add_argument("--lora-alpha", type=int, default=64)
-    ap.add_argument("--lora-dropout", type=float, default=0.05)
+    ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW L2 weight decay")
+    ap.add_argument("--label-smoothing", type=float, default=0.05, help="Label smoothing factor")
+    ap.add_argument("--max-grad-norm", type=float, default=1.0, help="Gradient clipping norm")
+    ap.add_argument("--lora-r", type=int, default=16, help="LoRA rank (default: 16)")
+    ap.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha (default: 32)")
+    ap.add_argument("--lora-dropout", type=float, default=0.1, help="LoRA dropout (default: 0.1)")
     ap.add_argument(
         "--target-modules",
         nargs="+",
-        default=["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+        default=["q_proj", "k_proj", "v_proj", "out_proj"],
+        help="LoRA target modules (attention-only default protects rare name/number priors)",
     )
     ap.add_argument("--select-metric", choices=list(SELECT_METRICS), default="wer_strict")
-    ap.add_argument("--patience", type=int, default=3, help="Early stopping patience in epochs (0=off)")
+    ap.add_argument("--patience", type=int, default=2, help="Early stopping patience in epochs (0=off)")
+    ap.add_argument("--generation-max-length", type=int, default=384, help="Max validation decode tokens")
+    ap.add_argument("--no-spec-augment", action="store_true", help="Disable Whisper SpecAugment during training")
     ap.add_argument("--no-grad-ckpt", action="store_true")
     ap.add_argument("--merge", action="store_true", help="Also export merged weights to models/merged/<doctor>")
     ap.add_argument("--seed", type=int, default=42)
@@ -273,14 +355,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     merged_out = Path(args.merged_out_dir or f"models/merged/{args.doctor}")
     ckpt_dir = Path(args.checkpoints_dir or f"checkpoints/{args.doctor}")
 
-    names = [x.strip() for x in open(args.names, encoding="utf-8") if x.strip()] if args.names else None
-    abbrev = json.load(open(args.abbrev, encoding="utf-8")) if args.abbrev else None
+    if args.names:
+        with open(args.names, encoding="utf-8") as fh:
+            names = [x.strip() for x in fh if x.strip()]
+    else:
+        names = None
+    if args.abbrev:
+        with open(args.abbrev, encoding="utf-8") as fh:
+            abbrev = json.load(fh)
+    else:
+        abbrev = None
     keywords = load_keywords(args.keywords) if args.keywords else None
 
     train_df = select_doctor(pd.read_csv(train_root / "metadata.csv", dtype=str, keep_default_na=False), args.doctor, "train")
     val_df = select_doctor(pd.read_csv(val_root / "metadata.csv", dtype=str, keep_default_na=False), args.doctor, "validation")
     test_df = pd.read_csv(test_root / "metadata.csv", dtype=str, keep_default_na=False) if (test_root / "metadata.csv").is_file() else None
     assert_split_isolation(train_df, val_df, test_df)
+    clinic_style = detect_clinic_style(train_df)
 
     train_df = filter_with_qc(train_df, qc_csv, "train")
     if args.dry_run:
@@ -319,11 +410,20 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     base.config.use_cache = False
     base.config.forced_decoder_ids = None
-    base.config.suppress_tokens = []
     base.generation_config.forced_decoder_ids = None
+    base.generation_config.suppress_tokens = []
+    base.generation_config.max_new_tokens = args.generation_max_length
     if not english_only:
         base.generation_config.language = args.language
         base.generation_config.task = "transcribe"
+
+    if not args.no_spec_augment and hasattr(base.config, "apply_spec_augment"):
+        base.config.apply_spec_augment = True
+        base.config.mask_time_prob = 0.05
+        base.config.mask_time_length = 10
+        base.config.mask_feature_prob = 0.04
+        base.config.mask_feature_length = 10
+        print("SpecAugment enabled on encoder during training (time=0.05, freq=0.04)")
 
     grad_ckpt = not args.no_grad_ckpt
     if grad_ckpt:
@@ -374,6 +474,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         gradient_accumulation_steps=1 if args.dry_run else args.grad_accum,
         learning_rate=args.lr,
         warmup_steps=warmup_steps,
+        weight_decay=args.weight_decay,
+        max_grad_norm=args.max_grad_norm,
         num_train_epochs=1 if args.dry_run else args.epochs,
         max_steps=1 if args.dry_run else -1,
         lr_scheduler_type="cosine",
@@ -382,12 +484,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         seed=args.seed,
         save_strategy=strategy,
         save_steps=1,
-        save_total_limit=2,
+        save_total_limit=3,
         load_best_model_at_end=True,
         metric_for_best_model=args.select_metric,
         greater_is_better=False,
         predict_with_generate=True,
-        generation_max_length=225,
         generation_config=base.generation_config,
         logging_steps=1 if args.dry_run else 10,
         report_to="none",
@@ -397,6 +498,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         gradient_checkpointing=grad_ckpt,
     )
     targs_sig = inspect.signature(Seq2SeqTrainingArguments.__init__).parameters
+    if "label_smoothing_factor" in targs_sig and args.label_smoothing > 0:
+        kw["label_smoothing_factor"] = args.label_smoothing
     if "eval_strategy" in targs_sig:
         kw["eval_strategy"] = strategy
     else:
@@ -422,11 +525,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     trainer = Seq2SeqTrainer(**trainer_kw)
 
     trainer.train()
+    if hasattr(base.config, "apply_spec_augment"):
+        base.config.apply_spec_augment = False
     final_val = trainer.evaluate()
+    epoch_summary = summarize_overfit_history(trainer.state.log_history)
 
+    meta_payload = {
+        "doctor_id": args.doctor,
+        "batch": args.batch,
+        "base_model": args.model_id,
+        "mel_bins": expected_mel_bins,
+        **clinic_style,
+    }
     adapter_out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(adapter_out))
     processor.save_pretrained(str(adapter_out))
+    (adapter_out / "scribinai_meta.json").write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
     size_mb = sum(f.stat().st_size for f in adapter_out.glob("adapter_model*")) / 2**20
 
     info = {
@@ -434,26 +548,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         "batch": args.batch,
         "base_model": args.model_id,
         "init_adapter": args.init_adapter,
+        "clinic_style": clinic_style,
         "args": vars(args),
         "train_clips": len(train_ds),
         "val_clips": len(val_ds),
         "best_checkpoint": trainer.state.best_model_checkpoint,
         "best_metric": trainer.state.best_metric,
         "val_metrics_best_checkpoint": final_val,
+        "epoch_summary": epoch_summary,
         "adapter_size_mb": round(size_mb, 2),
         "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
         "log_history": trainer.state.log_history,
     }
     with open(adapter_out / "training_info.json", "w", encoding="utf-8") as fh:
         json.dump(info, fh, indent=2, default=str)
-    print(f"\nSaved adapter ({size_mb:.1f} MB) and training_info.json to {adapter_out}")
+    print(f"\nSaved adapter ({size_mb:.1f} MB), scribinai_meta.json, and training_info.json to {adapter_out}")
 
     if args.merge:
         merged_out.mkdir(parents=True, exist_ok=True)
         merged_model = model.merge_and_unload()
+        if hasattr(merged_model.config, "apply_spec_augment"):
+            merged_model.config.apply_spec_augment = False
         merged_model.save_pretrained(str(merged_out))
         processor.save_pretrained(str(merged_out))
+        (merged_out / "scribinai_meta.json").write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
         print(f"Saved merged model to {merged_out}")
+        copy_candidates = [
+            fn for fn in (
+                "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json",
+                "processor_config.json", "generation_config.json", "scribinai_meta.json",
+            )
+            if (merged_out / fn).is_file()
+        ]
+        print(
+            "\nNext, convert merged model -> CTranslate2 float16:\n"
+            f"  ct2-transformers-converter --model {merged_out} --output_dir models/ct2/{args.doctor} "
+            f"--quantization float16 --copy_files {' '.join(copy_candidates)}"
+        )
 
     print("\nNext, evaluate on held-out test split with the EXACT same baseline_eval.py path:")
     print(

@@ -36,6 +36,16 @@ __all__ = [
 ]
 
 _TAG_RE = re.compile(r"\s*([A-Za-z]{1,6})\s*:")
+_LABELED_NAME_RE = re.compile(
+    r"\b(?:patient\s+name|patient|name)\s*:\s*(.*?)(?=\s*\b(?:record\s*#|mrn\s*#?|chart\s*#?|id\s*#?|acct\s*#?|date(?:\s+of\s+[a-z]+)?|dos|dob|visit\s+date|dictation\s+date)\s*:|$)",
+    re.IGNORECASE,
+)
+_STRUCTURED_DATE_PREFIX_RE = re.compile(
+    r"(?:^|\s)\b(?:record\s*#?\s*:\s*[A-Za-z0-9\-]+)?\s*"
+    r"(?:date(?:\s+of\s+(?:service|consultation|visit|exam|evaluation|dictation|birth))?|"
+    r"dos|dob|visit\s+date|dictation\s+date)\s*:\s*$",
+    re.IGNORECASE,
+)
 _NAME_CHARS = re.compile(r"^[A-Za-z .,'\-]*$")
 _NOT_NAME = {
     "the", "an", "was", "is", "were", "on", "in", "at", "of", "for", "to", "and", "with", "seen",
@@ -92,19 +102,30 @@ class Header:
     date: str = ""
     tag: str = ""
     body: str = ""
+    meta_tokens: str = ""
 
 
 def split_header(text: str, max_name_tokens: int = 8) -> Header:
-    """Header = [name] date [TAG:] at start of clip. Sentences with internal dates return found=False."""
+    """Header = [name] date [TAG:] OR [... Patient Name: <name> Record #: <id> Date: <date>] at start."""
     t = clean_ws(text)
     m = DATE_RE.search(t)
     if not m:
         return Header(body=t)
     before = t[:m.start()]
-    words = before.split()
+    lm = _LABELED_NAME_RE.search(before)
+    meta_tokens = ""
+    if lm:
+        # Guard against clinical sentences far into a clip containing "patient:" or "name:"
+        if len(before.split()) > max_name_tokens + 12:
+            return Header(body=t)
+        name_part = lm.group(1).strip()
+        meta_tokens = clean_ws(f"{before[:lm.start(1)]} {before[lm.end(1):]}")
+    else:
+        name_part = _STRUCTURED_DATE_PREFIX_RE.sub("", before).strip()
+    words = name_part.split()
     if (
         len(words) > max_name_tokens
-        or not _NAME_CHARS.match(before)
+        or not _NAME_CHARS.match(name_part)
         or any(w.lower().strip(".,'-") in _NOT_NAME for w in words)
     ):
         return Header(body=t)
@@ -113,7 +134,7 @@ def split_header(text: str, max_name_tokens: int = 8) -> Header:
     tm = _TAG_RE.match(rest)
     if tm:
         tag, rest = tm.group(1), rest[tm.end():]
-    return Header(True, before.strip(" ,:;-"), m.group(0), _canon_match(m), tag, rest.strip())
+    return Header(True, name_part.strip(" ,:;-"), m.group(0), _canon_match(m), tag, rest.strip(), meta_tokens)
 
 
 def _expand(text: str, abbrev: Optional[Dict[str, str]]) -> str:
@@ -143,6 +164,8 @@ def normalize_lexical(
     h = header or split_header(text, max_name_tokens)
     parts: List[str] = []
     if h.found:
+        if h.meta_tokens:
+            parts.append(_plain(h.meta_tokens))
         if h.name:
             parts.append(_plain(h.name))
         parts.append(h.date.replace("/", "_"))
@@ -268,6 +291,8 @@ def evaluate(
     postprocess: bool = False,
     rewrite_commands: bool = True,
     normalize_dates: bool = True,
+    date_style: str = "mdyy",
+    name_case: str = "title",
     durations_sec: Optional[Sequence[float]] = None,
     elapsed_sec: Optional[float] = None,
     return_per_clip: bool = False,
@@ -277,7 +302,13 @@ def evaluate(
         raise ValueError(f"{len(references)} references but {len(predictions)} predictions")
     refs = [clean_ws(r) for r in references]
     preds = [
-        postprocess_prediction(p, names, rewrite_commands=rewrite_commands, normalize_dates=normalize_dates)
+        postprocess_prediction(
+            p, names,
+            rewrite_commands=rewrite_commands,
+            normalize_dates=normalize_dates,
+            date_style=date_style,
+            name_case=name_case,
+        )
         if postprocess
         else clean_ws(p)
         for p in predictions

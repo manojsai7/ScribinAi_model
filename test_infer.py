@@ -86,3 +86,9 @@ def test_fastapi_ui_and_transcribe_endpoints():
     body = r_ok.json()
     assert body["header"]["patient_name"] == "Linda Weiss"
     assert body["filename"] == "test.wav"
+
+
+def test_read_clinic_style_defaults_and_override(tmp_path):
+    assert infer._read_clinic_style(str(tmp_path)) == ("mdyy", "title")
+    (tmp_path / "scribinai_meta.json").write_text('{"date_style": "preserve", "name_case": "upper"}', encoding="utf-8")
+    assert infer._read_clinic_style(str(tmp_path)) == ("preserve", "upper")

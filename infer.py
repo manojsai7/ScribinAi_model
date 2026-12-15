@@ -166,7 +166,7 @@ def resolve_model_source(
         return "hf_adapter", str(adapter_dir)
 
     if allow_base_fallback:
-        return "ct2_base", "Systran/faster-whisper-large-v3-turbo"
+        return "ct2_base", "large-v3-turbo"
 
     raise FileNotFoundError(
         f"No fine-tuned model found locally for '{doctor_id}' under '{root}/'. "
@@ -234,6 +234,16 @@ class TranscriberEngine:
 
         if backend in ("ct2", "ct2_base"):
             from faster_whisper import WhisperModel
+            src_dir = Path(source)
+            if backend == "ct2" and src_dir.is_dir() and not (src_dir / "preprocessor_config.json").is_file():
+                p_cfg = src_dir / "processor_config.json"
+                if p_cfg.is_file():
+                    try:
+                        fe = json.loads(p_cfg.read_text(encoding="utf-8")).get("feature_extractor")
+                        if isinstance(fe, dict):
+                            (src_dir / "preprocessor_config.json").write_text(json.dumps(fe, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
             compute_type = "float16" if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
             loaded = _LoadedBackend(backend, source, device, compute_type, fw_model, None, date_style, name_case)

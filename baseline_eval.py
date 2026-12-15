@@ -233,6 +233,7 @@ def build_transcriber(
             "input_features": feats,
             "num_beams": num_beams,
             "max_new_tokens": max_new_tokens,
+            "no_repeat_ngram_size": 5,
             **lang_kwargs,
         }
         if prompt_ids is not None:

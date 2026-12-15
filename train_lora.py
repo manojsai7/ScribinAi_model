@@ -423,6 +423,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     base.generation_config.forced_decoder_ids = None
     base.generation_config.suppress_tokens = []
     base.generation_config.max_new_tokens = args.generation_max_length
+    base.generation_config.no_repeat_ngram_size = 5
     if not english_only:
         base.generation_config.language = args.language
         base.generation_config.task = "transcribe"
@@ -583,6 +584,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             merged_model.config.apply_spec_augment = False
         merged_model.save_pretrained(str(merged_out))
         processor.save_pretrained(str(merged_out))
+        prep_cfg = merged_out / "preprocessor_config.json"
+        if not prep_cfg.is_file():
+            prep_cfg.write_text(processor.feature_extractor.to_json_string(), encoding="utf-8")
         (merged_out / "scribinai_meta.json").write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
         print(f"Saved merged model to {merged_out}")
         copy_candidates = [

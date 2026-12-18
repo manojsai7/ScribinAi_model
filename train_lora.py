@@ -37,6 +37,7 @@ import pandas as pd
 from baseline_eval import doctor_of, load_audio_16k
 from eval_metrics import clean_ws, evaluate, split_header
 from keyword_tools import load_keywords
+from pipeline.english_guard import build_us_english_suppress_tokens, ensure_ct2_alignment_heads
 
 try:
     from torch.utils.data import Dataset as _DatasetBase
@@ -315,16 +316,20 @@ def make_compute_metrics(tokenizer, names=None, abbrev=None, keywords=None):
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Per-doctor LoRA fine-tuning of Whisper.")
-    ap.add_argument("--doctor", default="DC-22248", help="Doctor ID")
+    ap.add_argument("--doctor", default="DC-22248", help="Doctor ID (or GENERAL for pooled multi-doctor)")
+    ap.add_argument("--doctors", nargs="+", default=None, help="Optional list of doctor IDs to pool into one model")
+    ap.add_argument("--balance-doctors", action="store_true", help="Upsample smaller doctors to balance multi-doctor training")
     ap.add_argument("--batch", default="nov_2026", help="Batch folder under dataset/<doctor>/")
+    ap.add_argument("--batches", nargs="+", default=None, help="Optional per-doctor batch folders matching --doctors")
     ap.add_argument("--dataset-root", default="dataset", help="Dataset root directory")
-    ap.add_argument("--qc-csv", default=None, help="Optional qc_metrics.csv (default: outputs/qc/<doctor>/<batch>/qc_metrics.csv)")
+    ap.add_argument("--qc-csv", default=None, help="Optional qc_metrics.csv (only used if explicitly passed)")
     ap.add_argument("--model-id", default="openai/whisper-large-v3-turbo", help="Base Whisper checkpoint")
     ap.add_argument("--adapter-out-dir", default=None, help="Default: models/adapters/<doctor>")
     ap.add_argument("--merged-out-dir", default=None, help="Default: models/merged/<doctor>")
     ap.add_argument("--checkpoints-dir", default=None, help="Default: checkpoints/<doctor>")
-    ap.add_argument("--init-adapter", default=None, help="Optional warm-start LoRA adapter")
+    ap.add_argument("--init-adapter", default=None, help="Optional warm-start LoRA/DoRA adapter")
     ap.add_argument("--language", default="en", help="Locked Whisper ISO language code (default: en)")
+    ap.add_argument("--allow-multilingual", action="store_true", help="Disable US-English non-ASCII token suppression")
     ap.add_argument("--epochs", type=int, default=4, help="Max training epochs (default: 4 to curb overfit)")
     ap.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (4 safe on 16GB T4)")
     ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (eff batch=16)")
@@ -333,9 +338,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW L2 weight decay")
     ap.add_argument("--label-smoothing", type=float, default=0.05, help="Label smoothing factor")
     ap.add_argument("--max-grad-norm", type=float, default=1.0, help="Gradient clipping norm")
-    ap.add_argument("--lora-r", type=int, default=16, help="LoRA rank (default: 16)")
-    ap.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha (default: 32)")
-    ap.add_argument("--lora-dropout", type=float, default=0.1, help="LoRA dropout (default: 0.1)")
+    ap.add_argument("--lora-r", type=int, default=16, help="LoRA/DoRA rank (default: 16)")
+    ap.add_argument("--lora-alpha", type=int, default=32, help="LoRA/DoRA alpha (default: 32)")
+    ap.add_argument("--lora-dropout", type=float, default=0.1, help="LoRA/DoRA dropout (default: 0.1)")
+    ap.add_argument("--use-dora", action="store_true", help="Use Weight-Decomposed Low-Rank Adaptation (DoRA)")
     ap.add_argument(
         "--target-modules",
         nargs="+",
@@ -355,11 +361,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="1-step smoke test on 4 clips")
     args = ap.parse_args(argv)
 
-    batch_root = Path(args.dataset_root) / args.doctor / args.batch
-    train_root = batch_root / "train"
-    val_root = batch_root / "validation"
-    test_root = batch_root / "test"
-    qc_csv = Path(args.qc_csv) if args.qc_csv else Path("outputs/qc") / args.doctor / args.batch / "qc_metrics.csv"
+    doctor_list = args.doctors if args.doctors else [args.doctor]
+    batch_list = args.batches if args.batches else [args.batch] * len(doctor_list)
+    if len(batch_list) != len(doctor_list):
+        raise ValueError("--batches length must match --doctors length")
+
+    qc_csv = Path(args.qc_csv) if args.qc_csv else None
 
     adapter_out = Path(args.adapter_out_dir or f"models/adapters/{args.doctor}")
     merged_out = Path(args.merged_out_dir or f"models/merged/{args.doctor}")
@@ -377,9 +384,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         abbrev = None
     keywords = load_keywords(args.keywords) if args.keywords else None
 
-    train_df = select_doctor(pd.read_csv(train_root / "metadata.csv", dtype=str, keep_default_na=False), args.doctor, "train")
-    val_df = select_doctor(pd.read_csv(val_root / "metadata.csv", dtype=str, keep_default_na=False), args.doctor, "validation")
-    test_df = pd.read_csv(test_root / "metadata.csv", dtype=str, keep_default_na=False) if (test_root / "metadata.csv").is_file() else None
+    tr_frames, va_frames, te_frames = [], [], []
+    for doc_id, b_id in zip(doctor_list, batch_list):
+        b_root = Path(args.dataset_root) / doc_id / b_id
+        d_tr = select_doctor(pd.read_csv(b_root / "train" / "metadata.csv", dtype=str, keep_default_na=False), doc_id, "train")
+        d_va = select_doctor(pd.read_csv(b_root / "validation" / "metadata.csv", dtype=str, keep_default_na=False), doc_id, "validation")
+        d_te = (
+            select_doctor(pd.read_csv(b_root / "test" / "metadata.csv", dtype=str, keep_default_na=False), doc_id, "test")
+            if (b_root / "test" / "metadata.csv").is_file()
+            else None
+        )
+        assert_split_isolation(d_tr, d_va, d_te)
+        d_tr["_split_root"] = str(b_root / "train")
+        d_va["_split_root"] = str(b_root / "validation")
+        tr_frames.append(d_tr)
+        va_frames.append(d_va)
+        if d_te is not None:
+            te_frames.append(d_te)
+
+    if args.balance_doctors and len(tr_frames) > 1:
+        max_n = max(len(f) for f in tr_frames)
+        balanced = []
+        for f in tr_frames:
+            if len(f) < max_n:
+                extra = f.sample(n=max_n - len(f), replace=True, random_state=args.seed)
+                balanced.append(pd.concat([f, extra], ignore_index=True))
+            else:
+                balanced.append(f)
+        tr_frames = balanced
+
+    train_df = pd.concat(tr_frames, ignore_index=True)
+    val_df = pd.concat(va_frames, ignore_index=True)
+    test_df = pd.concat(te_frames, ignore_index=True) if te_frames else None
     assert_split_isolation(train_df, val_df, test_df)
     clinic_style = detect_clinic_style(train_df)
 
@@ -418,12 +454,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"Mel bin mismatch: feature_extractor={processor.feature_extractor.feature_size} != model={expected_mel_bins}"
         )
 
+    en_suppress = [] if args.allow_multilingual else build_us_english_suppress_tokens(processor.tokenizer)
     base.config.use_cache = False
     base.config.forced_decoder_ids = None
     base.generation_config.forced_decoder_ids = None
-    base.generation_config.suppress_tokens = []
+    base.generation_config.suppress_tokens = en_suppress
     base.generation_config.max_new_tokens = args.generation_max_length
     base.generation_config.no_repeat_ngram_size = 5
+    if en_suppress:
+        print(f"US-English token guard active: suppressing {len(en_suppress)} non-ASCII/foreign tokens")
     if not english_only:
         base.generation_config.language = args.language
         base.generation_config.task = "transcribe"
@@ -446,24 +485,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.init_adapter:
         model = PeftModel.from_pretrained(base, args.init_adapter, is_trainable=True)
     else:
-        model = get_peft_model(
-            base,
-            LoraConfig(
-                r=args.lora_r,
-                lora_alpha=args.lora_alpha,
-                lora_dropout=args.lora_dropout,
-                bias="none",
-                target_modules=args.target_modules,
-            ),
+        lora_kw = dict(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            bias="none",
+            target_modules=args.target_modules,
         )
+        if args.use_dora:
+            lora_kw["use_dora"] = True
+        model = get_peft_model(base, LoraConfig(**lora_kw))
     # Critical for Tesla T4 FP16 mixed precision: trainable LoRA params must stay FP32 for GradScaler
     for p in model.parameters():
         if p.requires_grad and p.dtype != torch.float32:
             p.data = p.data.float()
     model.print_trainable_parameters()
 
-    train_ds = ClipDataset(prepare_rows(train_df, train_root, processor.tokenizer, "train", max_target_positions))
-    val_ds = ClipDataset(prepare_rows(val_df, val_root, processor.tokenizer, "validation", max_target_positions))
+    train_records: List[dict] = []
+    for sp_root, grp in train_df.groupby("_split_root", sort=False):
+        train_records.extend(prepare_rows(grp.reset_index(drop=True), Path(sp_root), processor.tokenizer, "train", max_target_positions))
+    val_records: List[dict] = []
+    for sp_root, grp in val_df.groupby("_split_root", sort=False):
+        val_records.extend(prepare_rows(grp.reset_index(drop=True), Path(sp_root), processor.tokenizer, "validation", max_target_positions))
+    train_ds = ClipDataset(train_records)
+    val_ds = ClipDataset(val_records)
     print(f"train clips: {len(train_ds)} | val clips: {len(val_ds)} | mel_bins: {expected_mel_bins}")
 
     collator = SpeechSeq2SeqCollator(
@@ -545,9 +590,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     meta_payload = {
         "doctor_id": args.doctor,
+        "doctors": doctor_list,
         "batch": args.batch,
         "base_model": args.model_id,
         "mel_bins": expected_mel_bins,
+        "use_dora": bool(args.use_dora),
+        "us_english_suppress_count": len(en_suppress),
         **clinic_style,
     }
     adapter_out.mkdir(parents=True, exist_ok=True)

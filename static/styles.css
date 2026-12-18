@@ -170,6 +170,31 @@ h2 { font-size: 1rem; font-weight: 600; }
 .btn-primary:hover:not(:disabled) { opacity: 0.94; transform: translateY(-1px); }
 .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 
+.btn-secondary {
+  width: 100%; padding: 11px 16px; border: 1px solid rgba(20, 184, 166, 0.55); border-radius: 10px;
+  background: rgba(20, 184, 166, 0.14); color: #5eead4; font-weight: 700; font-size: 0.92rem;
+  cursor: pointer; display: inline-flex; justify-content: center; align-items: center; gap: 10px;
+  transition: all 0.15s ease;
+}
+.btn-secondary:hover:not(:disabled) { background: rgba(20, 184, 166, 0.24); }
+.btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.prior-box {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.prior-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+
+.audit-badge {
+  font-family: ui-monospace, monospace; font-size: 0.72rem; padding: 2px 7px; border-radius: 6px;
+  border: 1px solid var(--border); display: inline-block; margin-right: 6px;
+}
+.badge-dictated { background: rgba(20, 184, 166, 0.16); color: #5eead4; border-color: rgba(20, 184, 166, 0.45); }
+.badge-prior { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.45); }
+.badge-default { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; }
+.badge-flag { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border-color: rgba(245, 158, 11, 0.5); }
+.badge-drop { background: rgba(244, 63, 94, 0.18); color: #fda4af; border-color: rgba(244, 63, 94, 0.5); }
+
 .spinner {
   width: 16px; height: 16px; border: 2px solid rgba(4, 16, 24, 0.3);
   border-top-color: #041018; border-radius: 50%; animation: spin 0.7s linear infinite;

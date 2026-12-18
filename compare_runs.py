@@ -32,6 +32,7 @@ METRICS = [
     ("comma_f1_pct", "Comma Punct F1 (%)", "higher"),
     ("colon_f1_pct", "Colon Punct F1 (%)", "higher"),
     ("punct_micro_f1_pct", "Punctuation Micro-F1 (%)", "higher"),
+    ("foreign_script_clips", "Foreign-Script Leakage Clips", "lower"),
     ("sec_per_audio_min", "Processing Time (sec / audio min)", "lower"),
 ]
 

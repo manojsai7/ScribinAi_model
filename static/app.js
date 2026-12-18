@@ -10,38 +10,70 @@
   const doctorSelect = document.getElementById("doctor-select");
   const promptInput = document.getElementById("prompt-input");
   const chkPost = document.getElementById("chk-postprocess");
+  const chkLexicon = document.getElementById("chk-lexicon");
   const chkDates = document.getElementById("chk-dates");
   const chkFallback = document.getElementById("chk-fallback");
   const runBtn = document.getElementById("run-btn");
   const runSpinner = document.getElementById("run-spinner");
   const runLabel = document.getElementById("run-label");
+
+  const templateSelect = document.getElementById("template-select");
+  const bedrockSelect = document.getElementById("bedrock-select");
+  const metaName = document.getElementById("meta-name");
+  const metaRecord = document.getElementById("meta-record");
+  const metaDob = document.getElementById("meta-dob");
+  const metaDoi = document.getElementById("meta-doi");
+  const priorFileInput = document.getElementById("prior-file-input");
+  const priorStatus = document.getElementById("prior-status");
+  const chkTplDefaults = document.getElementById("chk-tpl-defaults");
+  const genBtn = document.getElementById("gen-btn");
+  const genSpinner = document.getElementById("gen-spinner");
+  const genLabel = document.getElementById("gen-label");
   const errBanner = document.getElementById("error-banner");
 
   const statusDevice = document.getElementById("status-device");
   const statusModels = document.getElementById("status-models");
+  const statusLexicon = document.getElementById("status-lexicon");
   const telBackend = document.getElementById("tel-backend");
   const telSpeed = document.getElementById("tel-speed");
+  const telValidation = document.getElementById("tel-validation");
   const hdrName = document.getElementById("hdr-name");
   const hdrDate = document.getElementById("hdr-date");
   const hdrTag = document.getElementById("hdr-tag");
+
   const tabClean = document.getElementById("tab-clean");
+  const tabStructured = document.getElementById("tab-structured");
+  const tabAudit = document.getElementById("tab-audit");
   const tabRaw = document.getElementById("tab-raw");
   const tabSegs = document.getElementById("tab-segments");
   const copyBtn = document.getElementById("copy-btn");
   const downloadBtn = document.getElementById("download-btn");
+  const downloadDocxBtn = document.getElementById("download-docx-btn");
+
   const statDuration = document.getElementById("stat-duration");
   const statLatency = document.getElementById("stat-latency");
   const statChunks = document.getElementById("stat-chunks");
+  const statCost = document.getElementById("stat-cost");
 
   let selectedBlob = null;
   let selectedFilename = "recording.webm";
   let lastResult = null;
+  let lastGenerated = null;
   let mediaRecorder = null;
   let audioChunks = [];
   let timerInterval = null;
   let recordStart = 0;
   let animId = null;
   let audioCtx = null;
+
+  function activateTab(target) {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+    tabClean.classList.toggle("hidden", target !== "clean");
+    tabStructured.classList.toggle("hidden", target !== "structured");
+    tabAudit.classList.toggle("hidden", target !== "audit");
+    tabRaw.classList.toggle("hidden", target !== "raw");
+    tabSegs.classList.toggle("hidden", target !== "segments");
+  }
 
   async function refreshHealth() {
     try {
@@ -63,9 +95,40 @@
         statusModels.textContent = `Models: ${labels.join(" | ")}`;
         statusModels.className = "pill pill-ok";
       } else {
-        statusModels.textContent = "Models: none downloaded locally (enable fallback or sync from S3)";
+        statusModels.textContent = "Models: none downloaded locally";
         statusModels.className = "pill pill-warn";
       }
+
+      if (data.lexicon_loaded) {
+        statusLexicon.textContent = `Lexicon: ${data.lexicon_terms} terms`;
+        statusLexicon.className = "pill pill-ok";
+      } else {
+        statusLexicon.textContent = "Lexicon: missing";
+        statusLexicon.className = "pill pill-warn";
+      }
+
+      if (Array.isArray(data.templates) && data.templates.length > 0) {
+        templateSelect.innerHTML = "";
+        for (const tpl of data.templates) {
+          if (!tpl.available) continue;
+          const opt = document.createElement("option");
+          opt.value = tpl.template_id;
+          opt.textContent = tpl.display_name;
+          templateSelect.appendChild(opt);
+        }
+      }
+
+      if (Array.isArray(data.bedrock_models) && data.bedrock_models.length > 0) {
+        bedrockSelect.innerHTML = "";
+        for (const bm of data.bedrock_models) {
+          const opt = document.createElement("option");
+          opt.value = bm.id;
+          opt.textContent = bm.label;
+          bedrockSelect.appendChild(opt);
+        }
+      }
+
+      priorStatus.textContent = `${data.prior_docs_count || 0} prior note(s) indexed`;
     } catch (err) {
       statusDevice.textContent = "Server offline";
       statusDevice.className = "pill pill-warn";
@@ -168,16 +231,71 @@
     if (e.dataTransfer.files.length > 0) setAudioSelection(e.dataTransfer.files[0], e.dataTransfer.files[0].name);
   });
 
-  document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      const target = btn.dataset.tab;
-      tabClean.classList.toggle("hidden", target !== "clean");
-      tabRaw.classList.toggle("hidden", target !== "raw");
-      tabSegs.classList.toggle("hidden", target !== "segments");
-    });
+  priorFileInput.addEventListener("change", async () => {
+    if (priorFileInput.files.length === 0) return;
+    const form = new FormData();
+    form.append("file", priorFileInput.files[0]);
+    try {
+      const res = await fetch("/api/prior-docs/upload", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Prior doc upload failed");
+      priorStatus.textContent = `${data.total_prior_docs} indexed (last: ${data.doc.doc_id})`;
+    } catch (err) {
+      errBanner.textContent = err.message;
+      errBanner.classList.remove("hidden");
+    }
   });
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+  });
+
+  tabClean.addEventListener("input", () => {
+    genBtn.disabled = tabClean.textContent.trim().length === 0;
+  });
+
+  function renderAuditPanel(asrData, genData) {
+    tabAudit.innerHTML = "";
+    const addRow = (badgeCls, label, text) => {
+      const row = document.createElement("div");
+      row.className = "seg-row";
+      const left = document.createElement("span");
+      left.innerHTML = `<span class="audit-badge ${badgeCls}">${label}</span>`;
+      const right = document.createElement("span");
+      right.textContent = text;
+      row.appendChild(left);
+      row.appendChild(right);
+      tabAudit.appendChild(row);
+    };
+
+    if (asrData && Array.isArray(asrData.audit_log)) {
+      for (const a of asrData.audit_log) {
+        const cls = a.action === "dropped" ? "badge-drop" : (a.action === "flagged" ? "badge-flag" : "badge-dictated");
+        addRow(cls, `${a.stage}:${a.action}`, `${a.reason} | "${a.original}"${a.replacement ? ` -> "${a.replacement}"` : ""}`);
+      }
+    }
+
+    if (genData) {
+      const val = genData.validation || {};
+      const st = genData.structured || {};
+      addRow(val.status === "PASS" ? "badge-dictated" : "badge-flag", `stage7:${val.status || "PASS"}`, `Sentence coverage: ${val.sentence_coverage_pct || 100}% | Checked clinical values: ${val.checked_values || 0}`);
+      for (const iss of val.issues || []) {
+        addRow("badge-flag", `review:${iss.code}`, `${iss.field}: ${iss.message}`);
+      }
+      for (const [k, pv] of Object.entries(st.provenance || {})) {
+        const cls = pv === "PRIOR_DOC" ? "badge-prior" : (pv === "TEMPLATE_DEFAULT" ? "badge-default" : "badge-dictated");
+        addRow(cls, pv, `Section '${k}'`);
+      }
+      for (const [rk, rpv] of Object.entries(st.ros_provenance || {})) {
+        const cls = rpv === "TEMPLATE_DEFAULT" ? "badge-default" : "badge-dictated";
+        addRow(cls, rpv, `ROS '${rk}'`);
+      }
+    }
+
+    if (!tabAudit.children.length) {
+      tabAudit.textContent = "No flags, replacements, or provenance records yet.";
+    }
+  }
 
   runBtn.addEventListener("click", async () => {
     if (!selectedBlob) return;
@@ -192,6 +310,7 @@
     form.append("apply_postprocess", chkPost.checked);
     form.append("rewrite_commands", chkPost.checked);
     form.append("normalize_dates", chkDates.checked);
+    form.append("apply_lexicon", chkLexicon.checked);
     form.append("initial_prompt", promptInput.value.trim());
     form.append("allow_base_fallback", chkFallback.checked);
 
@@ -201,6 +320,7 @@
       if (!res.ok) throw new Error(data.detail || "Transcription failed");
 
       lastResult = data;
+      lastGenerated = null;
       tabClean.classList.remove("empty-state");
       tabClean.textContent = data.clean_text || "(empty transcript)";
       tabRaw.textContent = data.raw_text || "(empty transcript)";
@@ -208,11 +328,16 @@
       hdrName.textContent = data.header?.patient_name || "--";
       hdrDate.textContent = data.header?.visit_date || "--";
       hdrTag.textContent = data.header?.visit_tag || "--";
+      if (data.header?.patient_name && !metaName.value) metaName.value = data.header.patient_name;
 
       telBackend.textContent = `${data.backend} (${data.compute_type})`;
       telBackend.className = "pill pill-ok";
       telSpeed.textContent = `${data.processing_sec}s (${data.realtime_factor}x RTF)`;
       telSpeed.className = "pill pill-ok";
+
+      const nFlags = (data.review_flags || []).length;
+      telValidation.textContent = nFlags ? `ASR Flags: ${nFlags}` : "ASR: Clean";
+      telValidation.className = `pill ${nFlags ? "pill-warn" : "pill-ok"}`;
 
       statDuration.textContent = `Audio: ${data.audio_duration_sec}s`;
       statLatency.textContent = `Inference: ${data.processing_sec}s`;
@@ -224,7 +349,8 @@
         row.className = "seg-row";
         const ts = document.createElement("span");
         ts.className = "seg-time";
-        ts.textContent = `${seg.start_sec.toFixed(1)}s - ${seg.end_sec.toFixed(1)}s`;
+        const confStr = seg.avg_word_conf != null ? ` (${Math.round(seg.avg_word_conf * 100)}%)` : "";
+        ts.textContent = `${seg.start_sec.toFixed(1)}s - ${seg.end_sec.toFixed(1)}s${confStr}`;
         const txt = document.createElement("span");
         txt.textContent = seg.clean;
         row.appendChild(ts);
@@ -232,33 +358,112 @@
         tabSegs.appendChild(row);
       }
 
+      renderAuditPanel(data, null);
       copyBtn.disabled = false;
       downloadBtn.disabled = false;
+      genBtn.disabled = false;
+      downloadDocxBtn.disabled = true;
+      activateTab("clean");
     } catch (err) {
       errBanner.textContent = err.message;
       errBanner.classList.remove("hidden");
     } finally {
       runBtn.disabled = false;
       runSpinner.classList.add("hidden");
-      runLabel.textContent = "Transcribe Clinical Note";
+      runLabel.textContent = "1. Transcribe Clinical Audio";
+    }
+  });
+
+  genBtn.addEventListener("click", async () => {
+    const transcriptText = tabClean.textContent.trim();
+    if (!transcriptText) return;
+    errBanner.classList.add("hidden");
+    genBtn.disabled = true;
+    genSpinner.classList.remove("hidden");
+    genLabel.textContent = "Structuring & Validating...";
+
+    const patientMeta = {};
+    if (metaName.value.trim()) patientMeta.patient_name = metaName.value.trim();
+    if (metaRecord.value.trim()) patientMeta.record_number = metaRecord.value.trim();
+    if (metaDob.value.trim()) patientMeta.dob = metaDob.value.trim();
+    if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
+
+    try {
+      const res = await fetch("/api/generate-document", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript: transcriptText,
+          template_id: templateSelect.value,
+          doctor_id: doctorSelect.value,
+          patient_meta: patientMeta,
+          explicit_prior_doc_id: metaRecord.value.trim() || null,
+          apply_template_defaults: chkTplDefaults.checked,
+          bedrock_model_id: bedrockSelect.value,
+          use_bedrock: bedrockSelect.value !== "offline_fallback",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Document generation failed");
+
+      lastGenerated = data;
+      tabStructured.textContent = data.rendered_txt || "";
+      hdrName.textContent = data.structured?.header?.patient_name || hdrName.textContent;
+      hdrDate.textContent = data.structured?.header?.visit_date || hdrDate.textContent;
+      hdrTag.textContent = data.structured?.title || templateSelect.value;
+
+      const valStatus = data.validation?.status || "PASS";
+      telValidation.textContent = `Validation: ${valStatus} (${data.validation?.sentence_coverage_pct || 100}%)`;
+      telValidation.className = `pill ${valStatus === "PASS" ? "pill-ok" : "pill-warn"}`;
+
+      const usage = data.structured?.usage || {};
+      statCost.textContent = usage.estimated_cost_usd != null
+        ? `Bedrock: $${usage.estimated_cost_usd.toFixed(5)} (${usage.latency_sec || 0}s)`
+        : `Engine: ${data.structured?.model_id || "offline"}`;
+
+      renderAuditPanel(lastResult, data);
+      copyBtn.disabled = false;
+      downloadBtn.disabled = false;
+      downloadDocxBtn.disabled = false;
+      activateTab("structured");
+    } catch (err) {
+      errBanner.textContent = err.message;
+      errBanner.classList.remove("hidden");
+    } finally {
+      genBtn.disabled = false;
+      genSpinner.classList.add("hidden");
+      genLabel.textContent = "2. Fit Into Template & Generate .docx";
     }
   });
 
   copyBtn.addEventListener("click", async () => {
-    if (!lastResult) return;
-    await navigator.clipboard.writeText(lastResult.clean_text);
+    const txt = (!tabStructured.classList.contains("hidden") && lastGenerated)
+      ? lastGenerated.rendered_txt
+      : (lastResult?.clean_text || tabClean.textContent);
+    if (!txt) return;
+    await navigator.clipboard.writeText(txt);
     const old = copyBtn.textContent;
     copyBtn.textContent = "Copied!";
     setTimeout(() => { copyBtn.textContent = old; }, 1400);
   });
 
   downloadBtn.addEventListener("click", () => {
+    if (lastGenerated?.txt_download_url) {
+      window.location.href = lastGenerated.txt_download_url;
+      return;
+    }
     if (!lastResult) return;
     const blob = new Blob([lastResult.clean_text + "\n"], { type: "text/plain;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `${lastResult.doctor_id}_transcript.txt`;
     a.click();
+  });
+
+  downloadDocxBtn.addEventListener("click", () => {
+    if (lastGenerated?.docx_download_url) {
+      window.location.href = lastGenerated.docx_download_url;
+    }
   });
 
   drawIdleWave();

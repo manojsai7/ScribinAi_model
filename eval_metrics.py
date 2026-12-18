@@ -27,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import jiwer
 
+from pipeline.english_guard import has_foreign_script
 from postprocess import DATE_RE, clean_ws, collapse_spelled_letters, postprocess_prediction
 
 __all__ = [
@@ -324,13 +325,15 @@ def evaluate(
     name_ref_lc: List[str] = []; name_pred_lc: List[str] = []
     date_ref_raw: List[str] = []; date_pred_raw: List[str] = []
     v_name, v_name_ci, v_date, v_date_fmt, v_tag = [], [], [], [], []
-    case_errors = missing_header = false_header = header_clips = no_header_ref = 0
+    case_errors = missing_header = false_header = header_clips = no_header_ref = foreign_script_clips = 0
     num_hits = num_total = med_hits = med_total = 0
     pc = {s: {"tp": 0, "fp": 0, "fn": 0} for s in _SYMBOLS}
     aligned = ref_tokens = case_ok = case_total = 0
     per_clip: List[dict] = []
 
     for i, (r, p) in enumerate(zip(refs, preds)):
+        if has_foreign_script(p):
+            foreign_script_clips += 1
         rh = split_header(r, 8)
         ph = split_header(p, 40 if rh.found else 8)
         lr = normalize_lexical(r, abbrev, rh)
@@ -426,6 +429,7 @@ def evaluate(
         "header_clips": header_clips,
         "missing_header_clips": missing_header,
         "false_header_clips": false_header,
+        "foreign_script_clips": foreign_script_clips,
         "clips_without_reference_header": no_header_ref,
         "name_clips": len(v_name),
         "name_exact_pct": _pct(sum(v_name), len(v_name)),

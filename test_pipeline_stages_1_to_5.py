@@ -1,0 +1,124 @@
+"""Unit tests for Stages 1-5: US-English guard, filters, commands, normalization, and guarded lexicon."""
+from pathlib import Path
+
+from pipeline import WordToken
+from pipeline.commands import convert_commands
+from pipeline.english_guard import (
+    build_us_english_suppress_tokens,
+    has_foreign_script,
+    strip_foreign_script_tokens,
+)
+from pipeline.filters import filter_segment
+from pipeline.lexicon import apply_lexicon_correction
+from pipeline.normalize import normalize_clinical_numbers
+from pipeline.runner import run_text_stages_2_to_5
+
+
+def test_us_english_suppress_tokens_blocks_cjk_hangul_and_keeps_clinical_chars():
+    tok_path = Path("models/adapters/DC-22089/tokenizer.json")
+    if not tok_path.is_file():
+        return
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(tok_path))
+    suppressed = set(build_us_english_suppress_tokens(tok_path))
+    assert len(suppressed) > 10000
+
+    # Verify foreign scripts (Korean, Chinese, Japanese, Russian) are suppressed
+    for foreign in ("안녕", "中文", "はい", "привет"):
+        ids = tok.encode(foreign, add_special_tokens=False).ids
+        assert any(i in suppressed for i in ids), f"Expected {foreign} tokens to be suppressed"
+
+    # Verify English clinical text + degree + smart apostrophe + en/em dash are NOT suppressed
+    for ok in ("Cervical disc disruption at C4-5, pain 6-7/10, 50° SLR, Spurling’s sign.", "5–6"):
+        ids = tok.encode(ok, add_special_tokens=False).ids
+        assert all(i not in suppressed for i in ids), f"Valid clinical text {ok!r} had suppressed token!"
+
+    assert has_foreign_script("Neck pain 보 계속")
+    assert not has_foreign_script("Neck pain 6-7/10, Spurling’s 50°.")
+    assert strip_foreign_script_tokens("Neck pain 보 계속 at C4-5.") == "Neck pain at C4-5."
+
+
+def test_stage2_filters_drop_ghosts_loops_and_foreign_with_audit():
+    txt, _, audit = filter_segment("Thanks for watching.", segment_index=2, start_sec=10.0, end_sec=12.0)
+    assert txt == ""
+    assert audit[0].action == "dropped" and audit[0].reason == "whisper_ghost_phrase"
+
+    txt2, _, audit2 = filter_segment("He takes Cymbalta. Thanks for watching.", segment_index=3)
+    assert txt2 == "He takes Cymbalta."
+    assert any(a.reason == "whisper_ghost_inline" for a in audit2)
+
+    txt3, _, audit3 = filter_segment("Pain is severe pain is severe pain is severe in neck.", segment_index=4)
+    assert txt3.lower().count("pain is severe") == 1
+    assert any(a.reason == "repetition_loop_collapsed" for a in audit3)
+
+    txt4, _, audit4 = filter_segment("Cervical spine 보 exam.", segment_index=5)
+    assert txt4 == "Cervical spine exam."
+    assert any(a.reason == "stripped_foreign_script_tokens" for a in audit4)
+
+
+def test_stage3_commands_use_pause_and_protect_clinical_nouns():
+    words = [
+        WordToken("out", 0.0, 0.2, 0.98),
+        WordToken("of", 0.21, 0.3, 0.99),
+        WordToken("ten", 0.31, 0.55, 0.97),
+        WordToken("period", 0.56, 0.90, 0.95),
+        WordToken("He", 1.35, 1.50, 0.99),
+        WordToken("takes", 1.51, 1.75, 0.98),
+        WordToken("Cymbalta", 1.76, 2.20, 0.95),
+    ]
+    out, audit = convert_commands("out of ten period He takes Cymbalta", words=words)
+    assert out == "out of ten. He takes Cymbalta"
+    assert audit and audit[0].details["pause_after_sec"] >= 0.4
+
+    # Clinical noun "over a period of six months" & "sigmoid colon" must NEVER change
+    safe_prose = "She had pain over a period of six months and sigmoid colon surgery."
+    out_safe, audit_safe = convert_commands(safe_prose)
+    assert out_safe == safe_prose
+    assert not audit_safe
+
+
+def test_stage4_numbers_scores_and_spine_hyphenation_after_commands():
+    raw = "Pain is six to seven out of ten. Strength is five minus over five on left shoulder flexion. Disruption at C2, C3, C4 and L4 S1. Estimated cost is one hundred eighty thousand dollars."
+    out, audit = normalize_clinical_numbers(raw)
+    assert "6-7/10" in out
+    assert "5-/5" in out
+    assert "C2-C3-C4" in out
+    assert "L4-S1" in out
+    assert "$180,000" in out
+    assert len(audit) >= 4
+
+    # Idempotency on already-formatted clinic text
+    already = "Pain is 6-7/10 at C4-5 and C5-6 with 5-/5 strength and $180,000 cost."
+    out2, audit2 = normalize_clinical_numbers(already)
+    assert out2 == already
+    assert not audit2
+
+    # Low-confidence number token must be flagged
+    _, low_audit = normalize_clinical_numbers(
+        "C4-5 disc",
+        words=[WordToken("C4-5", 1.0, 1.5, 0.35), WordToken("disc", 1.55, 1.8, 0.96)],
+    )
+    assert any(a.action == "flagged" and a.reason == "low_confidence_numeric_or_spine_token" for a in low_audit)
+
+
+def test_stage5_lexicon_repairs_and_safety_guards():
+    raw = "He takes rosa vastatin 20 mg and serra quel 50 mg. Left shoulder abduction and flexion are normal. Dr. Riley reviewed C4-5."
+    out, audit = apply_lexicon_correction(raw)
+    assert "rosuvastatin 20 mg" in out
+    assert "Seroquel 50 mg" in out
+    assert "Left shoulder abduction and flexion" in out
+    assert "Dr. Riley" in out
+    assert "C4-5" in out
+    assert any(a.original == "rosa vastatin" and a.replacement == "rosuvastatin" for a in audit)
+
+    # Full Stages 2-5 integration check matching friend's example
+    res = run_text_stages_2_to_5(
+        "Patient rates pain six to seven out of ten period He takes Cymbalta and rosa vastatin period "
+        "Strength is five minus over five on left shoulder flexion at C1 C2 C3 period Thanks for watching."
+    )
+    assert "6-7/10." in res["clean_text"]
+    assert "rosuvastatin." in res["clean_text"]
+    assert "5-/5 on left shoulder flexion at C1-C2-C3." in res["clean_text"]
+    assert "Thanks for watching" not in res["clean_text"]
+    assert any(a["reason"] == "whisper_ghost_inline" for a in res["audit_log"])

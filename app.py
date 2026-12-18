@@ -1,5 +1,5 @@
 """
-app.py: Live FastAPI web server + Clinical ASR Workstation UI for local or cloud demos.
+app.py: Live FastAPI web server + Clinical ASR & Template Workstation UI.
 
 Run locally ($0):
     python app.py
@@ -8,22 +8,55 @@ Run locally ($0):
 from __future__ import annotations
 
 import os
+import re
 import socket
 import tempfile
+import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from infer import TranscriberEngine, discover_doctors
+from pipeline.docx_renderer import render_docx_bytes, render_txt
+from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
+from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
+from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
+from pipeline.templates_registry import TEMPLATES_DIR, list_templates
+from pipeline.validator import validate_structured_document
 
 STATIC_DIR = Path(__file__).parent / "static"
+GENERATED_DIR = Path("generated_docs")
 ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4"}
+ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
-app = FastAPI(title="ScribinAI Medical ASR Workstation", version="1.0.0")
+BEDROCK_MODEL_OPTIONS = [
+    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Bedrock Recommended)"},
+    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Bedrock)"},
+    {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Low Cost)"},
+    {"id": "us.amazon.nova-lite-v1:0", "label": "Amazon Nova Lite"},
+    {"id": "us.amazon.nova-micro-v1:0", "label": "Amazon Nova Micro (Ultra Low Cost)"},
+    {"id": "offline_fallback", "label": "Offline Rule-Based Fallback ($0)"},
+]
+
+app = FastAPI(title="ScribinAI Medical ASR Workstation", version="2.0.0")
 engine = TranscriberEngine(models_root="models")
+prior_store = PriorDocStore()
+
+
+class GenerateDocumentRequest(BaseModel):
+    transcript: str
+    template_id: str = "connecticut_followup_tel"
+    doctor_id: str = "DC-22089"
+    patient_meta: Dict[str, str] = Field(default_factory=dict)
+    explicit_prior_doc_id: Optional[str] = None
+    apply_template_defaults: bool = True
+    bedrock_model_id: str = DEFAULT_BEDROCK_MODEL
+    use_bedrock: bool = True
 
 
 def _get_lan_ip() -> str:
@@ -45,13 +78,20 @@ def index():
 @app.get("/api/health")
 def health():
     import torch
+
     doctors = discover_doctors(engine.models_root)
+    lex = load_medical_lexicon(str(DEFAULT_LEXICON_PATH))
     return {
         "status": "ok",
         "device": "cuda" if torch.cuda.is_available() else "cpu",
         "cuda_available": bool(torch.cuda.is_available()),
         "doctors": doctors,
         "default_doctor": doctors[0]["doctor_id"] if doctors else "DC-22248",
+        "templates": list_templates(TEMPLATES_DIR),
+        "bedrock_models": BEDROCK_MODEL_OPTIONS,
+        "lexicon_loaded": bool(lex.get("single_terms")),
+        "lexicon_terms": len(lex.get("single_terms", {})),
+        "prior_docs_count": len(prior_store.docs),
     }
 
 
@@ -62,12 +102,16 @@ async def transcribe_endpoint(
     apply_postprocess: bool = Form(True),
     rewrite_commands: bool = Form(True),
     normalize_dates: bool = Form(True),
+    apply_lexicon: bool = Form(True),
     initial_prompt: str = Form(""),
     allow_base_fallback: bool = Form(False),
 ):
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
     if suffix not in ALLOWED_EXTS:
-        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{suffix}'. Allowed: {sorted(ALLOWED_EXTS)}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported audio format '{suffix}'. Allowed: {sorted(ALLOWED_EXTS)}",
+        )
 
     data = await file.read()
     if not data:
@@ -86,9 +130,11 @@ async def transcribe_endpoint(
             apply_postprocess=apply_postprocess,
             rewrite_commands=rewrite_commands,
             normalize_dates=normalize_dates,
+            apply_lexicon=apply_lexicon,
             allow_base_fallback=allow_base_fallback,
         )
         result["filename"] = file.filename or f"mic_recording{suffix}"
+        result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))
         return result
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -102,6 +148,112 @@ async def transcribe_endpoint(
                 pass
 
 
+@app.post("/api/prior-docs/upload")
+async def upload_prior_doc(
+    file: UploadFile = File(...),
+    doc_id: str = Form(""),
+):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_PRIOR_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported prior document format '{suffix}'. Use .docx or .txt.")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded prior document is empty.")
+
+    prior_store.store_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", Path(file.filename or f"prior{suffix}").name)
+    saved_path = prior_store.store_dir / safe_name
+    saved_path.write_bytes(data)
+
+    parsed = prior_store.add_file(saved_path, doc_id=doc_id.strip() or None)
+    return {
+        "status": "indexed",
+        "doc": parsed.to_dict(),
+        "total_prior_docs": len(prior_store.docs),
+    }
+
+
+@app.get("/api/prior-docs/search")
+def search_prior_docs(
+    doc_id: Optional[str] = Query(None),
+    record_number: Optional[str] = Query(None),
+    patient_name: Optional[str] = Query(None),
+    visit_date: Optional[str] = Query(None),
+):
+    hits = prior_store.search(
+        doc_id=doc_id,
+        record_number=record_number,
+        patient_name=patient_name,
+        visit_date=visit_date,
+    )
+    return {"count": len(hits), "documents": [h.to_dict() for h in hits]}
+
+
+@app.post("/api/generate-document")
+def generate_document(req: GenerateDocumentRequest):
+    if not req.transcript.strip():
+        raise HTTPException(status_code=400, detail="Transcript text is empty.")
+
+    try:
+        structured = structure_clinical_transcript(
+            req.transcript,
+            req.template_id,
+            patient_meta=req.patient_meta,
+            prior_store=prior_store,
+            explicit_prior_doc_id=req.explicit_prior_doc_id,
+            apply_template_defaults=req.apply_template_defaults,
+            bedrock_model_id=req.bedrock_model_id,
+            use_bedrock=(req.use_bedrock and req.bedrock_model_id != "offline_fallback"),
+            profile_name=os.environ.get("AWS_PROFILE") or None,
+        )
+        validation = validate_structured_document(structured, req.transcript)
+        docx_bytes = render_docx_bytes(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
+        txt_str = render_txt(structured, doctor_id=req.doctor_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Document generation failed: {exc}") from exc
+
+    doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    (GENERATED_DIR / f"{doc_id}.docx").write_bytes(docx_bytes)
+    (GENERATED_DIR / f"{doc_id}.txt").write_text(txt_str, encoding="utf-8")
+
+    return {
+        "doc_id": doc_id,
+        "structured": structured.to_dict(),
+        "validation": validation,
+        "rendered_txt": txt_str,
+        "docx_download_url": f"/api/download/{doc_id}?fmt=docx",
+        "txt_download_url": f"/api/download/{doc_id}?fmt=txt",
+    }
+
+
+@app.get("/api/download/{doc_id}")
+def download_document(doc_id: str, fmt: str = Query("docx")):
+    if not SAFE_ID_RE.match(doc_id):
+        raise HTTPException(status_code=400, detail="Invalid document ID.")
+    fmt_l = fmt.lower().strip()
+    if fmt_l not in ("docx", "txt"):
+        raise HTTPException(status_code=400, detail="Format must be 'docx' or 'txt'.")
+    target = GENERATED_DIR / f"{doc_id}.{fmt_l}"
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Generated document not found.")
+    media_type = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        if fmt_l == "docx"
+        else "text/plain; charset=utf-8"
+    )
+    return Response(
+        content=target.read_bytes(),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{doc_id}.{fmt_l}"'},
+    )
+
+
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -111,7 +263,7 @@ if __name__ == "__main__":
 
     lan_ip = _get_lan_ip()
     print("\n" + "=" * 60)
-    print("  ScribinAI Live Medical ASR Workstation")
+    print("  ScribinAI Live Medical ASR & Template Workstation")
     print("  Local UI : http://127.0.0.1:8000")
     print(f"  LAN Share: http://{lan_ip}:8000  (same Wi-Fi teammates)")
     print("=" * 60 + "\n")

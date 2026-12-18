@@ -33,6 +33,7 @@ import soundfile as sf
 
 from eval_metrics import evaluate, evaluate_by_group
 from keyword_tools import build_prompt, keyword_scores, load_keywords
+from pipeline.english_guard import build_us_english_suppress_tokens
 from postprocess import postprocess_prediction
 
 SR = 16000
@@ -212,9 +213,11 @@ def build_transcriber(
         model = PeftModel.from_pretrained(model, adapter)
         model = model.merge_and_unload()
 
+    en_suppress = [] if english_only else build_us_english_suppress_tokens(processor.tokenizer)
     model.config.forced_decoder_ids = None
-    model.config.suppress_tokens = []
+    model.config.suppress_tokens = en_suppress
     model.generation_config.forced_decoder_ids = None
+    model.generation_config.suppress_tokens = en_suppress
     if not english_only:
         model.generation_config.language = language
         model.generation_config.task = "transcribe"
@@ -236,6 +239,8 @@ def build_transcriber(
             "no_repeat_ngram_size": 5,
             **lang_kwargs,
         }
+        if en_suppress:
+            gen_kw["suppress_tokens"] = en_suppress
         if prompt_ids is not None:
             gen_kw["prompt_ids"] = prompt_ids
         with torch.inference_mode():
@@ -283,7 +288,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         kw_str = build_prompt(keywords)
         prompt = f"{prompt} Key terms: {kw_str}".strip() if prompt else kw_str
 
-    tag = ("lora_" + args.model_id.split("/")[-1]) if args.adapter else ("baseline_" + args.model_id.split("/")[-1])
+    if args.adapter:
+        adapter_tag = Path(args.adapter).name or "lora"
+        tag = f"{adapter_tag}_{args.model_id.split('/')[-1]}"
+    else:
+        tag = "baseline_" + args.model_id.split("/")[-1]
     out_dir = Path(args.output_dir or (Path("outputs/evaluations") / args.doctor / tag))
     out_dir.mkdir(parents=True, exist_ok=True)
     batch_root = Path(args.dataset_root) / args.doctor / args.batch

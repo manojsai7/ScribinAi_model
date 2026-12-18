@@ -1,0 +1,255 @@
+"""
+pipeline/normalize.py: Stage 4 idempotent clinical number, score, currency & spine-level normalizer.
+
+Runs strictly AFTER Stage 3 (commands) so sentence boundaries are finalized.
+Handles both spoken-word forms and already-formatted EHR notation idempotently:
+  - Pain scale: "six to seven out of ten" / "6 to 7 out of 10" -> "6-7/10"
+  - Motor strength: "five minus over five" -> "5-/5", "four plus over five" -> "4+/5"
+  - Spine levels (hyphenated):
+      "C2, C3, C4" / "C1 C2 C3" / "C2 through C4" -> "C2-C3-C4" / "C1-C2-C3"
+      "C4 to C5" / "L4 S1" -> "C4-C5" / "L4-S1"
+      "C4-5 and C5-6" stays distinct ("C4-5 and C5-6")
+  - Currency: "one hundred eighty thousand dollars" / "180 thousand dollars" -> "$180,000"
+  - Flags ambiguous/low-confidence numeric tokens instead of guessing.
+"""
+from __future__ import annotations
+
+import re
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from pipeline import AuditEntry, WordToken
+from postprocess import format_dates_mdyy
+
+_WORD_NUMS: Dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+_NUM_PAT = r"(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)"
+
+# Pain scale: "six to seven out of ten" or "8 to 9 out of 10" or "seven out of ten"
+_PAIN_RANGE_RE = re.compile(
+    rf"\b({_NUM_PAT})\s*(?:to|-|through)\s*({_NUM_PAT})\s+out\s+of\s+(10|ten)\b",
+    re.IGNORECASE,
+)
+_PAIN_SINGLE_RE = re.compile(
+    rf"\b({_NUM_PAT})\s+out\s+of\s+(10|ten)\b",
+    re.IGNORECASE,
+)
+
+# Motor strength: "five minus over five", "4 plus over 5", "five over five" (in exam context)
+_STRENGTH_MOD_RE = re.compile(
+    rf"\b({_NUM_PAT})\s+(minus|plus)\s+(?:over|out\s+of)\s+(5|five)\b",
+    re.IGNORECASE,
+)
+_STRENGTH_PLAIN_RE = re.compile(
+    r"\b(strength(?:\s+is|\s+at)?|reveals|otherwise|motor)\s+(" + _NUM_PAT + r")\s+(?:over|out\s+of)\s+(5|five)\b",
+    re.IGNORECASE,
+)
+
+# Spine level multi-item sequences: "C2, C3, C4" or "C1, C2, and C3" or "C1 C2 C3" or "L3, L4, L5, S1"
+_SPINE_TOK = r"[CTLS]\d{1,2}"
+_SPINE_LIST_RE = re.compile(
+    rf"\b({_SPINE_TOK})(?:(?:\s*,\s*(?:and\s+)?|\s+)(?:{_SPINE_TOK})){{1,5}}\b"
+)
+_SPINE_THRU_RE = re.compile(
+    rf"\b({_SPINE_TOK})\s+(?:to|through|thru)\s+({_SPINE_TOK})\b",
+    re.IGNORECASE,
+)
+# Shorthand like "C4 five" or "C4 to 5" -> "C4-5"
+_SPINE_SHORT_RE = re.compile(
+    rf"\b([CTLS])(\d)\s+(?:to|-|through)?\s*({_NUM_PAT})\b",
+    re.IGNORECASE,
+)
+
+# Currency: "one hundred eighty thousand dollars" / "180 thousand dollars" / "$7500"
+_DOLLAR_NUM_THOUSAND_RE = re.compile(
+    r"\b(\d{1,3})\s+thousand\s+dollars?\b",
+    re.IGNORECASE,
+)
+_DOLLAR_WORDS_THOUSAND_RE = re.compile(
+    r"\b(?:(one|two|three|four|five|six|seven|eight|nine)\s+hundred(?:\s+and)?\s+)?"
+    r"(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)?(?:\s*[-]?\s*"
+    r"(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|"
+    r"fifteen|sixteen|seventeen|eighteen|nineteen))?\s+thousand\s+dollars?\b",
+    re.IGNORECASE,
+)
+_DOLLAR_PLAIN_RE = re.compile(
+    r"\b(\d{1,3}(?:,\d{3})+|\d{3,6})\s+dollars?\b",
+    re.IGNORECASE,
+)
+
+# Ambiguous patterns that must be flagged rather than guessed
+_AMBIGUOUS_NUM_RE = re.compile(
+    r"\b(?:\d+\s*/\s*(?![\d])|\d+\s*-\s*/\s*(?!5\b)|minus\s+over\s+five|plus\s+over\s+five)\b",
+    re.IGNORECASE,
+)
+
+
+def _to_int(tok: str) -> Optional[int]:
+    tl = tok.strip().lower()
+    if tl.isdigit():
+        return int(tl)
+    return _WORD_NUMS.get(tl)
+
+
+def _spine_list_repl(m: re.Match[str]) -> str:
+    raw = m.group(0)
+    # Only join if every separator is comma, space, or trailing "and" (never join across unrelated prose)
+    parts = re.findall(_SPINE_TOK, raw)
+    if len(parts) < 2:
+        return raw
+    return "-".join(p.upper() for p in parts)
+
+
+def _spine_short_repl(m: re.Match[str]) -> str:
+    prefix = m.group(1).upper()
+    first = int(m.group(2))
+    second = _to_int(m.group(3))
+    if second is None or not (1 <= second <= 12):
+        return m.group(0)
+    # Guard against "C4 five minutes" or unrelated numbers larger than adjacent disc levels
+    if prefix == "C" and not (first < second <= 8):
+        return m.group(0)
+    if prefix in ("L", "T") and not (first < second <= 12):
+        return m.group(0)
+    return f"{prefix}{first}-{second}"
+
+
+def normalize_clinical_numbers(
+    text: str,
+    *,
+    words: Optional[Sequence[WordToken]] = None,
+    date_style: str = "preserve",
+    low_conf_threshold: float = 0.50,
+) -> Tuple[str, List[AuditEntry]]:
+    """Idempotently normalize spoken pain scales, strength grades, spine levels, currency & dates."""
+    audit: List[AuditEntry] = []
+    if not text:
+        return "", audit
+
+    def log_sub(reason: str, orig: str, repl: str) -> str:
+        if orig != repl:
+            audit.append(AuditEntry(
+                stage="normalize",
+                action="replaced",
+                reason=reason,
+                original=orig,
+                replacement=repl,
+            ))
+        return repl
+
+    out = text
+
+    # 1. Pain ranges & scores (only with explicit "out of ten/10" denominator)
+    def _pain_range(m: re.Match[str]) -> str:
+        a, b = _to_int(m.group(1)), _to_int(m.group(2))
+        if a is None or b is None or not (0 <= a <= b <= 10):
+            audit.append(AuditEntry(
+                stage="normalize", action="flagged", reason="ambiguous_pain_range", original=m.group(0)
+            ))
+            return m.group(0)
+        return log_sub("pain_scale_range", m.group(0), f"{a}-{b}/10")
+
+    def _pain_single(m: re.Match[str]) -> str:
+        a = _to_int(m.group(1))
+        if a is None or not (0 <= a <= 10):
+            return m.group(0)
+        return log_sub("pain_scale_single", m.group(0), f"{a}/10")
+
+    out = _PAIN_RANGE_RE.sub(_pain_range, out)
+    out = _PAIN_SINGLE_RE.sub(_pain_single, out)
+
+    # 2. Motor strength grades: "five minus over five" -> "5-/5"
+    def _strength_mod(m: re.Match[str]) -> str:
+        a = _to_int(m.group(1))
+        if a is None or not (0 <= a <= 5):
+            return m.group(0)
+        sym = "-" if m.group(2).lower() == "minus" else "+"
+        return log_sub("motor_strength_grade", m.group(0), f"{a}{sym}/5")
+
+    def _strength_plain(m: re.Match[str]) -> str:
+        a = _to_int(m.group(2))
+        if a is None or not (0 <= a <= 5):
+            return m.group(0)
+        return f"{m.group(1)} " + log_sub("motor_strength_grade", f"{m.group(2)} over {m.group(3)}", f"{a}/5")
+
+    out = _STRENGTH_MOD_RE.sub(_strength_mod, out)
+    out = _STRENGTH_PLAIN_RE.sub(_strength_plain, out)
+
+    # 3. Spine levels: "C2, C3, C4" / "C1 C2 C3" -> "C2-C3-C4" / "C1-C2-C3"
+    out = _SPINE_THRU_RE.sub(
+        lambda m: log_sub("spine_level_range", m.group(0), f"{m.group(1).upper()}-{m.group(2).upper()}"),
+        out,
+    )
+    out = _SPINE_LIST_RE.sub(
+        lambda m: log_sub("spine_level_hyphenated", m.group(0), _spine_list_repl(m)),
+        out,
+    )
+    out = _SPINE_SHORT_RE.sub(
+        lambda m: log_sub("spine_level_short", m.group(0), _spine_short_repl(m)),
+        out,
+    )
+
+    # 4. Currency ("one hundred eighty thousand dollars" -> "$180,000")
+    out = _DOLLAR_NUM_THOUSAND_RE.sub(
+        lambda m: log_sub("currency_thousand", m.group(0), f"${int(m.group(1)) * 1000:,}"),
+        out,
+    )
+
+    def _dollar_words(m: re.Match[str]) -> str:
+        h, t, o = m.group(1), m.group(2), m.group(3)
+        if not any((h, t, o)):
+            return m.group(0)
+        val = 0
+        if h:
+            val += _WORD_NUMS[h.lower()] * 100
+        if t:
+            val += _WORD_NUMS[t.lower()]
+        if o:
+            val += _WORD_NUMS[o.lower()]
+        if val <= 0:
+            return m.group(0)
+        return log_sub("currency_words", m.group(0), f"${val * 1000:,}")
+
+    out = _DOLLAR_WORDS_THOUSAND_RE.sub(_dollar_words, out)
+    out = _DOLLAR_PLAIN_RE.sub(
+        lambda m: log_sub("currency_plain", m.group(0), f"${int(m.group(1).replace(',', '')):,}"),
+        out,
+    )
+
+    # 5. Date style alignment (preserve MM/DD/YYYY for Roush/Highsmith unless clinic uses mdyy)
+    if date_style == "mdyy":
+        dated = format_dates_mdyy(out)
+        if dated != out:
+            log_sub("date_mdyy", out, dated)
+            out = dated
+
+    # 6. Flag ambiguous numeric fragments or low-confidence numeric/spine words
+    for am in _AMBIGUOUS_NUM_RE.finditer(out):
+        audit.append(AuditEntry(
+            stage="normalize",
+            action="flagged",
+            reason="ambiguous_clinical_number",
+            original=am.group(0),
+        ))
+
+    if words:
+        for w in words:
+            wt = w.word.strip(".,:;!?")
+            if w.prob < low_conf_threshold and re.search(r"\d|^[CTLS]\d", wt):
+                audit.append(AuditEntry(
+                    stage="normalize",
+                    action="flagged",
+                    reason="low_confidence_numeric_or_spine_token",
+                    original=wt,
+                    start_sec=round(w.start, 2),
+                    end_sec=round(w.end, 2),
+                    confidence=round(w.prob, 3),
+                ))
+
+    return out, audit

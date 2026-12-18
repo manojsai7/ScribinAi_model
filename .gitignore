@@ -40,6 +40,9 @@ dataset_smoke/
 dataset_arrow/
 models/
 outputs/
+prior_docs/
+generated_docs/
+lexicon/*_cache.json
 qc_out/
 splits/
 adapters/

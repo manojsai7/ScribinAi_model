@@ -27,6 +27,14 @@ import numpy as np
 import soundfile as sf
 
 from eval_metrics import split_header
+from pipeline import WordToken
+from pipeline.english_guard import (
+    build_us_english_suppress_tokens,
+    ct2_has_alignment_heads,
+    ensure_ct2_alignment_heads,
+    get_ct2_suppress_tokens,
+)
+from pipeline.runner import process_asr_segments
 from postprocess import clean_ws, postprocess_prediction
 
 SR = 16000
@@ -185,6 +193,8 @@ class _LoadedBackend:
     processor: Any = None
     date_style: str = "mdyy"
     name_case: str = "title"
+    suppress_tokens: Optional[List[int]] = None
+    supports_word_timestamps: bool = False
 
 
 def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
@@ -244,9 +254,18 @@ class TranscriberEngine:
                             (src_dir / "preprocessor_config.json").write_text(json.dumps(fe, indent=2), encoding="utf-8")
                     except Exception:
                         pass
+            if backend == "ct2" and src_dir.is_dir():
+                ensure_ct2_alignment_heads(src_dir, self.models_root / "merged" / doctor_id)
+                supports_wt = ct2_has_alignment_heads(src_dir)
+            else:
+                supports_wt = True
             compute_type = "float16" if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
-            loaded = _LoadedBackend(backend, source, device, compute_type, fw_model, None, date_style, name_case)
+            suppress = get_ct2_suppress_tokens(source)
+            loaded = _LoadedBackend(
+                backend, source, device, compute_type, fw_model, None,
+                date_style, name_case, suppress, supports_wt,
+            )
         else:
             from transformers import WhisperForConditionalGeneration, WhisperProcessor
             dtype = torch.bfloat16 if (has_cuda and torch.cuda.is_bf16_supported()) else (
@@ -267,32 +286,66 @@ class TranscriberEngine:
                 base = WhisperForConditionalGeneration.from_pretrained(base_id, torch_dtype=dtype)
                 hf_model = PeftModel.from_pretrained(base, source).merge_and_unload()
 
+            en_suppress = build_us_english_suppress_tokens(processor.tokenizer)
             hf_model.config.forced_decoder_ids = None
             hf_model.generation_config.forced_decoder_ids = None
             hf_model.generation_config.language = "en"
             hf_model.generation_config.task = "transcribe"
+            hf_model.generation_config.suppress_tokens = en_suppress
+            hf_model.generation_config.no_repeat_ngram_size = 5
             hf_model.to(device).eval()
-            loaded = _LoadedBackend(backend, source, device, compute_type, hf_model, processor, date_style, name_case)
+            loaded = _LoadedBackend(
+                backend, source, device, compute_type, hf_model, processor,
+                date_style, name_case, en_suppress, False,
+            )
 
         self._cache[key] = loaded
         return loaded
 
-    def _transcribe_chunk(
-        self, loaded: _LoadedBackend, chunk_audio: np.ndarray, initial_prompt: str = ""
-    ) -> str:
+    def _transcribe_chunk_with_words(
+        self,
+        loaded: _LoadedBackend,
+        chunk_audio: np.ndarray,
+        offset_sec: float = 0.0,
+        initial_prompt: str = "",
+    ) -> Tuple[str, List[WordToken]]:
         if loaded.backend in ("ct2", "ct2_base"):
             kw: Dict[str, Any] = {
                 "language": "en",
                 "task": "transcribe",
                 "beam_size": 1,
                 "vad_filter": False,
-                "suppress_tokens": None,
+                "no_repeat_ngram_size": 5,
+                "suppress_tokens": loaded.suppress_tokens or [-1],
                 "condition_on_previous_text": False,
+                "word_timestamps": bool(loaded.supports_word_timestamps),
             }
             if initial_prompt.strip():
                 kw["initial_prompt"] = initial_prompt.strip()
-            segs, _ = loaded.model.transcribe(chunk_audio, **kw)
-            return clean_ws(" ".join(s.text for s in segs))
+            try:
+                segs, _ = loaded.model.transcribe(chunk_audio, **kw)
+                seg_list = list(segs)
+            except Exception:
+                if kw.get("word_timestamps"):
+                    kw["word_timestamps"] = False
+                    loaded.supports_word_timestamps = False
+                    segs, _ = loaded.model.transcribe(chunk_audio, **kw)
+                    seg_list = list(segs)
+                else:
+                    raise
+
+            words: List[WordToken] = []
+            for s in seg_list:
+                for w in (getattr(s, "words", None) or ()):
+                    wt = str(getattr(w, "word", "")).strip()
+                    if wt:
+                        words.append(WordToken(
+                            word=wt,
+                            start=offset_sec + float(getattr(w, "start", 0.0)),
+                            end=offset_sec + float(getattr(w, "end", 0.0)),
+                            prob=float(getattr(w, "probability", 1.0)),
+                        ))
+            return clean_ws(" ".join(s.text for s in seg_list)), words
 
         import torch
         dtype = next(loaded.model.parameters()).dtype
@@ -303,13 +356,22 @@ class TranscriberEngine:
             "max_new_tokens": 384,
             "language": "en",
             "task": "transcribe",
+            "no_repeat_ngram_size": 5,
         }
+        if loaded.suppress_tokens:
+            gen_kw["suppress_tokens"] = loaded.suppress_tokens
         if initial_prompt.strip():
             raw_pids = loaded.processor.get_prompt_ids(initial_prompt.strip(), return_tensors="pt")
             gen_kw["prompt_ids"] = torch.as_tensor(raw_pids, dtype=torch.long, device=loaded.device).reshape(-1)
         with torch.inference_mode():
             pred_ids = loaded.model.generate(**gen_kw)
-        return clean_ws(loaded.processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)[0])
+        return clean_ws(loaded.processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)[0]), []
+
+    def _transcribe_chunk(
+        self, loaded: _LoadedBackend, chunk_audio: np.ndarray, initial_prompt: str = ""
+    ) -> str:
+        txt, _ = self._transcribe_chunk_with_words(loaded, chunk_audio, initial_prompt=initial_prompt)
+        return txt
 
     def transcribe_file(
         self,
@@ -319,6 +381,7 @@ class TranscriberEngine:
         apply_postprocess: bool = True,
         rewrite_commands: bool = True,
         normalize_dates: bool = True,
+        apply_lexicon: bool = True,
         allow_base_fallback: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.time()
@@ -328,33 +391,56 @@ class TranscriberEngine:
         chunks = vad_chunk_audio(audio, vad_model=vad_model)
 
         loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
-        segments = []
+        raw_segments = []
         for idx, (s_sec, e_sec) in enumerate(chunks):
             clip = audio[int(s_sec * SR) : int(e_sec * SR)]
             if len(clip) < int(0.3 * SR):
                 continue
-            raw_seg = self._transcribe_chunk(loaded, clip, initial_prompt=initial_prompt)
-            clean_seg = (
-                postprocess_prediction(
-                    raw_seg,
-                    rewrite_commands=rewrite_commands,
-                    normalize_dates=normalize_dates,
-                    date_style=loaded.date_style,
-                    name_case=loaded.name_case,
-                )
-                if apply_postprocess
-                else raw_seg
+            raw_seg, words = self._transcribe_chunk_with_words(
+                loaded, clip, offset_sec=s_sec, initial_prompt=initial_prompt
             )
-            segments.append({
+            raw_segments.append({
                 "index": idx,
                 "start_sec": round(s_sec, 2),
                 "end_sec": round(e_sec, 2),
                 "raw": raw_seg,
-                "clean": clean_seg,
+                "words": words,
             })
 
-        raw_text = clean_ws(" ".join(seg["raw"] for seg in segments if seg["raw"]))
-        clean_text = clean_ws(" ".join(seg["clean"] for seg in segments if seg["clean"]))
+        if apply_postprocess:
+            pipe_out = process_asr_segments(
+                raw_segments,
+                rewrite_commands=rewrite_commands,
+                normalize_dates=normalize_dates,
+                date_style=loaded.date_style,
+                name_case=loaded.name_case,
+                apply_lexicon=apply_lexicon,
+                collapse_spelled_header=doctor_id.upper().startswith("DC-22248"),
+            )
+            raw_text = pipe_out["raw_text"]
+            clean_text = pipe_out["clean_text"]
+            segments = pipe_out["segments"]
+            audit_log = pipe_out["audit_log"]
+            review_flags = pipe_out["review_flags"]
+        else:
+            raw_text = clean_ws(" ".join(seg["raw"] for seg in raw_segments if seg["raw"]))
+            clean_text = raw_text
+            segments = [
+                {
+                    "index": seg["index"],
+                    "start_sec": seg["start_sec"],
+                    "end_sec": seg["end_sec"],
+                    "raw": seg["raw"],
+                    "clean": seg["raw"],
+                    "avg_word_conf": (
+                        round(sum(w.prob for w in seg["words"]) / len(seg["words"]), 3) if seg["words"] else None
+                    ),
+                }
+                for seg in raw_segments
+            ]
+            audit_log = []
+            review_flags = []
+
         hdr = split_header(clean_text if apply_postprocess else raw_text)
         elapsed = round(time.time() - t0, 2)
         rtf = round(elapsed / audio_dur, 3) if audio_dur > 0 else 0.0
@@ -379,6 +465,8 @@ class TranscriberEngine:
             },
             "body_text": hdr.body if hdr.found else clean_text,
             "segments": segments,
+            "audit_log": audit_log,
+            "review_flags": review_flags,
         }
 
 

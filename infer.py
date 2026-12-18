@@ -406,7 +406,7 @@ class TranscriberEngine:
                 kw["log_prob_threshold"] = -1.5
             if "compression_ratio_threshold" in loaded.transcribe_params:
                 kw["compression_ratio_threshold"] = 2.6
-            if "hotwords" in loaded.transcribe_params:
+            if "hotwords" in loaded.transcribe_params and loaded.backend == "ct2_base":
                 kw["hotwords"] = _build_clinical_hotwords()
             if initial_prompt.strip():
                 kw["initial_prompt"] = initial_prompt.strip()

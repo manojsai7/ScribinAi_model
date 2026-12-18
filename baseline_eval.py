@@ -268,7 +268,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=4, help="Batch size (4 recommended for 16 GB T4)")
     ap.add_argument("--num-beams", type=int, default=1)
     ap.add_argument("--language", default="en", help="Locked Whisper ISO language code (default: en)")
-    ap.add_argument("--initial-prompt", default=DEFAULT_PROMPT, help="Optional decoder prompt ('' to disable)")
+    ap.add_argument("--initial-prompt", default="", help="Optional decoder prompt (empty default avoids zero-shot prompt echo)")
     ap.add_argument("--keywords", default=None, help="Optional keywords.txt path")
     ap.add_argument("--use-keyword-prompt", action="store_true", help="Append keywords.txt into initial prompt")
     ap.add_argument("--names", default=None, help="Optional file of canonical patient names (1 per line)")

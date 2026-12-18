@@ -56,7 +56,7 @@ MAX_CHUNK_SEC = 25.0
 MAX_DIRECT_SEC = 28.0
 MAX_GAP_MERGE_SEC = 2.5
 MIN_DUR = 1.0
-MIN_SPEECH_RATIO = 0.20
+MIN_SPEECH_RATIO = 0.35
 MIN_RMS_DBFS = -50.0
 MIN_CPS, MAX_CPS = 1.5, 35.0
 
@@ -299,13 +299,12 @@ def split_clinical_sentences(raw_text: str) -> List[Dict[str, object]]:
 def _fuzzy_token_score(doc_w: str, asr_w: str) -> float:
     if doc_w == asr_w:
         return 1.0
-    if len(doc_w) < 3 or len(asr_w) < 3:
+    if len(doc_w) < 4 or len(asr_w) < 4:
         return 0.0
     ratio = difflib.SequenceMatcher(None, doc_w, asr_w).ratio()
-    if ratio >= 0.68:
+    min_ratio = 0.70 if min(len(doc_w), len(asr_w)) >= 6 else 0.78
+    if ratio >= min_ratio:
         return 0.8
-    if len(doc_w) >= 6 and doc_w[:3] == asr_w[:3] and ratio >= 0.55:
-        return 0.6
     return 0.0
 
 
@@ -313,7 +312,7 @@ def _cluster_temporal_hits(
     hits: List[int],
     matched_doc: Dict[int, Tuple[float, float]],
     doc_flat: List[str],
-    max_gap_sec: float = 10.0,
+    max_gap_sec: float = 3.2,
 ) -> List[int]:
     """Prune stray SequenceMatcher matches far outside the main contiguous sentence timeline."""
     if len(hits) <= 1:
@@ -445,7 +444,7 @@ def align_spoken_sentences(
 
             win_asr = [aw for aw in asr_words if aw[2] >= win_lo and aw[1] <= win_hi] if win_hi > win_lo else []
             eff_hits_map = {k: (matched_doc[k][0], matched_doc[k][1], 1.0) for k in hits}
-            if win_asr and (len(hits) > 0 or (win_hi - win_lo <= max(22.0, n_tok * 1.5))):
+            if win_asr and (len(hits) > 0 or (win_hi - win_lo <= max(14.0, n_tok * 1.1))):
                 for k in range(s_idx, e_idx):
                     if k in eff_hits_map:
                         continue
@@ -468,16 +467,21 @@ def align_spoken_sentences(
             content_idx = [k for k in range(s_idx, e_idx) if doc_flat[k] not in _STOPWORDS and len(doc_flat[k]) >= 2]
             content_set = set(content_idx)
             eff_content_hits = sum(eff_hits_map[k][2] for k in hit_keys if k in content_set)
+            exact_content_hits = sum(1 for k in hit_keys if k in content_set and eff_hits_map[k][2] >= 0.99)
             content_frac = (eff_content_hits / len(content_idx)) if content_idx else eff_score
-            min_content_ok = (sum(1 for k in hit_keys if k in content_set) >= 2) if len(content_idx) >= 2 else (len(hit_keys) >= 1)
+            min_content_ok = (
+                (sum(1 for k in hit_keys if k in content_set) >= 2 and exact_content_hits >= 1)
+                if len(content_idx) >= 2
+                else (len(hit_keys) >= 1 and exact_content_hits >= 1)
+            )
 
             if hit_keys:
                 span_sec = max(eff_hits_map[k][1] for k in hit_keys) - min(eff_hits_map[k][0] for k in hit_keys)
-                max_span = max(10.0, n_tok * 1.45 + 5.0)
+                max_span = max(5.0, n_tok * 0.95 + 2.5)
             else:
                 span_sec, max_span = 999.0, 0.0
 
-            keep = (eff_score >= 0.28) and (content_frac >= 0.25) and min_content_ok and (span_sec <= max_span)
+            keep = (eff_score >= 0.30) and (content_frac >= 0.28) and min_content_ok and (span_sec <= max_span)
             hits = hit_keys
 
         if not keep:
@@ -492,11 +496,11 @@ def align_spoken_sentences(
         t_start = min(t[0] for t in times)
         t_end = max(t[1] for t in times)
 
-        # Account slightly for unanchored first/last words inside THIS spoken sentence only
+        # Bounded edge extrapolation so unanchored leading/trailing words never spill into neighboring dropped speech
         lead_miss = min(hits) - s_idx
         tail_miss = (e_idx - 1) - max(hits)
-        t_start = max(0.0, t_start - 0.35 * lead_miss)
-        t_end = min(total_dur, t_end + 0.35 * tail_miss)
+        t_start = max(0.0, t_start - min(0.7, 0.25 * lead_miss))
+        t_end = min(total_dur, t_end + min(0.7, 0.25 * tail_miss))
         if t_end <= t_start:
             prev_dropped = True
             continue
@@ -673,8 +677,8 @@ def rebuild_doctor_dataset(
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "mostly_silence_vad"})
                 continue
 
-            # Acoustic content-word overlap check per clip (fuzzy-aware for noisy zero-shot Whisper)
-            win_asr = [w for w, st, en in asr_words if en >= cl["start"] - 0.5 and st <= cl["end"] + 0.5]
+            # Acoustic content-word overlap + word-count symmetry guard per clip
+            win_asr = [w for w, st, en in asr_words if en >= cl["start"] - 0.3 and st <= cl["end"] + 0.3]
             asr_win_set = set(win_asr)
             ch_all = {x for w in text.split() for x in _norm_token_for_align(w, asr_set=asr_win_set) if len(x) > 2}
             ch_content = {x for x in ch_all if x not in _STOPWORDS}
@@ -686,7 +690,9 @@ def rebuild_doctor_dataset(
                 elif any(_fuzzy_token_score(wt, aw) > 0.0 for aw in win_asr):
                     matched_cnt += 0.8
             ov = matched_cnt / max(len(ch_toks), 1)
-            if len(win_asr) < 2 or ov < 0.28:
+            ref_w_cnt = len(text.split())
+            len_ratio = len(win_asr) / max(ref_w_cnt, 1)
+            if len(win_asr) < 2 or ov < 0.32 or (ref_w_cnt >= 4 and (len_ratio < 0.40 or len_ratio > 2.2)):
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "acoustic_mismatch_or_macro"})
                 continue
 

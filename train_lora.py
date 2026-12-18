@@ -351,6 +351,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--select-metric", choices=list(SELECT_METRICS), default="wer_strict")
     ap.add_argument("--patience", type=int, default=2, help="Early stopping patience in epochs (0=off)")
     ap.add_argument("--generation-max-length", type=int, default=384, help="Max validation decode tokens")
+    ap.add_argument("--num-workers", type=int, default=0, help="DataLoader workers (0 avoids duplicating in-memory audio across forks)")
     ap.add_argument("--no-spec-augment", action="store_true", help="Disable Whisper SpecAugment during training")
     ap.add_argument("--no-grad-ckpt", action="store_true")
     ap.add_argument("--merge", action="store_true", help="Also export merged weights to models/merged/<doctor>")
@@ -552,7 +553,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         report_to="none",
         remove_unused_columns=False,
         label_names=["labels"],
-        dataloader_num_workers=0 if args.dry_run else 2,
+        dataloader_num_workers=0 if args.dry_run else max(0, int(args.num_workers)),
         gradient_checkpointing=grad_ckpt,
     )
     targs_sig = inspect.signature(Seq2SeqTrainingArguments.__init__).parameters

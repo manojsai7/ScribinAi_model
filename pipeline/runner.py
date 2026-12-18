@@ -15,9 +15,9 @@ from typing import Any, Dict, List, Optional, Sequence
 from pipeline import AuditEntry, WordToken
 from pipeline.commands import convert_commands
 from pipeline.filters import filter_segment
-from pipeline.lexicon import DEFAULT_LEXICON_PATH, apply_lexicon_correction
+from pipeline.lexicon import DEFAULT_LEXICON_PATH, apply_lexicon_correction, load_medical_lexicon
 from pipeline.normalize import normalize_clinical_numbers
-from postprocess import clean_ws, collapse_spelled_letters, postprocess_prediction
+from postprocess import clean_ws, collapse_body_spelled_acronyms, collapse_spelled_letters, postprocess_prediction
 
 
 def process_asr_segments(
@@ -84,8 +84,11 @@ def process_asr_segments(
             entry.end_sec = e_sec
         all_audit.extend(norm_audit)
 
-        # Stage 5: Guarded medical lexicon correction
+        # Stage 5: Guarded medical lexicon correction & body acronym normalization
         if apply_lexicon:
+            lex_data = load_medical_lexicon(str(lexicon_path))
+            acronyms = {v.upper() for v in (lex_data.get("single_terms") or {}).values() if v.isupper() and 2 <= len(v) <= 8}
+            cur_txt = collapse_body_spelled_acronyms(cur_txt, acronyms=acronyms or None)
             cur_txt, lex_audit = apply_lexicon_correction(cur_txt, lexicon_path=lexicon_path)
             for entry in lex_audit:
                 entry.segment_index = idx
@@ -93,7 +96,7 @@ def process_asr_segments(
                 entry.end_sec = e_sec
             all_audit.extend(lex_audit)
 
-        # Optional legacy header spelling collapse ONLY when explicitly enabled (e.g. DC-22248)
+        # Collapse spelled-out patient names cleanly in opening header (for all doctors)
         if collapse_spelled_header and idx == 0:
             cur_txt = postprocess_prediction(
                 cur_txt,

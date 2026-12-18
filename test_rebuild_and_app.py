@@ -255,3 +255,71 @@ def test_clean_splitter_strips_meta_headers_and_scattered_macros():
     noisy_text = " ".join(k["text"] for k in noisy_kept)
     assert "diclofenac 75 mg" in noisy_text
     assert "Denies fevers" not in noisy_text
+
+
+def test_app_clinician_dedupe_flags_forwarding_bedrock_warning_and_ttl_purge(tmp_path, monkeypatch):
+    import os
+    import time
+    import pipeline.structurer as st_mod
+
+    models_root = tmp_path / "models"
+    # Broken adapter dir (no weights) + older lora + newer dora + GENERAL ct2
+    (models_root / "adapters" / "DC-22089").mkdir(parents=True)
+    (models_root / "adapters" / "DC-22089_lora").mkdir(parents=True)
+    (models_root / "adapters" / "DC-22089_lora" / "adapter_config.json").write_text("{}")
+    (models_root / "adapters" / "DC-22089_lora" / "adapter_model.safetensors").write_bytes(b"lora")
+    (models_root / "adapters" / "DC-22089_dora").mkdir(parents=True)
+    (models_root / "adapters" / "DC-22089_dora" / "adapter_config.json").write_text("{}")
+    (models_root / "adapters" / "DC-22089_dora" / "adapter_model.safetensors").write_bytes(b"dora")
+    (models_root / "ct2" / "GENERAL").mkdir(parents=True)
+    (models_root / "ct2" / "GENERAL" / "model.bin").write_bytes(b"gen")
+
+    monkeypatch.setattr(web_app, "GENERATED_DIR", tmp_path / "gen")
+    monkeypatch.setattr(web_app, "prior_store", web_app.PriorDocStore(tmp_path / "prior"))
+    monkeypatch.setattr(web_app, "engine", SimpleNamespace(models_root=models_root))
+
+    client = TestClient(web_app.app)
+    r_h = client.get("/api/health")
+    assert r_h.status_code == 200
+    h = r_h.json()
+    raw_ids = [d["doctor_id"] for d in h["doctors"]]
+    assert "DC-22089" not in raw_ids  # broken stub excluded!
+    ui_ids = [d["doctor_id"] for d in h["ui_doctors"]]
+    assert ui_ids[0] == "GENERAL"
+    assert "DC-22089_dora" in ui_ids and "DC-22089_lora" not in ui_ids
+    assert any("Thomas F. Roush" in d["display_name"] for d in h["ui_doctors"])
+
+    # Force Bedrock invocation failure -> must generate fallback doc AND expose bedrock_fallback_used + bedrock_error
+    def boom(*args, **kwargs):
+        raise RuntimeError("AccessDeniedException: simulated IAM failure")
+
+    monkeypatch.setattr(st_mod, "_invoke_bedrock", boom)
+    r_gen = client.post(
+        "/api/generate-document",
+        json={
+            "transcript": "Patient Name: Maria Perez. Subjective: Back pain at L4-L5. Treatment/Plan: Physical therapy.",
+            "template_id": "connecticut_followup_tel",
+            "doctor_id": "DC-22089_dora",
+            "use_bedrock": True,
+            "asr_review_flags": [{"stage": "stage2", "original": "L4-L5", "action": "flagged"}],
+            "low_conf_spans": [{"text": "L4-L5", "start_sec": 2.0, "end_sec": 3.0, "min_prob": 0.45}],
+        },
+    )
+    assert r_gen.status_code == 200
+    gj = r_gen.json()
+    assert gj["bedrock_fallback_used"] is True
+    assert "AccessDeniedException" in gj["bedrock_error"]
+
+    # TTL purge deletes aged generated docs while keeping fresh ones, and DELETE /api/session-artifacts clears all
+    gen_dir = tmp_path / "gen"
+    stale_file = gen_dir / "doc_stale1234.docx"
+    stale_file.write_bytes(b"old")
+    old_ts = time.time() - 7200
+    os.utime(stale_file, (old_ts, old_ts))
+    assert web_app._purge_expired_generated(max_age_minutes=60) == 1
+    assert not stale_file.exists()
+
+    r_del = client.delete("/api/session-artifacts")
+    assert r_del.status_code == 200
+    assert r_del.json()["status"] == "cleared"
+    assert not any(gen_dir.iterdir())

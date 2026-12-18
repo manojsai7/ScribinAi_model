@@ -157,9 +157,10 @@ def filter_segment(
         ))
         cur = de_looped
 
-    # 5. Very low acoustic confidence check (flag for review; drop only single-token garbage < 0.15)
+    # 5. Very low acoustic confidence check (protect numeric/date/dosage tokens from dropping)
     if avg_prob is not None and avg_prob < min_avg_prob:
-        if len(cur.split()) <= 2 and avg_prob < 0.15:
+        has_clinical_num = bool(re.search(r"(?:\d|/|%|\b(?:mg|mcg|ml|cc|units?|wk|mo|yr)\b)", cur, re.I))
+        if len(cur.split()) <= 2 and avg_prob < 0.15 and not has_clinical_num:
             audit.append(AuditEntry(
                 stage="filter",
                 action="dropped",
@@ -174,7 +175,7 @@ def filter_segment(
         audit.append(AuditEntry(
             stage="filter",
             action="flagged",
-            reason="low_segment_confidence",
+            reason="low_confidence_numeric_or_spine_token" if has_clinical_num else "low_segment_confidence",
             original=cur,
             segment_index=segment_index,
             start_sec=start_sec,

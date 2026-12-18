@@ -253,3 +253,211 @@ def test_tel_template_smarttag_date_removed_and_bedrock_self_repair(monkeypatch)
     val = validate_structured_document(doc, transcript)
     assert val["status"] == "PASS", val
     assert val["sentence_coverage_pct"] == 100.0
+
+
+def test_columna_signature_page_dirty_end_patient_label_and_dc22248_guard(tmp_path):
+    import zipfile
+    from pipeline.templates_registry import get_doctor_signature
+
+    assert get_doctor_signature("DC-22248").name_line == ""
+
+    doc = structure_clinical_transcript(
+        "Patient Name: Atanel Beaubrun. Date: 11/25/2026. "
+        "HPI: Patient presents for routine cervical followup after epidural steroid injection. "
+        "Treatment/Plan: Continue physical therapy and follow up in 4 weeks.",
+        "columna_followup",
+        apply_template_defaults=True,
+        use_bedrock=False,
+        templates_dir=TEMPLATES_DIR,
+    )
+    out_bytes = render_docx_bytes(doc, doctor_id="DC-22089_clean_v2", templates_dir=TEMPLATES_DIR)
+    rendered = docx.Document(io.BytesIO(out_bytes))
+    all_paras = "\n".join(p.text for p in rendered.paragraphs)
+    assert "Thomas F. Roush, M.D." in all_paras
+    assert "TFR/pmt" in all_paras
+
+    # Word PAGE field refresh flags must be set for multi-page patient/date headers
+    with zipfile.ZipFile(io.BytesIO(out_bytes)) as zf:
+        settings_xml = zf.read("word/settings.xml").decode("utf-8", "ignore")
+        assert "updateFields" in settings_xml
+        has_dirty = any(
+            'w:dirty="true"' in zf.read(n).decode("utf-8", "ignore")
+            for n in zf.namelist()
+            if n.startswith("word/") and n.endswith(".xml")
+        )
+        assert has_dirty
+
+    # Custom multi-specialty template with trailing blank paragraphs + footer Patient Name vs Physician Name
+    tpl = docx.Document()
+    tpl.add_paragraph("DERMATOLOGY PROCEDURE NOTE")
+    tpl.add_paragraph("Patient Name:")
+    tpl.add_paragraph("HPI:")
+    tpl.add_paragraph("Treatment/Plan:")
+    for _ in range(18):
+        tpl.add_paragraph("")
+    tpl.add_paragraph("Physician Name:")
+    tpl.add_paragraph("Patient Name:")
+    (tmp_path / "Derm_Note.docx").parent.mkdir(parents=True, exist_ok=True)
+    tpl.save(str(tmp_path / "Derm_Note.docx"))
+
+    st = structure_clinical_transcript(
+        "Rhea, last name Shervan, today's date 11-19-2026. "
+        "HPI: Patient received Xeomin treatment to glabella and lateral canthal rhytides. "
+        "Review of Systems: Constitutional: Denies fever. HEENT: Normal. "
+        "Treatment/Plan: Follow up in 3 months.",
+        "derm_note",
+        apply_template_defaults=False,
+        use_bedrock=False,
+        templates_dir=tmp_path,
+    )
+    assert st.header["patient_name"] == "Rhea Shervan"
+    assert st.header["visit_date"] == "11/19/2026"
+    # "Xeomin treatment" inside HPI must NOT falsely trigger early Treatment/Plan split!
+    assert "Xeomin treatment" in st.sections.get("hpi", "")
+    assert "3 months" in st.sections.get("treatment_plan", "")
+
+    derm_bytes = render_docx_bytes(st, doctor_id="DC-22248", templates_dir=tmp_path)
+    derm_doc = docx.Document(io.BytesIO(derm_bytes))
+    derm_paras = [p.text for p in derm_doc.paragraphs if p.text.strip()]
+    assert any("Physician Name:" in p and "Rhea" not in p for p in derm_paras)
+    assert sum("Patient Name:" in p and "Rhea Shervan" in p for p in derm_paras) >= 2
+
+
+def test_pricing_table_contextual_repairs_and_extra_sections_validation(monkeypatch, tmp_path):
+    import pipeline.structurer as st_mod
+    from pipeline.structurer import MODEL_PRICE_PER_1M
+
+    assert MODEL_PRICE_PER_1M["us.anthropic.claude-haiku-4-5-20251001-v1:0"] == (1.10, 5.50)
+    assert MODEL_PRICE_PER_1M["us.anthropic.claude-haiku-5-5"] == (0.11, 0.55)
+    assert MODEL_PRICE_PER_1M["us.amazon.nova-2-lite-v1:0"] == (0.33, 2.75)
+
+    # Extra section + flagged contextual repair -> PASS; unflagged contextual edit -> NEEDS_REVIEW
+    def fake_flagged(model_id, sys_p, usr_p, tool_cfg, **kw):
+        return {
+            "header_fields": {"patient_name": "Alex Rivera", "visit_date": "12/01/2026"},
+            "sections": {
+                "subjective": "Patient reports worsening neck pain for two weeks.",
+                "treatment_plan": "Start gabapentin 300 mg nightly.",
+            },
+            "extra_sections": [{"heading": "Return Precautions", "content": "Seek urgent care for progressive weakness."}],
+            "contextual_repairs": [
+                {"original": "neck painting", "repaired": "neck pain", "reason": "low_conf_asr"}
+            ],
+            "ros_overrides": {},
+            "ros_keep_defaults": False,
+            "provenance": {"subjective": "DICTATED", "treatment_plan": "DICTATED"},
+        }, {"input_tokens": 150, "output_tokens": 75, "latency_sec": 0.3, "estimated_cost_usd": 0.0005, "stop_reason": "tool_use"}
+
+    monkeypatch.setattr(st_mod, "_invoke_bedrock", fake_flagged)
+    transcript = (
+        "Patient Name: Alex Rivera. Date: 12/01/2026. "
+        "Subjective: Patient reports worsening neck painting for two weeks. "
+        "Treatment/Plan: Start gabapentin 300 mg nightly. "
+        "Return Precautions: Seek urgent care for progressive weakness."
+    )
+    flagged_spans = [{"text": "neck painting", "start_sec": 3.0, "end_sec": 4.2, "min_prob": 0.32}]
+    doc_ok = structure_clinical_transcript(
+        transcript,
+        "connecticut_followup_tel",
+        apply_template_defaults=False,
+        use_bedrock=True,
+        low_conf_spans=flagged_spans,
+        asr_review_flags=[{"stage": "stage2", "original": "neck painting", "action": "flagged"}],
+    )
+    val_ok = validate_structured_document(doc_ok, transcript, low_conf_spans=flagged_spans)
+    assert val_ok["status"] == "PASS", val_ok
+    assert "progressive weakness" in render_txt(doc_ok, doctor_id="DC-22089")
+
+    # Now verify unflagged contextual repair (no upstream flags and no low_conf_spans) -> NEEDS_REVIEW!
+    doc_unflagged = structure_clinical_transcript(
+        transcript,
+        "connecticut_followup_tel",
+        apply_template_defaults=False,
+        use_bedrock=True,
+        low_conf_spans=[],
+        asr_review_flags=[],
+    )
+    val_unflagged = validate_structured_document(doc_unflagged, transcript, low_conf_spans=[])
+    assert val_unflagged["status"] == "NEEDS_REVIEW"
+    assert any(i["code"] == "unflagged_contextual_edit" for i in val_unflagged["issues"])
+
+
+def test_unseen_cardiology_note_fits_arbitrary_template_zero_overfit(tmp_path):
+    # Generalization proof: completely unseen specialty, unseen clinician, unseen patient, arbitrary template layout
+    tpl = docx.Document()
+    tpl.add_paragraph("CARDIOLOGY FOLLOWUP CONSULT")
+    tbl = tpl.add_table(rows=2, cols=4)
+    tbl.cell(0, 0).text = "Patient Name:"
+    tbl.cell(0, 2).text = "Record #:"
+    tbl.cell(1, 0).text = "Date:"
+    tbl.cell(1, 2).text = "Ejection Fraction:"
+    tpl.add_paragraph("History of Present Illness:")
+    tpl.add_paragraph("Medications:")
+    tpl.add_paragraph("Treatment/Plan:")
+    tpl.save(str(tmp_path / "Cardiology_Consult.docx"))
+
+    transcript = (
+        "Patient Name: Elena Rostova, Record # 881204, Date: 12/05/2026. "
+        "Ejection Fraction: 55%. "
+        "History of Present Illness: 62-year-old female here for atrial fibrillation followup with no chest pain or syncope. "
+        "Medications: Apixaban 5 mg twice daily and metoprolol succinate 50 mg daily. "
+        "Treatment/Plan: Continue current anticoagulation and repeat EKG in 6 months."
+    )
+    doc = structure_clinical_transcript(
+        transcript,
+        "cardiology_consult",
+        use_bedrock=False,
+        apply_template_defaults=False,
+        templates_dir=tmp_path,
+    )
+    val = validate_structured_document(doc, transcript, templates_dir=tmp_path)
+    assert val["status"] == "PASS", val
+    assert val["sentence_coverage_pct"] == 100.0
+    out_docx = docx.Document(io.BytesIO(render_docx_bytes(doc, doctor_id="DC-99999", templates_dir=tmp_path)))
+    assert out_docx.tables[0].cell(0, 1).text == "Elena Rostova"
+    assert out_docx.tables[0].cell(0, 3).text == "881204"
+    assert "55%" in out_docx.tables[0].cell(1, 3).text
+    body_txt = "\n".join(p.text for p in out_docx.paragraphs)
+    assert "Apixaban 5 mg" in body_txt
+    assert "Thomas F. Roush" not in body_txt
+    assert "Jason M. Highsmith" not in body_txt
+
+
+def test_invoke_bedrock_omits_or_retries_deprecated_temperature(monkeypatch):
+    import sys
+    import types
+    import pipeline.structurer as st_mod
+
+    seen_cfgs = []
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            seen_cfgs.append(dict(kwargs.get("inferenceConfig") or {}))
+            if kwargs["modelId"] == "future.claude-next" and "temperature" in (kwargs.get("inferenceConfig") or {}):
+                raise ValueError("ValidationException: `temperature` is deprecated for this model.")
+            return {
+                "output": {"message": {"content": [{"toolUse": {"input": {"header_fields": {}, "sections": {}, "ros_overrides": {}, "provenance": {}}}}]}},
+                "usage": {"inputTokens": 100, "outputTokens": 50},
+                "stopReason": "tool_use",
+            }
+
+    class FakeSession:
+        def __init__(self, **kw):
+            pass
+
+        def client(self, *a, **kw):
+            return FakeClient()
+
+    fake_boto3 = types.ModuleType("boto3")
+    fake_boto3.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+
+    # Claude Haiku 5.5 must omit temperature on first try
+    _, u55 = st_mod._invoke_bedrock("us.anthropic.claude-haiku-5-5", "sys", "usr", {"tools": []})
+    assert "temperature" not in seen_cfgs[0]
+    assert u55["estimated_cost_usd"] > 0
+
+    # Any future model rejecting temperature auto-retries cleanly without temperature
+    st_mod._invoke_bedrock("future.claude-next", "sys", "usr", {"tools": []})
+    assert "temperature" in seen_cfgs[1]
+    assert "temperature" not in seen_cfgs[2]

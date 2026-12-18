@@ -15,9 +15,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from difflib import SequenceMatcher
 import inspect
 import json
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -40,16 +42,47 @@ from postprocess import clean_ws, postprocess_prediction
 
 SR = 16000
 MAX_DIRECT_SEC = 28.0
-TARGET_CHUNK_SEC = 24.0
-PAD_SEC = 0.12
+TARGET_CHUNK_SEC = 22.0
+OVERLAP_SEC = 1.0
+PAD_SEC = 0.25
 DEFAULT_BASE_MODEL = "openai/whisper-large-v3-turbo"
 DEFAULT_BEAM_SIZE = 5
 CLINICAL_HOTWORDS = (
-    "Cymbalta, duloxetine, rosuvastatin, Celebrex, meclizine, gabapentin, ACDF, "
-    "discectomy, rhizotomy, afebrile, HEENT, trachea, nondistended, Spurling, "
-    "brachioradialis, myelogram, facet, cervical, lumbar, radiculopathy, "
-    "spondylolisthesis, osteophyte, foraminal, stenosis"
+    "Cymbalta, duloxetine, rosuvastatin, Celebrex, meclizine, gabapentin, Xeomin, Dysport, "
+    "Jeuveau, Sculptra, ACDF, discectomy, rhizotomy, afebrile, HEENT, PERRLA, EOMI, "
+    "rhytides, glabella, trachea, nondistended, Spurling, brachioradialis, myelogram, "
+    "facet, cervical, lumbar, radiculopathy, spondylolisthesis, osteophyte, foraminal, stenosis"
 )
+
+
+def _build_clinical_hotwords(lexicon_path: Path | str = Path("lexicon/medical_lexicon.json"), max_terms: int = 120) -> str:
+    """Dynamically build balanced multi-specialty ASR hotwords from the built clinical lexicon."""
+    p = Path(lexicon_path)
+    if not p.is_file():
+        return CLINICAL_HOTWORDS
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        top_freq = list((data.get("top_corpus_terms") or {}).keys())
+        singles = data.get("single_terms") or {}
+        chosen: List[str] = []
+        seen: Set[str] = set()
+        for t in top_freq:
+            tl = t.lower()
+            if tl in singles and len(t) >= 4 and tl not in seen:
+                chosen.append(singles[tl])
+                seen.add(tl)
+            if len(chosen) >= max_terms // 2:
+                break
+        for k, v in singles.items():
+            if len(v) >= 4 and (v.isupper() or any(suf in k for suf in ("statin", "prazole", "ectomy", "otomy", "plasty", "pathy", "tox", "mab", "nib", "caine", "pam", "pine"))):
+                if k not in seen:
+                    chosen.append(v)
+                    seen.add(k)
+            if len(chosen) >= max_terms:
+                break
+        return ", ".join(chosen) if chosen else CLINICAL_HOTWORDS
+    except Exception:
+        return CLINICAL_HOTWORDS
 
 
 def decode_audio_16k(audio_path: str | Path) -> np.ndarray:
@@ -105,20 +138,30 @@ def vad_chunk_audio(
         torch.from_numpy(audio),
         vad_model,
         sampling_rate=SR,
-        min_silence_duration_ms=350,
-        speech_pad_ms=80,
+        threshold=0.35,
+        min_silence_duration_ms=500,
+        speech_pad_ms=200,
     )
     if not speech_ts:
-        # Fallback fixed 24s windows if VAD detects no speech segments
         chunks = []
         t = 0.0
         while t < total_sec:
             end = min(total_sec, t + max_chunk_sec)
             chunks.append((t, end))
-            t = end
+            if end >= total_sec:
+                break
+            t = max(0.0, end - OVERLAP_SEC)
         return chunks
 
-    spans = [(s["start"] / SR, s["end"] / SR) for s in speech_ts]
+    # Merge tiny < 0.5s micro-speech islands with nearest neighbor to prevent dropping soft starters
+    raw_spans = [(s["start"] / SR, s["end"] / SR) for s in speech_ts]
+    spans: List[Tuple[float, float]] = []
+    for s, e in raw_spans:
+        if spans and ((e - s) < 0.5 or (s - spans[-1][1]) < 0.35) and (e - spans[-1][0]) <= max_chunk_sec:
+            spans[-1] = (spans[-1][0], e)
+        else:
+            spans.append((s, e))
+
     grouped: List[Tuple[float, float]] = []
     cur_s, cur_e = spans[0]
 
@@ -130,7 +173,7 @@ def vad_chunk_audio(
             cur_s, cur_e = s, e
     grouped.append((cur_s, cur_e))
 
-    # Split any single oversized continuous speech segment > max_direct_sec
+    # Split any single oversized continuous speech segment with 1.0s boundary overlap
     final_chunks: List[Tuple[float, float]] = []
     for s, e in grouped:
         if (e - s) <= max_direct_sec:
@@ -140,21 +183,40 @@ def vad_chunk_audio(
             while t < e:
                 nxt = min(e, t + max_chunk_sec)
                 final_chunks.append((max(0.0, t - pad_sec), min(total_sec, nxt + pad_sec)))
-                t = nxt
+                if nxt >= e:
+                    break
+                t = max(s, nxt - OVERLAP_SEC)
     return final_chunks
 
 
+def _has_valid_weights(kind: str, entry: Path) -> bool:
+    if not entry.is_dir():
+        return False
+    if kind == "ct2":
+        mb = entry / "model.bin"
+        return mb.is_file() and mb.stat().st_size > 0
+    if kind == "merged":
+        if not (entry / "config.json").is_file():
+            return False
+        return any((entry / w).is_file() and (entry / w).stat().st_size > 0 for w in ("model.safetensors", "pytorch_model.bin", "model.safetensors.index.json"))
+    if kind == "adapters":
+        if not (entry / "adapter_config.json").is_file():
+            return False
+        return any((entry / w).is_file() and (entry / w).stat().st_size > 0 for w in ("adapter_model.safetensors", "adapter_model.bin"))
+    return False
+
+
 def discover_doctors(models_root: str | Path = "models") -> List[Dict[str, Any]]:
-    """List available fine-tuned doctor IDs and their available backends under models/."""
+    """List verified fine-tuned doctor IDs with actual weight files on disk under models/."""
     root = Path(models_root)
     by_doc: Dict[str, Dict[str, Any]] = {}
 
-    for kind, marker in (("ct2", "model.bin"), ("merged", "config.json"), ("adapters", "adapter_config.json")):
+    for kind in ("ct2", "merged", "adapters"):
         sub = root / kind
         if not sub.is_dir():
             continue
         for entry in sorted(sub.iterdir()):
-            if entry.is_dir() and (entry / marker).is_file():
+            if _has_valid_weights(kind, entry):
                 rec = by_doc.setdefault(entry.name, {"doctor_id": entry.name, "backends": []})
                 rec["backends"].append(kind)
 
@@ -167,18 +229,18 @@ def resolve_model_source(
     allow_base_fallback: bool = False,
     base_model_id: str = DEFAULT_BASE_MODEL,
 ) -> Tuple[str, str]:
-    """Return (backend_type, path_or_model_id) for doctor_id."""
+    """Return (backend_type, path_or_model_id) for doctor_id after verifying model weights exist."""
     root = Path(models_root)
     ct2_dir = root / "ct2" / doctor_id
-    if (ct2_dir / "model.bin").is_file():
+    if _has_valid_weights("ct2", ct2_dir):
         return "ct2", str(ct2_dir)
 
     merged_dir = root / "merged" / doctor_id
-    if (merged_dir / "config.json").is_file():
+    if _has_valid_weights("merged", merged_dir):
         return "hf_merged", str(merged_dir)
 
     adapter_dir = root / "adapters" / doctor_id
-    if (adapter_dir / "adapter_config.json").is_file():
+    if _has_valid_weights("adapters", adapter_dir):
         return "hf_adapter", str(adapter_dir)
 
     if allow_base_fallback:
@@ -329,17 +391,23 @@ class TranscriberEngine:
                 "task": "transcribe",
                 "beam_size": max(1, int(beam_size)),
                 "vad_filter": False,
-                "no_repeat_ngram_size": 4,
-                "suppress_tokens": loaded.suppress_tokens or [-1],
+                "no_repeat_ngram_size": 5,
+                "suppress_tokens": loaded.suppress_tokens if loaded.suppress_tokens is not None else [],
                 "condition_on_previous_text": False,
                 "word_timestamps": bool(loaded.supports_word_timestamps),
             }
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = 1.0
             if "repetition_penalty" in loaded.transcribe_params:
-                kw["repetition_penalty"] = 1.12
+                kw["repetition_penalty"] = 1.05
+            if "no_speech_threshold" in loaded.transcribe_params:
+                kw["no_speech_threshold"] = 0.75
+            if "log_prob_threshold" in loaded.transcribe_params:
+                kw["log_prob_threshold"] = -1.5
+            if "compression_ratio_threshold" in loaded.transcribe_params:
+                kw["compression_ratio_threshold"] = 2.6
             if "hotwords" in loaded.transcribe_params:
-                kw["hotwords"] = CLINICAL_HOTWORDS
+                kw["hotwords"] = _build_clinical_hotwords()
             if initial_prompt.strip():
                 kw["initial_prompt"] = initial_prompt.strip()
             try:
@@ -374,11 +442,11 @@ class TranscriberEngine:
         gen_kw: Dict[str, Any] = {
             "input_features": feats,
             "num_beams": max(1, int(beam_size)),
-            "max_new_tokens": 384,
+            "max_new_tokens": 448,
             "language": "en",
             "task": "transcribe",
-            "no_repeat_ngram_size": 4,
-            "repetition_penalty": 1.12,
+            "no_repeat_ngram_size": 5,
+            "repetition_penalty": 1.05,
         }
         if loaded.suppress_tokens:
             gen_kw["suppress_tokens"] = loaded.suppress_tokens
@@ -417,11 +485,32 @@ class TranscriberEngine:
         raw_segments = []
         for idx, (s_sec, e_sec) in enumerate(chunks):
             clip = audio[int(s_sec * SR) : int(e_sec * SR)]
-            if len(clip) < int(0.3 * SR):
+            if len(clip) == 0:
+                continue
+            rms = float(np.sqrt(np.mean(clip ** 2)))
+            if len(clip) < int(0.1 * SR) and rms < 1e-4:
                 continue
             raw_seg, words = self._transcribe_chunk_with_words(
                 loaded, clip, offset_sec=s_sec, initial_prompt=initial_prompt, beam_size=beam_size
             )
+            # Deduplicate boundary overlap if overlapping time window matches trailing tokens of previous segment
+            if raw_segments and s_sec < raw_segments[-1]["end_sec"] and raw_seg.strip():
+                prev_toks = raw_segments[-1]["raw"].split()
+                cur_toks = raw_seg.split()
+                max_k = min(len(prev_toks), len(cur_toks), 12)
+                best_k = 0
+                for k in range(max_k, 1, -1):
+                    p_tail = [re.sub(r"[^\w']", "", w.lower()) for w in prev_toks[-k:]]
+                    c_head = [re.sub(r"[^\w']", "", w.lower()) for w in cur_toks[:k]]
+                    if p_tail == c_head or SequenceMatcher(None, p_tail, c_head).ratio() >= 0.88:
+                        best_k = k
+                        break
+                if best_k > 0:
+                    raw_seg = " ".join(cur_toks[best_k:]).strip()
+                    if len(words) >= best_k:
+                        words = words[best_k:]
+            if not raw_seg:
+                continue
             raw_segments.append({
                 "index": idx,
                 "start_sec": round(s_sec, 2),
@@ -429,6 +518,19 @@ class TranscriberEngine:
                 "raw": raw_seg,
                 "words": words,
             })
+
+        low_conf_spans = [
+            {
+                "word": w.word,
+                "start_sec": round(w.start, 2),
+                "end_sec": round(w.end, 2),
+                "confidence": round(w.prob, 3),
+                "segment_index": seg["index"],
+            }
+            for seg in raw_segments
+            for w in seg.get("words", ())
+            if float(getattr(w, "prob", 1.0)) < 0.60
+        ]
 
         if apply_postprocess:
             pipe_out = process_asr_segments(
@@ -438,7 +540,7 @@ class TranscriberEngine:
                 date_style=loaded.date_style,
                 name_case=loaded.name_case,
                 apply_lexicon=apply_lexicon,
-                collapse_spelled_header=doctor_id.upper().startswith("DC-22248"),
+                collapse_spelled_header=True,
             )
             raw_text = pipe_out["raw_text"]
             clean_text = pipe_out["clean_text"]
@@ -490,6 +592,7 @@ class TranscriberEngine:
             "segments": segments,
             "audit_log": audit_log,
             "review_flags": review_flags,
+            "low_conf_spans": low_conf_spans,
         }
 
 

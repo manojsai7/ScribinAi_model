@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -132,6 +133,7 @@ class PriorDocument:
     sections: Dict[str, str] = field(default_factory=dict)
     full_text: str = ""
     source_name: str = ""
+    created_at: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -257,11 +259,57 @@ class PriorDocStore:
         self.index_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def add_document(self, doc: PriorDocument) -> PriorDocument:
+        if not doc.created_at:
+            doc.created_at = time.time()
         key = f"{doc.doc_id}__{doc.visit_date.replace('/', '-')}" if doc.visit_date else doc.doc_id
         # Also allow direct lookup by doc.doc_id
         self.docs[key] = doc
         self._save()
         return doc
+
+    def purge_expired(self, max_age_minutes: float) -> int:
+        """Delete indexed prior notes older than max_age_minutes (HIPAA session TTL)."""
+        if max_age_minutes <= 0 or not self.docs:
+            return 0
+        cutoff = time.time() - (max_age_minutes * 60.0)
+        index_mtime = self.index_path.stat().st_mtime if self.index_path.is_file() else time.time()
+        expired_keys: List[str] = []
+        for k, doc in list(self.docs.items()):
+            ts = float(doc.created_at or 0.0)
+            if ts <= 0.0 and doc.source_name:
+                src = self.store_dir / Path(doc.source_name).name
+                if src.is_file():
+                    ts = src.stat().st_mtime
+            if ts <= 0.0:
+                ts = index_mtime
+            if ts < cutoff:
+                expired_keys.append(k)
+
+        for k in expired_keys:
+            doc = self.docs.pop(k, None)
+            if doc and doc.source_name:
+                src = self.store_dir / Path(doc.source_name).name
+                if src.is_file():
+                    try:
+                        src.unlink()
+                    except OSError:
+                        pass
+        if expired_keys:
+            self._save()
+        return len(expired_keys)
+
+    def clear_all(self) -> int:
+        """Immediately remove all indexed prior notes and uploaded source files."""
+        removed = len(self.docs)
+        self.docs.clear()
+        if self.store_dir.is_dir():
+            for p in list(self.store_dir.iterdir()):
+                if p.is_file():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        return removed
 
     def add_file(self, path: Path | str, doc_id: Optional[str] = None) -> PriorDocument:
         p = Path(path)

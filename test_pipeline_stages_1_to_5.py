@@ -143,3 +143,81 @@ def test_repetition_and_word_loops_and_strict_oov_guards():
     assert "prior ACDF" in fixed
     assert "myelogram" in fixed
     assert len(lex_audit) >= 3
+
+
+def test_paired_parentheses_slash_plural_periods_and_spelled_acronyms():
+    from postprocess import collapse_body_spelled_acronyms
+
+    raw = (
+        "under PMH put HX of HTN parentheses not now in parentheses, "
+        "history of stage 2 kidney disease, parencee's family history in parencees, "
+        "rhinoplasty forward slash deviated septum, S slash P weight loss, "
+        "parentheses, weddings and parentheses, related to this periods. Same dictation."
+    )
+    res = run_text_stages_2_to_5(raw)
+    ct = res["clean_text"]
+    assert "(not now)" in ct
+    assert "(family history)" in ct
+    assert "(weddings)" in ct
+    assert "rhinoplasty/deviated septum" in ct
+    assert "S/P" in ct
+    assert "related to this." in ct
+    assert "Same dictation" not in ct
+    assert "PMH:" in ct
+
+    # Plural 'periods' protected when medical noun
+    noun_res = run_text_stages_2_to_5("She had irregular periods for six months.")
+    assert "irregular periods for six months." in noun_res["clean_text"]
+
+    # Spelled body acronyms normalized ONLY for validated clinical acronyms
+    body = "PE: H-E-E-N-T, P-E-R-R-L-A, E-O-M-I intact, X-Y-Z unchanged."
+    col = collapse_body_spelled_acronyms(body)
+    assert "HEENT, PERRLA, EOMI intact" in col
+    assert "X-Y-Z" in col
+
+    # Numeric/date short tokens flagged, never dropped in Stage 2 filter
+    kept_num, _, num_audit = filter_segment("8/12/26", words=[WordToken("8/12/26", 0.0, 0.4, 0.10)])
+    assert kept_num == "8/12/26"
+    assert num_audit[0].action == "flagged"
+    assert num_audit[0].reason == "low_confidence_numeric_or_spine_token"
+
+
+def test_lexicon_general_english_protection_5char_oov_and_spine_ambiguities():
+    from pathlib import Path
+    from pipeline.english_guard import get_ct2_suppress_tokens
+
+    # Common general-English words MUST NEVER be corrupted into medical terms ("provide" -> Provigil!)
+    safe_prose = (
+        "I did provide a prescription and he actually feels better today. "
+        "Any provider is allowed to review the faset joint pain, noproxen, Noproxen, "
+        "rosa vastatin, oxy codone, and at C5-C5 with 6 M0 strength."
+    )
+    res = run_text_stages_2_to_5(safe_prose)
+    ct = res["clean_text"]
+    assert "provide" in ct and "Provigil" not in ct
+    assert "actually" in ct
+    assert "allowed" in ct
+    assert "provider" in ct
+    # 4-5 char OOV repair + mid-sentence capitalized drug repair + multi-phrase + split-token join
+    assert "facet" in ct
+    assert "naproxen" in ct
+    assert "Naproxen" in ct
+    assert "rosuvastatin" in ct
+    assert "oxycodone" in ct
+    # Personal name pairs stay untouched mid-sentence
+    person_res = run_text_stages_2_to_5("Patient discussed scheduling with Rhea Shervan yesterday.")
+    assert "Rhea Shervan" in person_res["clean_text"]
+    # Ambiguous duplicate spine & 6 M0 unit tokens flagged for clinician review
+    reasons = {r["reason"] for r in res["review_flags"]}
+    flagged_origs = {r["original"] for r in res["review_flags"]}
+    assert "ambiguous_clinical_number" in reasons
+    assert "C5-C5" in flagged_origs
+    assert "6 M0" in flagged_origs
+
+    # CT2 suppress guard MUST never return -1 (which triggers faster-whisper non_speech_tokens deleting ':'/'/'/'#'/'('/')')
+    ct2_dir = Path("models/ct2/DC-22089_clean_v2")
+    if (ct2_dir / "tokenizer.json").is_file():
+        sup = get_ct2_suppress_tokens(str(ct2_dir))
+        assert -1 not in sup
+        assert 25 not in sup  # ':' token ID MUST remain unsuppressed
+        assert len(sup) > 10000

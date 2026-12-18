@@ -14,10 +14,14 @@ def test_discover_and_resolve_priority(tmp_path):
     doc = "DC-22248"
     (tmp_path / "adapters" / doc).mkdir(parents=True)
     (tmp_path / "adapters" / doc / "adapter_config.json").write_text("{}", encoding="utf-8")
+    # Broken adapter missing weights MUST NOT be listed
+    assert infer.discover_doctors(tmp_path) == []
+    (tmp_path / "adapters" / doc / "adapter_model.safetensors").write_bytes(b"weights")
     assert infer.resolve_model_source(doc, tmp_path)[0] == "hf_adapter"
 
     (tmp_path / "merged" / doc).mkdir(parents=True)
     (tmp_path / "merged" / doc / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "merged" / doc / "model.safetensors").write_bytes(b"weights")
     assert infer.resolve_model_source(doc, tmp_path)[0] == "hf_merged"
 
     (tmp_path / "ct2" / doc).mkdir(parents=True)

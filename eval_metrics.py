@@ -106,21 +106,40 @@ class Header:
     meta_tokens: str = ""
 
 
+_SPOKEN_NAME_LASTNAME_RE = re.compile(
+    r"^\s*([A-Z][A-Za-z'\-]+),?\s+last\s+name\s+([A-Z][A-Za-z'\-]+)\b(?:\s*,?\s*(?:today'?s\s+)?date(?:\s+is)?\s*)?",
+    re.IGNORECASE,
+)
+_NO_DATE_NAME_RECORD_RE = re.compile(
+    r"^\s*(?:Patient\s+Name\s*(?::|\bis\b)\s*)?([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){1,3})\s*[.,;]?\s+"
+    r"(?:Medical\s+Record|Record\s*#?|MRN|Medicare)\s*(?:#|Number|is)?\s*:?\s*([A-Za-z0-9\-]{3,})\b",
+    re.IGNORECASE,
+)
+
+
 def split_header(text: str, max_name_tokens: int = 8) -> Header:
-    """Header = [name] date [TAG:] OR [... Patient Name: <name> Record #: <id> Date: <date>] at start."""
+    """Header = [name] date [TAG:] OR spoken '<First>, last name <Last>, today's date <Date>' / '<Name>. Record #: <ID>'."""
     t = clean_ws(text)
     m = DATE_RE.search(t)
     if not m:
+        nm = _NO_DATE_NAME_RECORD_RE.match(t)
+        if nm:
+            cand = nm.group(1).strip()
+            if not any(w.lower().strip(".,'-") in _NOT_NAME for w in cand.split()):
+                return Header(True, cand, "", "", "", t[nm.end():].strip(), f"Record #: {nm.group(2)}")
         return Header(body=t)
     before = t[:m.start()]
     lm = _LABELED_NAME_RE.search(before)
+    sm = _SPOKEN_NAME_LASTNAME_RE.match(before) if not lm else None
     meta_tokens = ""
     if lm:
-        # Guard against clinical sentences far into a clip containing "patient:" or "name:"
         if len(before.split()) > max_name_tokens + 12:
             return Header(body=t)
         name_part = lm.group(1).strip()
         meta_tokens = clean_ws(f"{before[:lm.start(1)]} {before[lm.end(1):]}")
+    elif sm:
+        name_part = f"{sm.group(1)} {sm.group(2)}"
+        meta_tokens = clean_ws(before[sm.end():])
     else:
         name_part = _STRUCTURED_DATE_PREFIX_RE.sub("", before).strip()
     words = name_part.split()

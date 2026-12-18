@@ -93,8 +93,8 @@ def build_us_english_suppress_tokens(tokenizer_or_path: Any) -> List[int]:
 
 
 @lru_cache(maxsize=8)
-def get_ct2_suppress_tokens(model_dir_or_id: str) -> Optional[List[int]]:
-    """Return [-1, *non_ascii_ids] for faster-whisper, or None if tokenizer.json unavailable."""
+def get_ct2_suppress_tokens(model_dir_or_id: str) -> List[int]:
+    """Return sorted non-ASCII/foreign-script IDs for faster-whisper (never -1, which suppresses ':'/'/'/'#'/'('/')')."""
     p = Path(model_dir_or_id)
     tok_json: Optional[Path] = None
     if p.is_dir():
@@ -107,9 +107,9 @@ def get_ct2_suppress_tokens(model_dir_or_id: str) -> Optional[List[int]]:
             tok_json = fallback
             break
     if tok_json is None:
-        return [-1]
+        return []
     ids = build_us_english_suppress_tokens(tok_json)
-    return [-1, *ids] if ids else [-1]
+    return ids if ids else []
 
 
 def ct2_has_alignment_heads(model_dir: str | Path) -> bool:

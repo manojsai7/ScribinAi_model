@@ -22,7 +22,11 @@ from postprocess import (
     _PERIOD_POST_BLOCK,
     _PERIOD_PRE_BLOCK,
     _SECTION_COLON_HEADERS,
+    _SECTION_PUT_RE,
+    _TRAILING_DICTATION_CMD_RE,
+    _period_pre_blocked,
     clean_ws,
+    convert_paired_parentheses,
 )
 
 # Multi-word commands that should NOT match clinical phrases like "in colon cancer"
@@ -38,28 +42,28 @@ _SECTION_COLON_EXTRA = _SECTION_COLON_HEADERS | {
 def _match_word_timeline(
     tokens: List[str],
     words: Optional[Sequence[WordToken]],
-) -> List[Optional[float]]:
-    """Estimate gap_after (seconds) for each whitespace token when word timestamps are supplied."""
+    start_cursor: int = 0,
+) -> Tuple[List[Optional[float]], int]:
+    """Estimate gap_after (seconds) using a shared monotonic cursor across lines."""
     gaps: List[Optional[float]] = [None] * len(tokens)
     if not words:
-        return gaps
+        return gaps, start_cursor
 
     wt_clean = [re.sub(r"[^\w']", "", w.word).lower() for w in words]
-    wi = 0
+    wi = max(0, start_cursor)
     for ti, tok in enumerate(tokens):
         tk = re.sub(r"[^\w']", "", tok).lower()
         if not tk:
             continue
-        # Search small lookahead window to align whitespace tokens to word timestamps
-        for probe in range(wi, min(wi + 5, len(words))):
+        for probe in range(wi, min(wi + 6, len(words))):
             if wt_clean[probe] == tk:
                 if probe + 1 < len(words):
                     gaps[ti] = max(0.0, float(words[probe + 1].start) - float(words[probe].end))
                 else:
-                    gaps[ti] = 1.0  # end of segment acts like a full pause
+                    gaps[ti] = 1.0
                 wi = probe + 1
                 break
-    return gaps
+    return gaps, wi
 
 
 def convert_commands(
@@ -74,19 +78,29 @@ def convert_commands(
     if not out:
         return "", audit
 
+    before_parens = out
+    out = convert_paired_parentheses(out)
+    if out != before_parens:
+        audit.append(AuditEntry(stage="commands", action="replaced", reason="dictation_command_parentheses", original=before_parens[:80], replacement=out[:80]))
+    before_put = out
+    out = _SECTION_PUT_RE.sub(lambda m: f"\n\n{m.group(1).strip().upper()}: ", out)
+    if out != before_put:
+        audit.append(AuditEntry(stage="commands", action="replaced", reason="dictation_section_put", original=before_put[:80], replacement=out[:80]))
+    out = _TRAILING_DICTATION_CMD_RE.sub("", out)
     for pat, sym in _MULTI_CMD_PATTERNS:
         if pat.search(out):
             out = pat.sub(sym, out)
 
-    # Process line-by-line so newlines introduced above are preserved cleanly
+    # Process line-by-line preserving monotonic word timeline cursor across lines
     new_lines: List[str] = []
+    word_cursor = 0
     for line in out.split("\n"):
         stripped = line.strip()
         if not stripped:
             new_lines.append("")
             continue
         tokens = stripped.split(" ")
-        gaps = _match_word_timeline(tokens, words if len(out.split("\n")) == 1 else None)
+        gaps, word_cursor = _match_word_timeline(tokens, words, start_cursor=word_cursor)
         rebuilt: List[str] = []
         for idx, tok in enumerate(tokens):
             core = re.sub(r"[.,;:!?]+$", "", tok).lower()
@@ -94,8 +108,8 @@ def convert_commands(
             next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else ""
             next_core = re.sub(r"^[^\w/]+|[^\w/]+$", "", next_tok).lower()
 
-            if core == "period":
-                blocked = (prev_core in _PERIOD_PRE_BLOCK) or (next_core in _PERIOD_POST_BLOCK)
+            if core in ("period", "periods"):
+                blocked = _period_pre_blocked(core, prev_core) or (next_core in _PERIOD_POST_BLOCK)
                 gap_after = gaps[idx]
                 next_starts_sentence = (
                     not next_tok

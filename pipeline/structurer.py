@@ -2,13 +2,15 @@
 pipeline/structurer.py: Stage 6B PHI-minimized AWS Bedrock template placement, verification & fallback.
 
 Responsibilities:
-  1. Extracts & redacts opening patient identity headers (both colon 'Patient Name:' AND spoken
-     'Patient Name is ..., Medicare <ID>') before calling AWS Bedrock, re-hydrating locally afterwards.
-  2. Dynamically builds strict JSON tool-use schemas from ANY curated or uploaded .docx TemplateSpec
-     (supporting arbitrary custom column/table/paragraph fields across 50+ clinic templates).
-  3. Runs a 1-step Stage 7 closed-loop self-verification check on Bedrock outputs when any dictated
-     sentence is uncovered or flagged, reaching 98-100% column placement accuracy without inventing facts.
-  4. Tracks per-section & per-ROS provenance and supports deterministic $0 offline fallback.
+  1. Extracts & redacts opening patient identity headers (colon 'Patient Name:', spoken
+     'Patient Name is ..., Medicare <ID>', or '<First>, last name <Last>, today's date <Date>')
+     before calling AWS Bedrock and re-hydrates them locally afterwards.
+  2. Dynamically builds strict JSON tool-use schemas from ANY curated or uploaded .docx TemplateSpec,
+     supporting arbitrary columns/tables, dynamic 'extra_sections', ROS synonym mapping, and
+     confidence-gated 'contextual_repairs' traced back to Stage 1-5 low-confidence spans.
+  3. Fixes ROS/Plan boundary transitions and avoids over-consuming clinical prose on unpunctuated headers.
+  4. Tracks exact US/Global Bedrock regional billing (MODEL_PRICE_PER_1M) and runs a 1-step Stage 7
+     closed-loop verification check when coverage < 98%.
 """
 from __future__ import annotations
 
@@ -29,14 +31,36 @@ from pipeline.templates_registry import (
     select_best_template,
 )
 
-DEFAULT_BEDROCK_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+DEFAULT_BEDROCK_MODEL = "us.anthropic.claude-haiku-5-5"
 
+# US regional (+10% inference profile premium verified via AWS Cost Explorer) & Global rates per 1M tokens
 MODEL_PRICE_PER_1M: Dict[str, Tuple[float, float]] = {
-    "us.anthropic.claude-haiku-4-5-20251001-v1:0": (1.00, 5.00),
-    "us.anthropic.claude-haiku-5-5": (1.00, 5.00),
-    "us.amazon.nova-2-lite-v1:0": (0.30, 2.50),
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0": (1.10, 5.50),
+    "global.anthropic.claude-haiku-4-5-20251001-v1:0": (1.00, 5.00),
+    "us.anthropic.claude-haiku-5-5": (0.11, 0.55),
+    "global.anthropic.claude-haiku-5-5": (0.10, 0.50),
+    "us.amazon.nova-2-lite-v1:0": (0.33, 2.75),
+    "global.amazon.nova-2-lite-v1:0": (0.30, 2.50),
     "us.amazon.nova-lite-v1:0": (0.06, 0.24),
     "us.amazon.nova-micro-v1:0": (0.035, 0.14),
+}
+
+_ROS_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "general": ("constitutional",),
+    "constitutional": ("general",),
+    "heent": ("head", "eyes", "ear, nose, and throat"),
+    "neuro": ("neurologic",),
+    "neurologic": ("neuro",),
+    "gi": ("gastrointestinal",),
+    "gastrointestinal": ("gi",),
+    "gu": ("genitourinary",),
+    "genitourinary": ("gu",),
+    "cv": ("cardiovascular",),
+    "cardiovascular": ("cv",),
+    "msk": ("musculoskeletal",),
+    "musculoskeletal": ("msk",),
+    "psych": ("psychiatric",),
+    "psychiatric": ("psych",),
 }
 
 _HEADER_EXTRACTION_RE: Dict[str, Tuple[re.Pattern[str], ...]] = {
@@ -44,16 +68,26 @@ _HEADER_EXTRACTION_RE: Dict[str, Tuple[re.Pattern[str], ...]] = {
         re.compile(r"\bPatient\s+Name\s*:\s*([^\n]+?)(?=\s+(?:Record\s*#|MRN|Date(?:\s+of\s+(?:Birth|Injury))?\s*:|$)|[.\n]|$)", re.I),
         re.compile(
             r"\bPatient\s+Name\s+(?:is\s+)?([A-Z][A-Za-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+){1,3}?)"
-            r"(?=\s*(?:,|\.|;|\n|\b(?:Medical\s+Record|Medicare|Record\s*#|Record\s+Number|MRN|Date(?:\s+of)?|DOB|DOI|Chief\s+Complaint)\b))",
+            r"(?=\s*(?:,|\.|;|\n|\b(?:is\s+a|was|has|presents|Medical\s+Record|Medicare|Record\s*#|Record\s+Number|MRN|Date(?:\s+of)?|DOB|DOI|Chief\s+Complaint)\b))",
+            re.I,
+        ),
+        re.compile(
+            r"^\s*([A-Z][A-Za-z'\-]+),?\s+last\s+name\s+([A-Z][A-Za-z'\-]+)\b",
+            re.I,
+        ),
+        re.compile(
+            r"^\s*([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){1,3})\s*[.,;]?\s+"
+            r"(?:Medical\s+Record|Record\s*#|MRN|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
             re.I,
         ),
     ),
     "record_number": (
         re.compile(r"\b(?:Medical\s+)?Record\s*(?:#|Number|No\.?)?\s*:\s*([A-Za-z0-9\-]{2,})", re.I),
-        re.compile(r"\b(?:Medical\s+Record(?:\s*(?:#|Number|is))?|Record\s+(?:Number|is)|MRN\s*(?:#|is)?|Medicare\s*(?:#|Number|is)?)\s*(\d{4,12})\b", re.I),
+        re.compile(r"\b(?:Medical\s+Record(?:\s*(?:#|Number|is))?|Record\s*(?:#|Number(?:\s+is)?|is)|MRN\s*(?:#|is)?|Medicare\s*(?:#|Number|is)?)\s*(\d{4,12})\b", re.I),
     ),
     "visit_date": (
         re.compile(r"(?<!of\s)\bDate\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.I),
+        re.compile(r"\btoday'?s\s+date(?:\s+is)?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.I),
         re.compile(r"(?<!of\s)\b(?:Visit\s+Date|Date\s+of\s+(?:Service|Visit))(?:\s*(?::|\bis\b))?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.I),
     ),
     "dob": (
@@ -61,6 +95,9 @@ _HEADER_EXTRACTION_RE: Dict[str, Tuple[re.Pattern[str], ...]] = {
     ),
     "doi": (
         re.compile(r"\b(?:Date\s+of\s+Injury|DOI)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.I),
+    ),
+    "referred_by": (
+        re.compile(r"\bReferred(?:\s+by)?(?:\s*:\s*|\s+put\s+)([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})(?=[,.;\n]|$)", re.I),
     ),
 }
 
@@ -70,9 +107,11 @@ _LEADING_TITLE_RE = re.compile(
 )
 _LEADING_HEADER_FIELDS_RE = re.compile(
     r"^(?:"
-    r"Patient\s+Name\s*(?::|\bis\b)\s*(?:(?!(?:Medical\s+Record|Record\s*#?|Medicare|MRN|Date(?:\s+of)?|DOB|DOI|Chief\s+Complaint|Subjective|History)\b|[.\n]).)+[.,;]?\s*"
+    r"Patient\s+Name\s*(?::|\bis\b)\s*(?:(?!(?:Medical\s+Record|Record\s*#?|Medicare|MRN|Date(?:\s+of)?|DOB|DOI|Chief\s+Complaint|Subjective|History|is\s+a\b|was\b|has\b|presents\b|reports\b|returns\b|under\b|PMH\b|MED\b|PSH\b|HX\b|PE\b)\b|[.\n]).)+[.,;]?\s*"
+    r"|(?:(?:\[PATIENT_NAME\]|[A-Z][A-Za-z'\-]+),?\s+(?:last\s+name\s+(?:\[PATIENT_NAME\]|[A-Z][A-Za-z'\-]+)[.,;]?\s*)?(?:today'?s\s+date(?:\s+is)?\s*\S+[.,;]?\s*)(?:OV\s*:\s*)?(?:REFERRED\s*:\s*[^.\n,]+[,.\s]*)?)"
     r"|(?:Medical\s+Record|Record\s+Number|Record\s*#?|MRN|Medicare)\s*(?:#|Number|No\.?|is)?\s*:?\s*(?:\[RECORD_ID\]|[A-Za-z0-9\-]{3,})[.,;]?\s*"
     r"|(?:Visit\s+Date|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?|DOB|DOI)(?:\s*(?::|\bis\b))?\s*(?:\[DOB\]|\[DOI\]|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})[.,;]?\s*"
+    r"|(?:OV\s*:\s*|(?:Referred(?:\s+by)?\s*:\s*(?:(?!(?:PMH|MED|PSH|HX|PE|Chief|History)\b|[.,;\n]).)+[.,;]?\s*))"
     r")+",
     re.IGNORECASE,
 )
@@ -99,6 +138,9 @@ class StructuredDocument:
     flags: List[dict] = field(default_factory=list)
     model_id: str = "offline_fallback"
     usage: Dict[str, Any] = field(default_factory=dict)
+    apply_template_defaults: bool = True
+    contextual_repairs: List[dict] = field(default_factory=list)
+    bedrock_error: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -113,6 +155,9 @@ class StructuredDocument:
             "flags": self.flags,
             "model_id": self.model_id,
             "usage": self.usage,
+            "apply_template_defaults": self.apply_template_defaults,
+            "contextual_repairs": self.contextual_repairs,
+            "bedrock_error": self.bedrock_error,
         }
 
 
@@ -127,22 +172,33 @@ def extract_and_redact_phi(
         "visit_date": "",
         "dob": "",
         "doi": "",
+        "referred_by": "",
     }
     asr_found: Dict[str, str] = {}
     for k, patterns in _HEADER_EXTRACTION_RE.items():
         for pat in patterns:
             m = pat.search(text or "")
             if m:
-                asr_found[k] = m.group(1).strip().rstrip(".,;")
+                if k == "patient_name" and m.lastindex and m.lastindex >= 2:
+                    raw_nm = f"{m.group(1).strip()} {m.group(2).strip()}"
+                else:
+                    raw_nm = m.group(1).strip().rstrip(".,;")
+                if k == "patient_name":
+                    bad_words = {"the", "patient", "this", "is", "was", "has", "had", "reports", "returns", "comes"}
+                    if any(w.lower() in bad_words for w in raw_nm.split()):
+                        continue
+                asr_found[k] = raw_nm
                 break
 
     for k in meta:
         if patient_meta and patient_meta.get(k):
             meta[k] = str(patient_meta[k]).strip()
         elif asr_found.get(k):
-            meta[k] = asr_found[k]
+            val = asr_found[k]
+            if k in ("visit_date", "dob", "doi"):
+                val = re.sub(r"(\d{1,2})-(\d{1,2})-(\d{2,4})", r"\1/\2/\3", val)
+            meta[k] = val
 
-    # Also carry over any custom metadata keys passed via patient_meta
     if patient_meta:
         for k, v in patient_meta.items():
             if k not in meta and str(v or "").strip():
@@ -187,22 +243,58 @@ def _rehydrate_value(val: Any, repl_map: Dict[str, str]) -> Any:
 
 
 def _build_tool_schema(spec: TemplateSpec) -> dict:
-    """Dynamically construct strict Converse JSON tool schema from ANY introspected TemplateSpec."""
-    if spec.kind == "cost_letter":
-        props = {
-            "header_fields": {
-                "type": "object",
-                "properties": {hk: {"type": "string"} for hk in (spec.header_fields or {})},
-                "description": "Any document header metadata found in transcript (keep [PATIENT_NAME]/[RECORD_ID]/[DOB] placeholders unchanged).",
+    """Dynamically construct strict Converse JSON tool schema from ANY curated or uploaded TemplateSpec."""
+    extra_sec_prop = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "heading": {"type": "string", "description": "Section title, e.g. Past Medical History, Physical Examination, Referred"},
+                "content": {"type": "string", "description": "Exact dictated content belonging to this extra section"},
             },
-            "salutation": {"type": "string", "description": "Opening salutation, e.g. 'To Whom It May Concern:'"},
-            "intro_line": {"type": "string", "description": "Introductory sentence, e.g. 'The above-referenced patient is under my care for the following condition:'"},
-            "conditions": {"type": "array", "items": {"type": "string"}, "description": "Ordered list of diagnoses/conditions (one per item)"},
-            "recommendation_and_cost": {"type": "string", "description": "Surgical/procedure recommendation paragraph including risks/benefits and estimated cost"},
-            "closing_line": {"type": "string", "description": "Closing sentence, e.g. 'If you have any other questions, please feel free to contact my office.'"},
+            "required": ["heading", "content"],
+        },
+        "description": "Dictated sections absent from TARGET TEMPLATE slots so NO clinical content is dropped.",
+    }
+    repair_prop = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "original": {"type": "string", "description": "Exact span/word from LOW_CONFIDENCE_SPANS or ASR_REVIEW_FLAGS"},
+                "replacement": {"type": "string", "description": "Clinically accurate replacement in context"},
+                "span_reason": {"type": "string", "description": "Reason/flag name from LOW_CONFIDENCE_SPANS/ASR_REVIEW_FLAGS or 'oov_context'"},
+            },
+            "required": ["original", "replacement", "span_reason"],
+        },
+        "description": "ONLY phonetic/real-word ASR errors grounded inside LOW_CONFIDENCE_SPANS or ASR_REVIEW_FLAGS. Return [] if none.",
+    }
+    hdr_props = {hk: {"type": "string"} for hk in (spec.header_fields or {})}
+    hdr_props.setdefault("patient_name", {"type": "string"})
+    hdr_props.setdefault("record_number", {"type": "string"})
+    hdr_props.setdefault("visit_date", {"type": "string"})
+    hdr_props.setdefault("referred_by", {"type": "string"})
+    hdr_props.setdefault("dictating_provider", {"type": "string", "description": "Name of dictating/signing physician if explicitly dictated, else ''."})
+
+    if spec.kind == "cost_letter":
+        slot_extras = {
+            sl.key: {"type": "array" if sl.is_list else "string", **({"items": {"type": "string"}} if sl.is_list else {})}
+            for sl in spec.field_slots
+            if sl.key not in ("salutation", "intro_line", "conditions", "recommendation_and_cost", "closing_line")
+        }
+        props = {
+            "header_fields": {"type": "object", "properties": hdr_props},
+            "salutation": {"type": "string"},
+            "intro_line": {"type": "string"},
+            "conditions": {"type": "array", "items": {"type": "string"}},
+            "recommendation_and_cost": {"type": "string"},
+            "closing_line": {"type": "string"},
+            **slot_extras,
+            "extra_sections": extra_sec_prop,
+            "contextual_repairs": repair_prop,
             "provenance": {"type": "object", "additionalProperties": {"type": "string"}},
         }
-        req = ["salutation", "intro_line", "conditions", "recommendation_and_cost", "closing_line"]
+        req = ["salutation", "intro_line", "conditions", "recommendation_and_cost", "closing_line", "contextual_repairs"]
     else:
         slots = list(spec.field_slots)
         slot_by_key = {s.key: s for s in slots}
@@ -214,28 +306,26 @@ def _build_tool_schema(spec: TemplateSpec) -> dict:
             is_list = (sk == "diagnostic_assessment") or (sl is not None and sl.is_list)
             lbl = sl.label.rstrip(":") if sl else sk.replace("_", " ").title()
             if is_list:
-                sec_props[sk] = {"type": "array", "items": {"type": "string"}, "description": f"Exact items for template field '{lbl}' (one diagnosis/item per element)."}
+                sec_props[sk] = {"type": "array", "items": {"type": "string"}, "description": f"Ordered items for '{lbl}' (one diagnosis/item per element)."}
             else:
-                sec_props[sk] = {"type": "string", "description": f"Dictated content for template field/column '{lbl}'."}
+                sec_props[sk] = {"type": "string", "description": f"Dictated content for template column/field '{lbl}'."}
         if "imaging" not in sec_props:
             sec_props["imaging"] = {"type": "string", "description": "Radiology/MRI/CT findings if dictated (rendered before Diagnostic Assessment/Impression)."}
 
         props = {
-            "header_fields": {
-                "type": "object",
-                "properties": {hk: {"type": "string"} for hk in (spec.header_fields or {})},
-                "description": "Any header column/field values spoken in the opening of the transcript (e.g. visit_date, dob, claim_number; preserve placeholders).",
-            },
+            "header_fields": {"type": "object", "properties": hdr_props},
             "sections": {"type": "object", "properties": sec_props},
+            "extra_sections": extra_sec_prop,
             "ros_overrides": {
                 "type": "object",
                 "additionalProperties": {"type": "string"},
                 "description": f"Only ROS subsystems explicitly dictated/modified. Valid keys: {list(spec.ros_defaults.keys())}",
             },
             "ros_keep_defaults": {"type": "boolean", "description": "True if template ROS defaults/macro should apply for untouched subsystems"},
+            "contextual_repairs": repair_prop,
             "provenance": {"type": "object", "additionalProperties": {"type": "string"}},
         }
-        req = ["sections", "ros_overrides", "ros_keep_defaults"]
+        req = ["sections", "extra_sections", "ros_overrides", "ros_keep_defaults", "contextual_repairs"]
 
     return {
         "tools": [
@@ -256,15 +346,17 @@ def _build_prompts(
     redacted_transcript: str,
     prior_resolved: List[dict],
     apply_template_defaults: bool,
+    low_conf_spans: Optional[List[dict]] = None,
+    asr_review_flags: Optional[List[dict]] = None,
 ) -> Tuple[str, str]:
     system_prompt = (
         "You are a precision clinical documentation structurer.\n"
         "RULES:\n"
-        "1. Map EVERY dictated clinical sentence into the exact matching column/field key of the TARGET TEMPLATE.\n"
-        "2. ONLY place facts present in the CLEANED TRANSCRIPT or RESOLVED PRIOR DOCUMENT SNIPPETS.\n"
-        "3. NEVER invent medical facts and NEVER alter exact clinical values (6-7/10, 5-/5, C4-5, $180,000, left/right, drug names).\n"
-        "4. Extract spoken opening chart metadata (visit dates, DOB, record/claim numbers) into 'header_fields' rather than clinical body paragraphs, and preserve placeholders like [PATIENT_NAME]/[RECORD_ID]/[DOB].\n"
-        "5. Remove pure dictation navigation phrases ('next paragraph', 'new line', 'I will go back to treatment plan', 'separate page') while preserving 100% of clinical facts.\n"
+        "1. Map EVERY dictated clinical sentence into the exact matching column/field of the TARGET TEMPLATE; if a dictated section does not exist on the target template, place it in 'extra_sections' so NOTHING is dropped.\n"
+        "2. ONLY place facts present in CLEANED TRANSCRIPT or RESOLVED PRIOR DOCUMENT SNIPPETS.\n"
+        "3. NEVER invent facts, and NEVER alter numbers, pain scores, doses, dates, or laterality unless repairing an explicitly listed token inside LOW_CONFIDENCE_SPANS / ASR_REVIEW_FLAGS (and log every repair in 'contextual_repairs').\n"
+        "4. Normalize any residual spoken punctuation cues ('parentheses ... in parentheses' -> '(...)', 'forward slash'/'slash' -> '/', spoken 'periods' -> '.', 'number one / two' -> clean items) and remove dictation commands ('under PMH put', 'next paragraph', 'Same dictation').\n"
+        "5. Extract spoken header metadata (visit_date, dob, doi, referred_by, dictating_provider, plus placeholders [PATIENT_NAME]/[RECORD_ID] if spoken) into 'header_fields' rather than clinical body paragraphs.\n"
         "6. Always call emit_structured_document with valid JSON."
     )
     field_guide = [
@@ -273,6 +365,14 @@ def _build_prompts(
     ]
     prior_block = json.dumps(prior_resolved, indent=2, ensure_ascii=False) if prior_resolved else "None"
     ros_info = json.dumps(spec.ros_defaults, indent=2, ensure_ascii=False) if spec.ros_defaults else "{}"
+    flagged_info = json.dumps(
+        {
+            "low_conf_spans": (low_conf_spans or [])[:25],
+            "asr_review_flags": (asr_review_flags or [])[:25],
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
     user_prompt = (
         f"TARGET TEMPLATE: {spec.display_name} ({spec.title}, kind={spec.kind})\n"
@@ -281,14 +381,14 @@ def _build_prompts(
         f"TEMPLATE ROS DEFAULTS ENABLED: {apply_template_defaults}\n"
         f"ROS SUBSYSTEMS & DEFAULTS:\n{ros_info}\n\n"
         f"RESOLVED PRIOR DOCUMENT SNIPPETS:\n{prior_block}\n\n"
+        f"LOW_CONFIDENCE_SPANS & ASR_REVIEW_FLAGS (eligible for contextual_repairs):\n{flagged_info}\n\n"
         f"CLEANED TRANSCRIPT:\n{redacted_transcript}\n\n"
         "Instructions:\n"
         "- Do NOT copy the opening '[PATIENT_NAME]' / 'Record [RECORD_ID]' / 'Medicare [RECORD_ID]' greeting into Subjective or Chief Complaint.\n"
         "- For 'header_fields': return '' (empty string) for any header field NOT explicitly stated in CLEANED TRANSCRIPT; NEVER write '<UNKNOWN>', 'N/A', 'None', or repeat the field label name.\n"
-        "- Place EVERY clinical sentence from CLEANED TRANSCRIPT into its matching section/column field (do not drop HPI, Family History, Social History, Exam, Imaging, Assessment, or Plan).\n"
-        "- If Imaging/MRI/CT findings are dictated, put them into 'imaging' even when spoken mid-HPI or before Plan.\n"
-        "- For Review of Systems: put ONLY explicitly dictated/modified subsystems in 'ros_overrides'. Leave untouched subsystems out.\n"
-        "- Keep numbered Diagnostic Assessment / Diagnostic Impression items one per list item in order."
+        "- Place EVERY clinical sentence from CLEANED TRANSCRIPT into its matching template field (or 'extra_sections' if absent from template).\n"
+        "- Convert residual spoken formatting cues ('parentheses X in parentheses', 'slash', 'periods', 'number one') cleanly while preserving exact medical meaning.\n"
+        "- For Review of Systems: put ONLY explicitly dictated/modified subsystems in 'ros_overrides'. Leave untouched subsystems out."
     )
     return system_prompt, user_prompt
 
@@ -325,6 +425,8 @@ def _fallback_structure(
             "conditions": conditions,
             "recommendation_and_cost": "  ".join(rec_parts),
             "closing_line": "If you have any other questions, please feel free to contact my office.",
+            "extra_sections": [],
+            "contextual_repairs": [],
             "provenance": {
                 "conditions": "PRIOR_DOC" if prior_resolved else "DICTATED",
                 "recommendation_and_cost": "DICTATED",
@@ -344,23 +446,34 @@ def _fallback_structure(
 
     heading_map: Dict[str, str] = {
         "chief complaint": "chief_complaint",
+        "cc": "chief_complaint",
         "history of present illness": "hpi",
         "hpi": "hpi",
+        "hx": "hpi",
         "subjective": "subjective",
+        "ov": "subjective",
         "family history": "family_history",
         "social history": "social_history",
         "past medical history": "pmh",
+        "pmh": "pmh",
         "past surgical history": "psh",
+        "psh": "psh",
         "medications": "medications",
+        "med": "medications",
+        "meds": "medications",
         "allergies": "allergies",
+        "allg": "allergies",
         "physical examination": "physical_exam",
         "physical exam": "physical_exam",
+        "pe": "physical_exam",
         "imaging": "imaging",
         "radiology": "imaging",
         "radiology data": "imaging",
         "diagnostic assessment": "diagnostic_assessment",
         "diagnostic impression": "diagnostic_assessment",
         "diagnostic and compression": "diagnostic_assessment",
+        "impression": "diagnostic_assessment",
+        "imp": "diagnostic_assessment",
         "treatment/plan": "treatment_plan",
         "treatment plan": "treatment_plan",
         "plan": "treatment_plan",
@@ -381,10 +494,28 @@ def _fallback_structure(
     ros_sub_lower = {k.lower(): k for k in spec.ros_defaults.keys()}
     in_ros = False
 
-    # Build spoken colon-less heading detector (Longest labels first)
-    spoken_hdr_names = sorted((re.escape(k) for k in heading_map), key=len, reverse=True)
+    short_aliases = sorted(
+        (re.escape(k) for k in heading_map if len(k) <= 4 or k == "plan"),
+        key=len,
+        reverse=True,
+    )
+    long_headings = sorted(
+        (re.escape(k) for k in heading_map if len(k) > 4 and k != "plan"),
+        key=len,
+        reverse=True,
+    )
+    short_pat = (
+        rf"(?:{'|'.join(short_aliases)})\b\s*(?::|\bis\b|\bnumber\s+(?:one|1)\b|,|\s-\s)"
+        if short_aliases
+        else r"(?!x)x"
+    )
+    long_pat = (
+        rf"(?:{'|'.join(long_headings)})\b(?:\s*(?::|\bis\b|\bof\b|\binclude[s]?\b|\bnumber\s+(?:one|1)\b|,|\.)|\s+|$)"
+        if long_headings
+        else r"(?!x)x"
+    )
     spoken_hdr_re = re.compile(
-        rf"^({'|'.join(spoken_hdr_names)})\s*(?::|is\b|of\b|include[s]?\b|,|\.)?\s*(.*)$",
+        rf"^({short_pat}|{long_pat})\s*(.*)$",
         re.IGNORECASE,
     )
 
@@ -409,40 +540,51 @@ def _fallback_structure(
                 in_ros = True
                 continue
             mapped = heading_map.get(hdr_key_l) or canonical_section_key(hdr_key_l)
+            in_ros = False
             if mapped in sections:
-                in_ros = False
                 cur_sec = mapped
-                c = hm.group(2).strip()
-                if not c:
-                    continue
+            elif mapped in heading_map.values():
+                # Dynamically route to mapped key so extra_sections/renderer can preserve un-slotted sections
+                sections.setdefault(mapped, [] if mapped == "diagnostic_assessment" else "")
+                cur_sec = mapped
+            c = hm.group(2).strip()
+            if not c:
+                continue
 
-        # Also catch spoken headings without colons: "Family History is noncontributory.", "Physical exam."
+        # Reset ROS mode cleanly when a clinical section heading or clinical prose appears
         sm = spoken_hdr_re.match(c)
-        if sm and not in_ros:
+        if sm:
             mapped = heading_map.get(sm.group(1).strip().lower())
-            if mapped and mapped in sections:
+            if mapped:
+                in_ros = False
+                if mapped not in sections:
+                    sections.setdefault(mapped, [] if mapped == "diagnostic_assessment" else "")
                 cur_sec = mapped
                 tail = sm.group(2).strip()
                 if not tail:
                     continue
-                # Keep "Diagnostic Impression..." items, or keep full phrase if it's e.g. "Past medical history includes..."
                 if mapped not in ("pmh", "psh", "medications", "allergies"):
                     c = tail
 
         if in_ros:
-            continue
+            # Never swallow ordinary non-ROS sentences if no ROS_Subsystem: prefix matched
+            in_ros = False
+
         if re.search(r"\b(?:allergic|allergies|adverse\s+reaction)\b", c, re.I) and "allergies" in sections:
             cur_sec = "allergies"
         elif re.search(r"\b(?:takes?|taking|medications?|ibuprofen|tylenol|rosuvastatin|cymbalta|celebrex|robaxin|diclofenac|percocet|lisinopril)\b", c, re.I) and "medications" in sections and not re.search(r"\badvised\b|\bprescrib", c, re.I):
             cur_sec = "medications"
         elif re.search(r"\b(?:MRI|CT\s+myelogram|x-?ray|radiograph|lordosis|disc\s+height)\b", c, re.I) and "imaging" in sections:
             cur_sec = "imaging"
-        elif re.search(r"\b(?:candidate\s+for|would\s+like\s+to\s+continue|schedule|return\s+to\s+office|recommend|treatment|plan|follow\s+up\s+in)\b", c, re.I) and "treatment_plan" in sections:
+        elif re.search(r"^(?:Treatment\s*/?\s*Plan\b|Plan\s*[:.]|Number\s+one\b)|(?:\b(?:candidate\s+for|would\s+like\s+to\s+(?:continue|proceed)|schedule\s+(?:the\s+)?procedure|return\s+to\s+(?:the\s+)?office|recommend(?:ed|s|ing)?|follow\s+up\s+in)\b)", c, re.I) and "treatment_plan" in sections:
             cur_sec = "treatment_plan"
         elif re.search(r"\b(?:past\s+medical\s+history)\b", c, re.I) and "pmh" in sections:
             cur_sec = "pmh"
         elif re.search(r"\b(?:past\s+surgical\s+history)\b", c, re.I) and "psh" in sections:
             cur_sec = "psh"
+        elif re.search(r"\b(?:PE\s*:|HEENT|PERRLA|EOMI|normocephalic|trachea\s+is\s+midline)\b", c, re.I):
+            sections.setdefault("physical_exam", "")
+            cur_sec = "physical_exam"
 
         if isinstance(sections.get(cur_sec), list):
             sections[cur_sec].append(c)
@@ -450,7 +592,6 @@ def _fallback_structure(
             sections[cur_sec] = (sections[cur_sec] + "  " + c).strip() if sections.get(cur_sec) else c
         provenance.setdefault(cur_sec, "DICTATED")
 
-    # Trim Chief Complaint to its first sentence cleanly if HPI also exists in template
     if "chief_complaint" in sections and "hpi" in sections and isinstance(sections["chief_complaint"], str):
         cc_sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", sections["chief_complaint"]) if x.strip()]
         if len(cc_sents) > 1 and not sections["hpi"]:
@@ -461,8 +602,10 @@ def _fallback_structure(
     return {
         "header_fields": {},
         "sections": sections,
+        "extra_sections": [],
         "ros_overrides": ros_overrides,
         "ros_keep_defaults": apply_template_defaults,
+        "contextual_repairs": [],
         "provenance": provenance,
     }
 
@@ -480,14 +623,31 @@ def _invoke_bedrock(
     sess = boto3.Session(profile_name=profile_name, region_name=region_name) if profile_name else boto3.Session(region_name=region_name)
     client = sess.client("bedrock-runtime", region_name=region_name)
 
+    inf_cfg: Dict[str, Any] = {"maxTokens": 3072}
+    if "haiku-5" not in model_id.lower() and "claude-5" not in model_id.lower():
+        inf_cfg["temperature"] = 0.0
+
     t0 = time.time()
-    resp = client.converse(
-        modelId=model_id,
-        system=[{"text": system_prompt}],
-        messages=[{"role": "user", "content": [{"text": user_prompt}]}],
-        toolConfig=tool_cfg,
-        inferenceConfig={"temperature": 0.0, "maxTokens": 3072},
-    )
+    try:
+        resp = client.converse(
+            modelId=model_id,
+            system=[{"text": system_prompt}],
+            messages=[{"role": "user", "content": [{"text": user_prompt}]}],
+            toolConfig=tool_cfg,
+            inferenceConfig=inf_cfg,
+        )
+    except Exception as exc:
+        if "temperature" in inf_cfg and "temperature" in str(exc).lower():
+            inf_cfg.pop("temperature", None)
+            resp = client.converse(
+                modelId=model_id,
+                system=[{"text": system_prompt}],
+                messages=[{"role": "user", "content": [{"text": user_prompt}]}],
+                toolConfig=tool_cfg,
+                inferenceConfig=inf_cfg,
+            )
+        else:
+            raise
     latency_sec = round(time.time() - t0, 3)
 
     content = resp.get("output", {}).get("message", {}).get("content", [])
@@ -523,13 +683,15 @@ def _assemble_structured_doc(
     apply_template_defaults: bool,
     model_used: str,
     usage: Dict[str, Any],
+    *,
+    bedrock_error: Optional[str] = None,
 ) -> StructuredDocument:
-    """Assemble final StructuredDocument uniformly from raw structured JSON + local header metadata."""
+    """Assemble StructuredDocument uniformly with ROS synonym mapping, extra_sections & contextual_repairs."""
     merged_header = dict(base_header)
     llm_hdr = structured.get("header_fields") or {}
     if isinstance(llm_hdr, dict):
         hdr_label_lows = {v.rstrip(":").strip().lower() for v in (spec.header_fields or {}).values()}
-        hdr_label_lows |= {"patient name", "record #", "date", "date of birth", "date of injury", "dob", "doi"}
+        hdr_label_lows |= {"patient name", "record #", "date", "date of birth", "date of injury", "dob", "doi", "referred by", "dictating provider"}
         for hk, hv in llm_hdr.items():
             sval = str(hv or "").strip()
             low_val = sval.rstrip(":").strip().lower()
@@ -542,14 +704,35 @@ def _assemble_structured_doc(
                 if not merged_header.get(hk):
                     merged_header[hk] = sval
 
+    ctx_repairs = structured.get("contextual_repairs") or []
+    if not isinstance(ctx_repairs, list):
+        ctx_repairs = []
+
+    raw_extra = structured.get("extra_sections")
+    norm_extra: List[dict] = []
+    if isinstance(raw_extra, dict):
+        norm_extra = [
+            {"heading": str(k).strip(), "content": str(v).strip()}
+            for k, v in raw_extra.items()
+            if str(k).strip() and str(v).strip()
+        ]
+    elif isinstance(raw_extra, list):
+        norm_extra = [
+            {"heading": str(it.get("heading") or "").strip(), "content": str(it.get("content") or "").strip()}
+            for it in raw_extra
+            if isinstance(it, dict) and str(it.get("heading") or "").strip() and str(it.get("content") or "").strip()
+        ]
+
     if spec.kind == "cost_letter":
-        sec_map = {
+        sec_map: Dict[str, Any] = {
             "salutation": structured.get("salutation") or "To Whom It May Concern:",
             "intro_line": structured.get("intro_line") or "The above-referenced patient is under my care for the following condition:",
             "conditions": structured.get("conditions") or [],
             "recommendation_and_cost": structured.get("recommendation_and_cost") or "",
             "closing_line": structured.get("closing_line") or "If you have any other questions, please feel free to contact my office.",
         }
+        if norm_extra:
+            sec_map["extra_sections"] = norm_extra
         prov = {k: str((structured.get("provenance") or {}).get(k, "DICTATED")) for k in sec_map}
         return StructuredDocument(
             template_id=spec.template_id,
@@ -563,6 +746,9 @@ def _assemble_structured_doc(
             flags=flags,
             model_id=model_used,
             usage=usage,
+            apply_template_defaults=apply_template_defaults,
+            contextual_repairs=ctx_repairs,
+            bedrock_error=bedrock_error,
         )
 
     slot_by_key = {s.key: s for s in spec.field_slots}
@@ -575,8 +761,9 @@ def _assemble_structured_doc(
     raw_prov = structured.get("provenance", {}) or {}
 
     keys_to_fill = list(spec.sections)
-    if raw_secs.get("imaging") and "imaging" not in keys_to_fill:
-        keys_to_fill.append("imaging")
+    for extra_k, extra_v in raw_secs.items():
+        if extra_k != "ros" and extra_k not in keys_to_fill and extra_v:
+            keys_to_fill.append(extra_k)
 
     for sk in keys_to_fill:
         if sk == "ros":
@@ -597,12 +784,23 @@ def _assemble_structured_doc(
                 prov[sk] = raw_prov.get(sk, "DICTATED" if sval else "NOT_DICTATED")
             final_secs[sk] = sval
 
+    if norm_extra:
+        final_secs["extra_sections"] = norm_extra
+        prov["extra_sections"] = "DICTATED"
+
     ros_out: Dict[str, str] = {}
     ros_prov: Dict[str, str] = {}
     ovr_lower = {k.strip().lower(): str(v).strip() for k, v in ros_overrides.items() if str(v).strip()}
     for sys_name, default_line in spec.ros_defaults.items():
-        if sys_name.lower() in ovr_lower:
-            ros_out[sys_name] = ovr_lower[sys_name.lower()]
+        sl = sys_name.lower()
+        val_found = ovr_lower.get(sl)
+        if not val_found:
+            for syn in _ROS_SYNONYMS.get(sl, ()):
+                if syn in ovr_lower:
+                    val_found = ovr_lower[syn]
+                    break
+        if val_found:
+            ros_out[sys_name] = val_found
             ros_prov[sys_name] = "DICTATED"
         elif keep_defaults:
             ros_out[sys_name] = default_line
@@ -624,6 +822,9 @@ def _assemble_structured_doc(
         flags=flags,
         model_id=model_used,
         usage=usage,
+        apply_template_defaults=apply_template_defaults,
+        contextual_repairs=ctx_repairs,
+        bedrock_error=bedrock_error,
     )
 
 
@@ -654,8 +855,10 @@ def structure_clinical_transcript(
     doctor_id: str = "",
     templates_dir: Path = TEMPLATES_DIR,
     auto_repair: bool = True,
+    low_conf_spans: Optional[List[dict]] = None,
+    asr_review_flags: Optional[List[dict]] = None,
 ) -> StructuredDocument:
-    """Run Stage 6A (prior-doc resolution) + Stage 6B (PHI-minimized dynamic Bedrock structuring + verify)."""
+    """Run Stage 6A (prior-doc resolution) + Stage 6B (PHI-minimized Bedrock structuring, contextual repair & verify)."""
     resolved_tpl_id = (
         select_best_template(cleaned_transcript, doctor_id=doctor_id, templates_dir=templates_dir)
         if template_id == "auto"
@@ -680,10 +883,17 @@ def structure_clinical_transcript(
     model_used = "offline_fallback"
     usage: Dict[str, Any] = {}
     flags = list(prior_res["flags"])
+    for af in (asr_review_flags or []):
+        if isinstance(af, dict):
+            flags.append(dict(af))
     raw_structured: Optional[dict] = None
+    bedrock_err: Optional[str] = None
 
     if use_bedrock and bedrock_model_id and bedrock_model_id != "offline_fallback":
-        sys_p, usr_p = _build_prompts(spec, redacted_text, redacted_prior, apply_template_defaults)
+        sys_p, usr_p = _build_prompts(
+            spec, redacted_text, redacted_prior, apply_template_defaults,
+            low_conf_spans=low_conf_spans, asr_review_flags=asr_review_flags,
+        )
         tool_cfg = _build_tool_schema(spec)
         last_exc: Optional[Exception] = None
         for attempt in range(2):
@@ -702,30 +912,34 @@ def structure_clinical_transcript(
             except Exception as exc:
                 last_exc = exc
         if raw_structured is None:
+            bedrock_err = str(last_exc)
             flags.append({
                 "stage": "structurer",
                 "action": "flagged",
                 "reason": "bedrock_fallback_used",
-                "original": str(last_exc),
+                "original": bedrock_err,
             })
 
     if raw_structured is None:
         raw_structured = _fallback_structure(spec, redacted_text, redacted_prior, apply_template_defaults)
         hydrated = _rehydrate_value(raw_structured, repl_map)
         return _assemble_structured_doc(
-            spec, hydrated, header_meta, prior_res["resolved"], flags, apply_template_defaults, model_used, usage
+            spec, hydrated, header_meta, prior_res["resolved"], flags, apply_template_defaults,
+            model_used, usage, bedrock_error=bedrock_err,
         )
 
-    # Assemble candidate and verify Stage 7A coverage/faithfulness (1 closed-loop repair pass if needed)
     cand_doc = _assemble_structured_doc(
         spec, _rehydrate_value(raw_structured, repl_map),
-        header_meta, prior_res["resolved"], flags, apply_template_defaults, model_used, usage,
+        header_meta, prior_res["resolved"], flags, apply_template_defaults,
+        model_used, usage,
     )
 
     if auto_repair and model_used != "offline_fallback":
         from pipeline.validator import validate_structured_document
 
-        val = validate_structured_document(cand_doc, cleaned_transcript, templates_dir=templates_dir)
+        val = validate_structured_document(
+            cand_doc, cleaned_transcript, templates_dir=templates_dir, low_conf_spans=low_conf_spans
+        )
         uncovered = val.get("uncovered_sentences") or []
         issues = val.get("issues") or []
         if (uncovered and val.get("sentence_coverage_pct", 100.0) < 98.0) or issues:
@@ -738,7 +952,7 @@ def structure_clinical_transcript(
                 + f"UNCOVERED TRANSCRIPT SENTENCES TO PLACE WITHOUT ALTERING WORDS:\n{json.dumps(redacted_uncovered, indent=2)}\n"
                 + f"ISSUES TO FIX WITHOUT INVENTING FACTS:\n{json.dumps(redacted_issues, indent=2)}\n"
                 + f"PREVIOUS JSON:\n{json.dumps(raw_structured, ensure_ascii=False)}\n"
-                + "Return the complete corrected document via emit_structured_document placing ALL uncovered dictated sentences into the appropriate template fields."
+                + "Return the complete corrected document via emit_structured_document placing ALL uncovered dictated sentences into the appropriate template fields (or 'extra_sections')."
             )
             try:
                 repaired_raw, u2 = _invoke_bedrock(
@@ -750,7 +964,9 @@ def structure_clinical_transcript(
                     header_meta, prior_res["resolved"], flags, apply_template_defaults, model_used,
                     _merge_usage(usage, u2),
                 )
-                rep_val = validate_structured_document(rep_doc, cleaned_transcript, templates_dir=templates_dir)
+                rep_val = validate_structured_document(
+                    rep_doc, cleaned_transcript, templates_dir=templates_dir, low_conf_spans=low_conf_spans
+                )
                 if (
                     rep_val.get("sentence_coverage_pct", 0.0) >= val.get("sentence_coverage_pct", 0.0)
                     and len(rep_val.get("issues", [])) <= len(issues)

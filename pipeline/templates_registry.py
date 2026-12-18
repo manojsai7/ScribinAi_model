@@ -49,9 +49,16 @@ DOCTOR_SIGNATURES: Dict[str, DoctorSignature] = {
     ),
     "DC-22248": DoctorSignature(
         doctor_id="DC-22248",
-        name_line="Attending Physician",
+        name_line="",
         credential_line="",
         dictation_initials="DA/pmt",
+        proofread_line="Dictated but not proofread",
+    ),
+    "GENERAL": DoctorSignature(
+        doctor_id="GENERAL",
+        name_line="",
+        credential_line="",
+        dictation_initials="MD/pmt",
         proofread_line="Dictated but not proofread",
     ),
 }
@@ -164,9 +171,12 @@ _SECTION_ALIASES: Dict[str, str] = {
     "cc": "chief_complaint",
     "history of present illness": "hpi",
     "hpi": "hpi",
+    "hx": "hpi",
     "present illness": "hpi",
     "subjective": "subjective",
     "interval history": "subjective",
+    "ov": "subjective",
+    "office visit": "subjective",
     "family history": "family_history",
     "fh": "family_history",
     "social history": "social_history",
@@ -207,6 +217,7 @@ _SECTION_ALIASES: Dict[str, str] = {
     "treatment plan": "treatment_plan",
     "plan": "treatment_plan",
     "recommendations": "treatment_plan",
+    "imp": "diagnostic_assessment",
 }
 
 _HEADER_ALIASES: Dict[str, str] = {
@@ -233,19 +244,25 @@ _HEADER_ALIASES: Dict[str, str] = {
     "date of injury": "doi",
     "doi": "doi",
     "injury date": "doi",
+    "referred": "referred_by",
+    "referred by": "referred_by",
+    "referring physician": "referred_by",
+    "referring provider": "referred_by",
+    "referring doctor": "referred_by",
 }
 
 _HEADER_KEY_PAT = re.compile(
     r"^(?:patient\s*name|patient|record\s*#?(?:\s*number)?|mrn|medical\s+record(?:\s*#|\s+number)?|"
     r"chart\s*#?|date(?:\s+of\s+(?:birth|injury|service|visit))?|visit\s+date|dos|dob|doi|"
-    r"claim\s*#?|case\s*#?|referring\s+(?:physician|provider|doctor)|attending\s+physician|"
+    r"claim\s*#?|case\s*#?|referred(?:\s+by)?|referring\s+(?:physician|provider|doctor)|attending\s+physician|"
     r"provider|physician|age|sex|gender)$",
     re.IGNORECASE,
 )
 
 _SIGNATURE_STOP_RE = re.compile(
     r"^(?:Thomas\s+F\.\s+Roush|Jason\s+M\.\s+Highsmith|Spine\s+Surgeon|"
-    r"Board\s+Certified|Sincerely|[A-Z]{2,5}/pmt|/pmt|Dictated\s+but)",
+    r"Board\s+Certified|Sincerely|[A-Z]{2,5}/pmt|/pmt|Dictated\s+but|"
+    r"(?:Physician|Doctor|Provider)\s+Name\s*:|Electronically\s+signed(?:\s+by)?\s*:|Signature\s*:)",
     re.IGNORECASE,
 )
 
@@ -455,9 +472,9 @@ def introspect_docx_template(
                     ))
                 continue
 
-            # Header field check before clinical body sections begin
+            # Header field check (both top headers and end-of-document chart fields like Patient Name:)
             hm = re.match(r"^([A-Za-z0-9 #/]+?):\s*(.*)$", t)
-            if hm and not in_body and _HEADER_KEY_PAT.match(hm.group(1).strip()):
+            if hm and _HEADER_KEY_PAT.match(hm.group(1).strip()):
                 _add_header_field(hm.group(1))
                 continue
 
@@ -609,7 +626,9 @@ def introspect_docx_template(
                     cm = re.match(r"^([A-Za-z0-9 #/]+?):\s*$", ct)
                     if cm:
                         lbl = cm.group(1).strip()
-                        if _HEADER_KEY_PAT.match(lbl) and not in_body:
+                        if _SIGNATURE_STOP_RE.match(f"{lbl}:"):
+                            continue
+                        if _HEADER_KEY_PAT.match(lbl):
                             _add_header_field(lbl)
                         elif len(lbl.split()) <= 5 and lbl.lower() != "review of systems":
                             sk = canonical_section_key(lbl)
@@ -625,21 +644,24 @@ def introspect_docx_template(
                                 ))
 
     if curated is not None:
-        # Enrich curated spec with discovered slots while keeping curated exact fields/order
+        # Enrich curated spec with ALL discovered slots & sections from the actual .docx on disk
         merged_slots: List[TemplateFieldSlot] = []
+        merged_sections: List[str] = list(curated.sections)
         disc_map = {s.key: s for s in slots}
         for cs in _default_slots_from_spec(curated.sections, curated.assessment_heading):
             merged_slots.append(disc_map.get(cs.key, cs))
         for ds in slots:
             if ds.key not in curated.sections and ds.key != "imaging":
                 merged_slots.append(ds)
+                if ds.key not in merged_sections:
+                    merged_sections.append(ds.key)
         return TemplateSpec(
             template_id=curated.template_id,
             display_name=curated.display_name,
             filename=curated.filename,
             title=curated.title,
             kind=curated.kind,
-            sections=curated.sections,
+            sections=merged_sections,
             assessment_heading=curated.assessment_heading,
             ros_defaults=curated.ros_defaults,
             default_pe=curated.default_pe,
@@ -666,8 +688,9 @@ def introspect_docx_template(
             sec_list.insert(ins_img, "imaging")
             slots.append(TemplateFieldSlot(key="imaging", label="Imaging:", slot_type="paragraph"))
 
-    # Infer default doctor affinity from filename/text
-    full_low = (stem + " " + " ".join(para_full_text(p) for p in doc.paragraphs[-12:])).lower()
+    # Infer default doctor affinity from filename and non-empty tail signature lines
+    tail_non_empty = [para_full_text(p) for p in doc.paragraphs if para_full_text(p).strip()][-15:]
+    full_low = (stem + " " + " ".join(tail_non_empty)).lower()
     def_doc = "DC-22089" if ("columna" in full_low or "roush" in full_low) else (
         "DC-22380" if "highsmith" in full_low else "DC-22248"
     )
@@ -936,15 +959,26 @@ def get_doctor_signature(
     doctor_id: str,
     template_id: Optional[str] = None,
     templates_dir: Path = TEMPLATES_DIR,
+    dictating_provider: Optional[str] = None,
 ) -> DoctorSignature:
+    prov_override = (dictating_provider or "").strip()
     did = normalize_doctor_id(doctor_id)
-    if did in DOCTOR_SIGNATURES:
-        return DOCTOR_SIGNATURES[did]
-    if template_id and template_id != "auto":
+    base_sig: Optional[DoctorSignature] = DOCTOR_SIGNATURES.get(did)
+    if base_sig is None and template_id and template_id != "auto":
         try:
             spec = get_template(template_id, templates_dir=templates_dir)
-            if spec.default_doctor_id in DOCTOR_SIGNATURES:
-                return DOCTOR_SIGNATURES[spec.default_doctor_id]
+            base_sig = DOCTOR_SIGNATURES.get(spec.default_doctor_id)
         except KeyError:
             pass
-    return DOCTOR_SIGNATURES["DC-22248"]
+    if base_sig is None:
+        base_sig = DOCTOR_SIGNATURES["GENERAL"]
+    if prov_override:
+        initials = "".join(w[0].upper() for w in re.findall(r"[A-Za-z]+", prov_override) if w.upper() not in {"MD", "DO", "FACS", "DR"})[:4]
+        return DoctorSignature(
+            doctor_id=base_sig.doctor_id,
+            name_line=prov_override,
+            credential_line=base_sig.credential_line,
+            dictation_initials=f"{initials}/pmt" if initials else base_sig.dictation_initials,
+            proofread_line=base_sig.proofread_line,
+        )
+    return base_sig

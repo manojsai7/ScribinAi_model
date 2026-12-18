@@ -85,7 +85,8 @@ _DOLLAR_PLAIN_RE = re.compile(
 
 # Ambiguous patterns that must be flagged rather than guessed
 _AMBIGUOUS_NUM_RE = re.compile(
-    r"\b(?:\d+\s*/\s*(?![\d])|\d+\s*-\s*/\s*(?!5\b)|minus\s+over\s+five|plus\s+over\s+five)\b",
+    r"\b(?:\d+\s*/\s*(?![\d])|\d+\s*-\s*/\s*(?!5\b)|minus\s+over\s+five|plus\s+over\s+five|"
+    r"([CTLS]\d+)-\1|\d+\s*[Mm]0)\b",
     re.IGNORECASE,
 )
 

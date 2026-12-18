@@ -57,7 +57,7 @@
         <div class="field">
           <label for="doctor-select">Doctor Model</label>
           <select id="doctor-select">
-            <option value="DC-22089">DC-22089 (Alex / Roush)</option>
+            <option value="DC-22089">Loading clinical models...</option>
           </select>
         </div>
         <div class="field">
@@ -91,7 +91,7 @@
         <div class="field">
           <label for="bedrock-select">Structuring Engine (Stage 6B)</label>
           <select id="bedrock-select">
-            <option value="us.anthropic.claude-haiku-4-5-20251001-v1:0">Claude Haiku 4.5 (Bedrock)</option>
+            <option value="us.anthropic.claude-haiku-5-5">Claude Haiku 5.5 (Recommended)</option>
             <option value="offline_fallback">Offline Fallback ($0)</option>
           </select>
         </div>
@@ -176,6 +176,7 @@
           <button id="copy-btn" class="btn-ghost" type="button" disabled>Copy</button>
           <button id="download-btn" class="btn-ghost" type="button" disabled>Export .txt</button>
           <button id="download-docx-btn" class="btn-ghost" type="button" disabled>Export .docx</button>
+          <button id="clear-phi-btn" class="btn-ghost" type="button" title="Delete generated drafts and indexed prior notes from server">Clear PHI</button>
         </div>
       </div>
 
@@ -192,6 +193,7 @@
         <span id="stat-latency">Inference: --</span>
         <span id="stat-chunks">Chunks: --</span>
         <span id="stat-cost">Bedrock: --</span>
+        <span id="stat-retention">Temp audio deleted immediately &middot; Auto-purge: 60m</span>
       </div>
     </section>
   </main>

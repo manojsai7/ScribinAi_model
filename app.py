@@ -11,9 +11,11 @@ import os
 import re
 import socket
 import tempfile
+import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -26,6 +28,7 @@ from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
 from pipeline.templates_registry import (
+    DOCTOR_SIGNATURES,
     TEMPLATES_DIR,
     _cached_introspect,
     _slugify_key,
@@ -40,17 +43,105 @@ GENERATED_DIR = Path("generated_docs")
 ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4"}
 ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
 
 BEDROCK_MODEL_OPTIONS = [
-    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Bedrock Recommended)"},
-    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Bedrock)"},
-    {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Low Cost)"},
+    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Recommended · $0.0009/note)"},
+    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Bedrock)"},
+    {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Fast Low Cost)"},
     {"id": "us.amazon.nova-lite-v1:0", "label": "Amazon Nova Lite"},
     {"id": "us.amazon.nova-micro-v1:0", "label": "Amazon Nova Micro (Ultra Low Cost)"},
     {"id": "offline_fallback", "label": "Offline Rule-Based Fallback ($0)"},
 ]
 
-app = FastAPI(title="ScribinAI Medical ASR Workstation", version="2.0.0")
+def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> int:
+    if max_age_minutes <= 0 or not GENERATED_DIR.is_dir():
+        return 0
+    cutoff = time.time() - (max_age_minutes * 60.0)
+    removed = 0
+    for p in list(GENERATED_DIR.iterdir()):
+        if p.is_file():
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _cleanup_expired_session_artifacts() -> Dict[str, int]:
+    gen_removed = _purge_expired_generated()
+    prior_removed = prior_store.purge_expired(GENERATED_TTL_MINUTES)
+    return {"generated": gen_removed, "prior_docs": prior_removed}
+
+
+def _clinician_display_name(doctor_id: str) -> str:
+    m = re.match(r"^(DC-\d+|GENERAL)(?=$|[^A-Za-z0-9])", doctor_id.strip(), re.I)
+    base_id = m.group(1).upper() if m else doctor_id.strip()
+    if base_id == "GENERAL":
+        return "GENERAL — Multi-Doctor Spine & Ortho"
+    sig = DOCTOR_SIGNATURES.get(base_id)
+    if sig and sig.name_line and sig.name_line != "Attending Physician":
+        return f"{base_id} — {sig.name_line}"
+    if base_id == "DC-22248":
+        return "DC-22248 — Clinic Physician"
+    return base_id
+
+
+def _doctor_variant_rank(doc: Dict[str, Any]) -> tuple:
+    did = str(doc.get("doctor_id", ""))
+    backends = set(doc.get("backends", []))
+    backend_score = 3 if "ct2" in backends else (2 if "merged" in backends else 1)
+    if did == "GENERAL":
+        version_score = 5
+    elif did.endswith("_clean_v2"):
+        version_score = 4
+    elif "_" not in did.replace("DC-", "", 1):
+        version_score = 3
+    elif did.endswith("_dora"):
+        version_score = 2
+    else:
+        version_score = 1
+    return (version_score, backend_score)
+
+
+def _enrich_and_dedupe_doctors(doctors: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    best_by_base: Dict[str, Dict[str, Any]] = {}
+    enriched: List[Dict[str, Any]] = []
+    for doc in doctors:
+        did = str(doc.get("doctor_id", ""))
+        m = re.match(r"^(DC-\d+|GENERAL)(?=$|[^A-Za-z0-9])", did, re.I)
+        base_id = m.group(1).upper() if m else did
+        entry = {
+            **doc,
+            "base_doctor_id": base_id,
+            "display_name": _clinician_display_name(did),
+            "recommended": False,
+        }
+        enriched.append(entry)
+        prev = best_by_base.get(base_id)
+        if prev is None or _doctor_variant_rank(entry) > _doctor_variant_rank(prev):
+            best_by_base[base_id] = entry
+
+    recommended_ids = {v["doctor_id"] for v in best_by_base.values()}
+    ui_doctors: List[Dict[str, Any]] = []
+    for entry in enriched:
+        if entry["doctor_id"] in recommended_ids:
+            entry["recommended"] = True
+            ui_doctors.append(entry)
+
+    ui_doctors.sort(key=lambda d: (0 if d["base_doctor_id"] == "GENERAL" else 1, d["base_doctor_id"]))
+    return enriched, ui_doctors
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _cleanup_expired_session_artifacts()
+    yield
+
+
+app = FastAPI(title="ScribinAI Medical ASR Workstation", version="2.0.0", lifespan=_lifespan)
 engine = TranscriberEngine(models_root="models")
 prior_store = PriorDocStore()
 
@@ -64,6 +155,8 @@ class GenerateDocumentRequest(BaseModel):
     apply_template_defaults: bool = True
     bedrock_model_id: str = DEFAULT_BEDROCK_MODEL
     use_bedrock: bool = True
+    asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
+    low_conf_spans: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 def _get_lan_ip() -> str:
@@ -87,18 +180,26 @@ def health():
     import torch
 
     doctors = discover_doctors(engine.models_root)
+    enriched_doctors, ui_doctors = _enrich_and_dedupe_doctors(doctors)
     lex = load_medical_lexicon(str(DEFAULT_LEXICON_PATH))
+    default_doc = (
+        ui_doctors[0]["doctor_id"]
+        if ui_doctors
+        else (enriched_doctors[0]["doctor_id"] if enriched_doctors else "DC-22248")
+    )
     return {
         "status": "ok",
         "device": "cuda" if torch.cuda.is_available() else "cpu",
         "cuda_available": bool(torch.cuda.is_available()),
-        "doctors": doctors,
-        "default_doctor": doctors[0]["doctor_id"] if doctors else "DC-22248",
+        "doctors": enriched_doctors,
+        "ui_doctors": ui_doctors,
+        "default_doctor": default_doc,
         "templates": list_templates(TEMPLATES_DIR),
         "bedrock_models": BEDROCK_MODEL_OPTIONS,
         "lexicon_loaded": bool(lex.get("single_terms")),
         "lexicon_terms": len(lex.get("single_terms", {})),
         "prior_docs_count": len(prior_store.docs),
+        "artifact_ttl_minutes": GENERATED_TTL_MINUTES,
     }
 
 
@@ -197,6 +298,7 @@ async def upload_prior_doc(
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded prior document is empty.")
 
+    _cleanup_expired_session_artifacts()
     prior_store.store_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", Path(file.filename or f"prior{suffix}").name)
     saved_path = prior_store.store_dir / safe_name
@@ -231,6 +333,7 @@ def generate_document(req: GenerateDocumentRequest):
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
 
+    _cleanup_expired_session_artifacts()
     try:
         structured = structure_clinical_transcript(
             req.transcript,
@@ -244,8 +347,15 @@ def generate_document(req: GenerateDocumentRequest):
             profile_name=os.environ.get("AWS_PROFILE") or None,
             doctor_id=req.doctor_id,
             templates_dir=TEMPLATES_DIR,
+            low_conf_spans=req.low_conf_spans,
+            asr_review_flags=req.asr_review_flags,
         )
-        validation = validate_structured_document(structured, req.transcript, templates_dir=TEMPLATES_DIR)
+        validation = validate_structured_document(
+            structured,
+            req.transcript,
+            templates_dir=TEMPLATES_DIR,
+            low_conf_spans=req.low_conf_spans,
+        )
         docx_bytes = render_docx_bytes(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
         txt_str = render_txt(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
     except KeyError as exc:
@@ -260,13 +370,37 @@ def generate_document(req: GenerateDocumentRequest):
     (GENERATED_DIR / f"{doc_id}.docx").write_bytes(docx_bytes)
     (GENERATED_DIR / f"{doc_id}.txt").write_text(txt_str, encoding="utf-8")
 
+    bedrock_err = getattr(structured, "bedrock_error", "") or ""
     return {
         "doc_id": doc_id,
         "structured": structured.to_dict(),
         "validation": validation,
+        "bedrock_fallback_used": bool(bedrock_err),
+        "bedrock_error": bedrock_err,
         "rendered_txt": txt_str,
         "docx_download_url": f"/api/download/{doc_id}?fmt=docx",
         "txt_download_url": f"/api/download/{doc_id}?fmt=txt",
+    }
+
+
+@app.delete("/api/session-artifacts")
+def clear_session_artifacts():
+    """Immediately delete all generated draft documents and indexed prior notes."""
+    gen_deleted = 0
+    if GENERATED_DIR.is_dir():
+        for p in list(GENERATED_DIR.iterdir()):
+            if p.is_file():
+                try:
+                    p.unlink()
+                    gen_deleted += 1
+                except OSError:
+                    pass
+    prior_deleted = prior_store.clear_all()
+    return {
+        "status": "cleared",
+        "deleted_generated": gen_deleted,
+        "deleted_prior_docs": prior_deleted,
+        "ttl_minutes": GENERATED_TTL_MINUTES,
     }
 
 

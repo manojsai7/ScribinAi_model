@@ -24,6 +24,7 @@ from pipeline.structurer import structure_clinical_transcript
 from pipeline.validator import validate_structured_document
 
 DEFAULT_MODELS = [
+    "us.anthropic.claude-haiku-5-5",
     "us.anthropic.claude-haiku-4-5-20251001-v1:0",
     "us.amazon.nova-2-lite-v1:0",
     "us.amazon.nova-lite-v1:0",

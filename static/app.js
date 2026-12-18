@@ -50,11 +50,13 @@
   const copyBtn = document.getElementById("copy-btn");
   const downloadBtn = document.getElementById("download-btn");
   const downloadDocxBtn = document.getElementById("download-docx-btn");
+  const clearPhiBtn = document.getElementById("clear-phi-btn");
 
   const statDuration = document.getElementById("stat-duration");
   const statLatency = document.getElementById("stat-latency");
   const statChunks = document.getElementById("stat-chunks");
   const statCost = document.getElementById("stat-cost");
+  const statRetention = document.getElementById("stat-retention");
 
   let selectedBlob = null;
   let selectedFilename = "recording.webm";
@@ -83,17 +85,24 @@
       statusDevice.textContent = `Compute: ${data.device.toUpperCase()}`;
       statusDevice.className = `pill ${data.cuda_available ? "pill-ok" : "pill-warn"}`;
 
-      if (data.doctors && data.doctors.length > 0) {
+      const uiDocs = (data.ui_doctors && data.ui_doctors.length > 0) ? data.ui_doctors : (data.doctors || []);
+      if (uiDocs.length > 0) {
+        const prevDoc = doctorSelect.value;
         doctorSelect.innerHTML = "";
         const labels = [];
-        for (const doc of data.doctors) {
+        for (const doc of uiDocs) {
           const opt = document.createElement("option");
           opt.value = doc.doctor_id;
-          opt.textContent = `${doc.doctor_id} (${doc.backends.join(", ")})`;
+          opt.textContent = doc.display_name || doc.doctor_id;
           doctorSelect.appendChild(opt);
-          labels.push(`${doc.doctor_id}: ${doc.backends[0]}`);
+          labels.push(doc.base_doctor_id || doc.doctor_id);
         }
-        statusModels.textContent = `Models: ${labels.join(" | ")}`;
+        if (prevDoc && Array.from(doctorSelect.options).some((o) => o.value === prevDoc)) {
+          doctorSelect.value = prevDoc;
+        } else if (data.default_doctor && Array.from(doctorSelect.options).some((o) => o.value === data.default_doctor)) {
+          doctorSelect.value = data.default_doctor;
+        }
+        statusModels.textContent = `Models: ${labels.join(", ")}`;
         statusModels.className = "pill pill-ok";
       } else {
         statusModels.textContent = "Models: none downloaded locally";
@@ -138,7 +147,11 @@
         }
       }
 
+      const ttlMin = data.artifact_ttl_minutes || 60;
       priorStatus.textContent = `${data.prior_docs_count || 0} prior note(s) indexed`;
+      if (statRetention) {
+        statRetention.textContent = `Temp audio deleted immediately · Auto-purge: ${ttlMin}m`;
+      }
     } catch (err) {
       statusDevice.textContent = "Server offline";
       statusDevice.className = "pill pill-warn";
@@ -307,7 +320,13 @@
     if (genData) {
       const val = genData.validation || {};
       const st = genData.structured || {};
+      if (genData.bedrock_fallback_used || st.bedrock_error) {
+        addRow("badge-drop", "stage6:fallback", `Bedrock fallback used: ${genData.bedrock_error || st.bedrock_error}`);
+      }
       addRow(val.status === "PASS" ? "badge-dictated" : "badge-flag", `stage7:${val.status || "PASS"}`, `Sentence coverage: ${val.sentence_coverage_pct || 100}% | Checked clinical values: ${val.checked_values || 0}`);
+      for (const cr of st.contextual_repairs || []) {
+        addRow("badge-dictated", "stage6:repair", `${cr.original || ""} -> ${cr.repaired || ""} (${cr.reason || "low_conf_asr"})`);
+      }
       for (const iss of val.issues || []) {
         addRow("badge-flag", `review:${iss.code}`, `${iss.field}: ${iss.message}`);
       }
@@ -430,6 +449,8 @@
           apply_template_defaults: chkTplDefaults.checked,
           bedrock_model_id: bedrockSelect.value,
           use_bedrock: bedrockSelect.value !== "offline_fallback",
+          asr_review_flags: lastResult?.review_flags || [],
+          low_conf_spans: lastResult?.low_conf_spans || [],
         }),
       });
       const data = await res.json();
@@ -441,9 +462,18 @@
       hdrDate.textContent = data.structured?.header?.visit_date || hdrDate.textContent;
       hdrTag.textContent = data.structured?.title || templateSelect.value;
 
+      const asrFlagsCount = (lastResult?.review_flags || []).length;
       const valStatus = data.validation?.status || "PASS";
-      telValidation.textContent = `Validation: ${valStatus} (${data.validation?.sentence_coverage_pct || 100}%)`;
-      telValidation.className = `pill ${valStatus === "PASS" ? "pill-ok" : "pill-warn"}`;
+      const cov = data.validation?.sentence_coverage_pct ?? 100;
+      const asrTag = asrFlagsCount ? ` · ASR Flags: ${asrFlagsCount}` : "";
+      telValidation.textContent = `Validation: ${valStatus} (${cov}%)${asrTag}`;
+      telValidation.className = `pill ${valStatus === "PASS" && !asrFlagsCount ? "pill-ok" : "pill-warn"}`;
+
+      if (data.bedrock_fallback_used || data.structured?.bedrock_error) {
+        const msg = data.bedrock_error || data.structured?.bedrock_error;
+        errBanner.textContent = `Warning: Bedrock fell back to offline rule-based structuring (${msg}). Review sections carefully.`;
+        errBanner.classList.remove("hidden");
+      }
 
       const usage = data.structured?.usage || {};
       statCost.textContent = usage.estimated_cost_usd != null
@@ -494,6 +524,42 @@
       window.location.href = lastGenerated.docx_download_url;
     }
   });
+
+  if (clearPhiBtn) {
+    clearPhiBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/session-artifacts", { method: "DELETE" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to clear session artifacts");
+        lastResult = null;
+        lastGenerated = null;
+        tabClean.textContent = "";
+        tabClean.innerHTML = 'Record or upload an audio file and click <b>1. Transcribe Clinical Audio</b>, then <b>2. Fit Into Template &amp; Generate .docx</b>.';
+        tabClean.classList.add("empty-state");
+        tabStructured.textContent = "";
+        tabRaw.textContent = "";
+        tabSegs.innerHTML = "";
+        tabAudit.innerHTML = "";
+        hdrName.textContent = "--";
+        hdrDate.textContent = "--";
+        hdrTag.textContent = "--";
+        telValidation.textContent = "Validation: --";
+        telValidation.className = "pill pill-muted";
+        copyBtn.disabled = true;
+        downloadBtn.disabled = true;
+        downloadDocxBtn.disabled = true;
+        genBtn.disabled = true;
+        errBanner.classList.add("hidden");
+        await refreshHealth();
+        const old = clearPhiBtn.textContent;
+        clearPhiBtn.textContent = `Cleared (${data.deleted_generated || 0} drafts, ${data.deleted_prior_docs || 0} prior)`;
+        setTimeout(() => { clearPhiBtn.textContent = old; }, 2200);
+      } catch (err) {
+        errBanner.textContent = err.message;
+        errBanner.classList.remove("hidden");
+      }
+    });
+  }
 
   drawIdleWave();
   refreshHealth();

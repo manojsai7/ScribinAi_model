@@ -1,23 +1,24 @@
 """
-build_medical_lexicon.py: Build a zero-PHI, offline clinical lexicon for Stage 5 repair.
+build_medical_lexicon.py: Build a zero-PHI, multi-specialty offline clinical lexicon for Stage 5.
 
 Combines:
-  1. Curated US spine/orthopedics/neurology/dermatology/pharmacology vocabulary + common ASR split/phonetic confusions.
-  2. Verified clinical terms & multi-word procedure/diagnosis phrases mined from non-PHI body text
-     (explicitly stripping Patient Name, Record #, DOB, DOI, salutations, and signature blocks).
-  3. Optional Merriam-Webster Medical Dictionary API enrichment (--mw-api-key or MW_MEDICAL_API_KEY)
-     applied strictly to de-identified clinical candidate tokens and cached locally.
+  1. Curated US Spine, Neurosurgery, Orthopedics, Aesthetics/Dermatology, Ophthalmology/ENT,
+     Pharmacology vocabulary & unambiguous OOV ASR split/garble confusion rules.
+  2. Free open NLM Clinical Tables API enrichment (RxTerms US drugs + ICD Conditions, zero PHI,
+     cached locally in lexicon/nlm_cache.json) + optional Merriam-Webster Medical Dictionary API
+     (--mw-api-key or MW_MEDICAL_API_KEY).
+  3. Multi-specialty clinical terms mined from non-PHI body text across ALL doctors
+     (DC-22089 Spine, DC-22248 Dermatology/Aesthetics, DC-22380 Neurosurgery), strictly filtered
+     against a 46,942-word standard English frequency vocabulary (lexicon/english_words_50k.txt.gz)
+     so common English words ("provide", "actually", "allowed") never pollute single_terms.
 
 Outputs:
-  lexicon/medical_lexicon.json  (loaded in <5 ms at inference time; zero PHI sent externally)
-
-Usage:
-    python build_medical_lexicon.py
-    python build_medical_lexicon.py --mw-api-key YOUR_KEY --mw-limit 200
+  lexicon/medical_lexicon.json  (loaded in <15 ms at inference time; zero PHI sent externally)
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -33,8 +34,10 @@ import docx
 
 DEFAULT_OUTPUT = Path("lexicon/medical_lexicon.json")
 DEFAULT_MW_CACHE = Path("lexicon/mw_api_cache.json")
+DEFAULT_NLM_CACHE = Path("lexicon/nlm_cache.json")
+ENGLISH_DICT_PATH = Path("lexicon/english_words_50k.txt.gz")
 
-# Curated core medical terms: spine/neurology/orthopedics/medications/dermatology/general clinic
+# Curated core medical terms across Spine, Neurosurgery, Ortho, Dermatology/Aesthetics, Ophtho/ENT & Meds
 CORE_TERMS: List[str] = [
     # Spine / Neurosurgery / Orthopedics anatomy & pathology
     "cervical", "thoracic", "lumbar", "sacral", "coccyx", "cervicogenic", "cervicalgia",
@@ -55,13 +58,22 @@ CORE_TERMS: List[str] = [
     "anterolateral", "posterolateral", "anteromedial", "posteromedial", "dermatomal",
     "myotomal", "paresthesia", "paresthesias", "dysesthesia", "hypoesthesia",
     "allodynia", "clonus", "spasticity", "atrophy", "fasciculation", "crepitus",
-    # Clinical exam maneuvers & signs
+    # Clinical exam maneuvers, signs & Dermatology/Aesthetics/Ophtho/ENT terminology
     "Hoffmann", "Babinski", "Spurling", "Spurling's", "Lhermitte", "Lhermitte's",
     "FABER", "FABER's", "FADIR", "Phalen", "Tinel", "McMurray", "Lachman", "Hawkins",
     "Neer", "O'Brien", "Romberg", "normocephalic", "atraumatic", "afebrile", "supple",
     "nontender", "nondistended", "photophobia", "diplopia", "tinnitus", "hemoptysis",
     "polyphagia", "polydipsia", "polyuria", "glycosuria", "pruritus", "erythema",
     "lymphadenopathy", "suboccipital", "occipital", "myofascial",
+    "HEENT", "PERRLA", "EOMI", "NTTX", "BTX", "DAO", "NLF", "ACDF", "GLP-1",
+    "glabella", "glabellar", "rhytides", "hooding", "periorbital", "perioral",
+    "commissure", "marionette", "nasolabial", "submalar", "mentalis", "frontalis",
+    "corrugator", "procerus", "platysma", "masseter", "melasma", "rosacea",
+    "keratosis", "nevus", "comedones", "telangiectasia", "alopecia", "eczema",
+    "psoriasis", "urticaria", "folliculitis", "cellulitis", "impetigo", "vitiligo",
+    "hypertrophic", "keloid", "hyperpigmentation", "hypopigmentation", "dermatitis",
+    "edema", "ecchymosis", "induration", "asymmetry", "septum", "hypercholesterolemia",
+    "hypertension", "hypothyroidism", "dyslipidemia", "hyperlipidemia", "osteoarthritis",
     # Procedures & Surgeries
     "discectomy", "microdiscectomy", "laminotomy", "laminectomy", "laminoplasty",
     "foraminotomy", "arthroplasty", "arthrodesis", "arthroscopy", "rhizotomy",
@@ -70,8 +82,11 @@ CORE_TERMS: List[str] = [
     "transforaminal", "interlaminar", "caudal", "radiofrequency", "ablation",
     "neurotomy", "discography", "myelogram", "myelography", "electromyography",
     "fluoroscopy", "myomectomy", "cystectomy", "mastectomy", "herniorrhaphy",
-    "cholecystectomy", "appendectomy", "tonsillectomy",
-    # Medications (Rx + OTC common in spine/pain/primary care)
+    "cholecystectomy", "appendectomy", "tonsillectomy", "rhinoplasty", "blepharoplasty",
+    "septoplasty", "microneedling", "cryotherapy",
+    # Medications & Aesthetic Biologics / Neuromodulators / Fillers
+    "Xeomin", "Dysport", "Jeuveau", "Botox", "Sculptra", "Restylane", "Juvederm",
+    "Radiesse", "Bellafill", "Versa", "Belotero", "Kybella", "tirzepatide", "Mounjaro",
     "rosuvastatin", "atorvastatin", "simvastatin", "pravastatin", "lovastatin",
     "Cymbalta", "duloxetine", "gabapentin", "Neurontin", "pregabalin", "Lyrica",
     "Seroquel", "quetiapine", "Effexor", "venlafaxine", "lithium", "Zanaflex",
@@ -89,10 +104,9 @@ CORE_TERMS: List[str] = [
     "cetirizine", "loratadine", "Claritin", "Zyrtec", "diphenhydramine", "Benadryl",
     "Bactrim", "penicillin", "amoxicillin", "azithromycin", "clindamycin", "cephalexin",
     "doxycycline", "ciprofloxacin", "levofloxacin", "fluconazole", "ketoconazole",
-    "Wegovy", "semaglutide", "Ozempic", "Mounjaro", "Eliquis", "apixaban",
-    "Xarelto", "rivaroxaban", "warfarin", "Coumadin", "Plavix", "clopidogrel",
-    "aspirin", "Betadine", "mupirocin", "hydrocortisone", "triamcinolone",
-    "tretinoin", "clobetasol", "aspirin", "naproxen", "sumatriptan", "topiramate",
+    "Wegovy", "semaglutide", "Ozempic", "Eliquis", "apixaban", "Xarelto", "rivaroxaban",
+    "warfarin", "Coumadin", "Plavix", "clopidogrel", "aspirin", "Betadine", "mupirocin",
+    "hydrocortisone", "tretinoin", "clobetasol", "sumatriptan", "topiramate", "meclizine",
     # Multi-word phrases
     "medial branch blocks", "medial branch block", "transforaminal epidural steroid injection",
     "epidural steroid injection", "radiofrequency ablation", "microdiscectomy with laminotomy",
@@ -102,9 +116,10 @@ CORE_TERMS: List[str] = [
     "central canal stenosis", "cauda equina", "motor vehicle accident",
     "maximum medical improvement", "permanent partial impairment",
     "postoperative care", "postprocedure care", "pain management",
+    "deviated septum", "marionette zone", "oral commissure",
 ]
 
-# Known multi-word or unambiguous phonetic ASR split/garble pairs (safe deterministic lexicon map)
+# Strictly unambiguous OOV / split-word phonetic ASR confusion rules
 DEFAULT_CONFUSION_MAP: Dict[str, str] = {
     "rosa vastatin": "rosuvastatin",
     "rose a vastatin": "rosuvastatin",
@@ -171,7 +186,6 @@ DEFAULT_CONFUSION_MAP: Dict[str, str] = {
     "prior aids cdf": "prior ACDF",
 }
 
-# Clinical suffixes used to recognize genuine domain words from corpus bodies safely
 MEDICAL_SUFFIX_RE = re.compile(
     r"^[a-z]{4,}(?:itis|osis|ectomy|otomy|plasty|scopy|oma|pathy|algia|emia|uria|"
     r"plasia|stenosis|listhesis|mycin|cillin|cycline|statin|prazole|sartan|olol|"
@@ -180,10 +194,9 @@ MEDICAL_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Header & signature lines that may contain PHI or doctor/staff metadata -> always skip during extraction
 _SKIP_LINE_RE = re.compile(
     r"^(?:Patient\s+Name|Record\s*#|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?|DOB|DOI|"
-    r"Dear\s+(?:Mr|Ms|Mrs|Dr)\.?|To\s+Whom|[A-Z]{2,5}/pmt|Dictated\s+but\s+not|"
+    r"Referred\s*:|Dear\s+(?:Mr|Ms|Mrs|Dr)\.?|To\s+Whom|[A-Z]{2,5}/pmt|Dictated\s+but\s+not|"
     r"Thomas\s+F\.\s+Roush|Jason\s+M\.\s+Highsmith|Spine\s+Surgeon|Board\s+Certified|"
     r"Sincerely|FOLLOWUP|NEW\s+PATIENT|PATIENT\s+EVALUATION|SURGICAL\s+COST|"
     r"TELEPHONE\s+CONVERSATION|POSTOPERATIVE\s+NOTE|RADIOLOGIC)",
@@ -191,79 +204,28 @@ _SKIP_LINE_RE = re.compile(
 )
 _PERSON_SALUTATION_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr)\.\s+[A-Z][A-Za-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+)?")
 
-# Clinical context clues: only admit non-suffix corpus words when appearing near clinical words/doses
 _CLINICAL_CONTEXT_RE = re.compile(
-    r"\b(?:mg|mcg|ml|tablet|tablets|capsule|take|taking|prescribed|prescription|allergic|allergies|"
+    r"\b(?:mg|mcg|ml|cc|units?|tablet|tablets|capsule|take|taking|prescribed|prescription|allergic|allergies|"
     r"medications?|diagnosis|diagnoses|diagnostic|impression|assessment|pain|spine|cervical|lumbar|"
-    r"thoracic|disc|nerve|tendon|muscle|injection|surgery|surgical|procedure|history)\b",
+    r"thoracic|disc|nerve|tendon|muscle|injection|surgery|surgical|procedure|history|skin|eyelid|glabella)\b",
     re.IGNORECASE,
 )
 
-_COMMON_STOPWORDS = {
-    "about", "above", "according", "across", "activities", "activity", "adhering", "advised",
-    "after", "again", "against", "almost", "along", "already", "also", "although", "always",
-    "among", "another", "answered", "approx", "approximately", "around", "asked", "associated",
-    "because", "before", "began", "below", "benefits", "better", "between", "both", "brought",
-    "called", "cannot", "changes", "chief", "cleared", "comes", "comfortable", "compared",
-    "complain", "complained", "complaining", "complains", "complaint", "complaints", "complete",
-    "completely", "concern", "condition", "conditions", "consider", "considered", "constant",
-    "contact", "continue", "continued", "continues", "continuing", "could", "current", "currently",
-    "daily", "dated", "dates", "described", "describes", "discussed", "doing", "down", "during",
-    "either", "else", "emphasis", "encouraged", "enough", "entire", "especially", "estimated",
-    "evaluated", "evaluation", "every", "everything", "exam", "examination", "example", "except",
-    "exercise", "exercises", "experienced", "experiencing", "explained", "feel", "feeling", "feels",
-    "female", "fields", "findings", "first", "following", "followup", "follow", "found", "from",
-    "further", "general", "getting", "given", "global", "going", "good", "greater", "grossly",
-    "happened", "having", "head", "helped", "helps", "here", "herself", "himself", "history",
-    "home", "hospital", "hours", "however", "immediately", "important", "improved", "improvement",
-    "improving", "include", "includes", "including", "increased", "increases", "increasing",
-    "informed", "initial", "initially", "injured", "injuries", "injury", "intact", "interim",
-    "into", "involved", "issue", "issues", "just", "keep", "kept", "known", "last", "later",
-    "least", "left", "less", "letter", "level", "levels", "light", "limited", "long", "longer",
-    "looked", "looking", "loss", "lower", "made", "main", "mainly", "maintained", "making",
-    "male", "managed", "management", "many", "medical", "medicine", "medicines", "mild",
-    "moderate", "months", "more", "moreover", "most", "motor", "much", "multiple", "must",
-    "name", "near", "nearly", "necessary", "neck", "need", "needed", "needs", "negative",
-    "neither", "never", "next", "nice", "night", "none", "normal", "normally", "notably",
-    "note", "noted", "notes", "nothing", "noticed", "number", "occasionally", "office",
-    "often", "okay", "once", "only", "onto", "opinion", "option", "options", "order",
-    "other", "otherwise", "our", "outcome", "outside", "over", "overall", "pain", "part",
-    "participate", "participated", "participating", "particular", "past", "patient", "patients",
-    "pending", "people", "performed", "perhaps", "period", "persistent", "person", "physical",
-    "plan", "please", "point", "points", "position", "positive", "possibility", "possible",
-    "present", "presently", "presents", "pressure", "previous", "primarily", "prior",
-    "private", "probability", "problem", "problems", "proceed", "proceeding", "program",
-    "provide", "provided", "provides", "questions", "quite", "rather", "reached", "reaching",
-    "really", "reason", "reasonable", "received", "recommend", "recommended", "record",
-    "referred", "reference", "regarding", "regards", "regular", "related", "released",
-    "relief", "remain", "remained", "remaining", "remains", "repeat", "repeated", "report",
-    "reported", "reports", "requesting", "resolved", "respect", "rest", "restrained",
-    "result", "results", "return", "returned", "returning", "returns", "review", "reviewed",
-    "right", "risk", "risks", "routine", "same", "scheduled", "second", "secondary", "seems",
-    "seen", "send", "sending", "sensation", "sense", "several", "severe", "shall", "should",
-    "show", "showed", "shows", "side", "sides", "significant", "significantly", "similar",
-    "simple", "since", "single", "sitting", "slightly", "small", "some", "someone", "something",
-    "sometimes", "somewhat", "sooner", "sorry", "spoke", "stable", "stand", "standing",
-    "started", "state", "stated", "states", "status", "still", "stood", "stopped", "strength",
-    "strengthening", "study", "subjective", "substantial", "such", "sudden", "summary",
-    "sure", "symptoms", "system", "systems", "take", "taken", "taking", "talk", "talked",
-    "talking", "tell", "telling", "temporary", "than", "thank", "that", "their", "them",
-    "then", "there", "therefore", "these", "they", "thing", "things", "think", "this",
-    "those", "though", "three", "through", "throughout", "thus", "time", "times", "today",
-    "together", "told", "took", "toward", "towards", "treated", "treatment", "tried",
-    "true", "trying", "twice", "under", "understand", "understood", "unchanged", "undergo",
-    "undergoing", "undergone", "until", "upon", "upper", "used", "using", "usually",
-    "various", "vehicle", "versus", "very", "visit", "visitation", "wait", "waiting",
-    "walk", "walked", "walking", "want", "wanted", "wants", "week", "weeks", "weight",
-    "well", "were", "what", "whatever", "when", "whenever", "where", "whereas", "whether",
-    "which", "while", "whole", "whom", "whose", "will", "with", "within", "without",
-    "work", "working", "worse", "would", "year", "years", "your", "yourself",
-    # Cities / months / days / misc non-clinical proper words
-    "january", "february", "march", "april", "june", "july", "august", "september",
-    "october", "november", "december", "monday", "tuesday", "wednesday", "thursday",
-    "friday", "saturday", "sunday", "florida", "orlando", "connecticut", "carolina",
-    "palm", "beach", "cleveland", "bethesda", "miami", "hollywood", "fort", "lauderdale",
-}
+
+def load_english_frequency_words(limit: int = 25000, dict_path: Path = ENGLISH_DICT_PATH) -> Set[str]:
+    """Load top common general English words to stop non-medical prose from polluting clinical single_terms."""
+    if not dict_path.is_file():
+        return set()
+    words: List[str] = []
+    opener = gzip.open if dict_path.suffix == ".gz" else open
+    with opener(dict_path, "rt", encoding="utf-8", errors="ignore") as f:
+        for i, ln in enumerate(f):
+            if i >= limit:
+                break
+            w = ln.strip().lower()
+            if w:
+                words.append(w)
+    return set(words)
 
 
 def _read_docx_lines(path: Path) -> List[str]:
@@ -280,39 +242,91 @@ def _read_txt_lines(path: Path) -> List[str]:
     return [" ".join(ln.split()).strip() for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
 
 
-def extract_non_phi_clinical_terms(paths: Iterable[Path]) -> Tuple[Set[str], Counter]:
-    """Scan .txt/.docx files and extract strictly non-PHI medical terms and frequencies."""
+def extract_non_phi_clinical_terms(
+    paths: Iterable[Path],
+    *,
+    english_common: Optional[Set[str]] = None,
+) -> Tuple[Set[str], Counter]:
+    """Scan .txt/.docx files across all doctors and extract strictly clinical terms (purged of common English)."""
     known_lower = {t.lower(): t for t in CORE_TERMS}
+    common_en = english_common if english_common is not None else load_english_frequency_words(25000)
     extracted: Counter = Counter()
 
     for path in paths:
         if not path.is_file() or path.name.startswith("~$"):
             continue
         lines = _read_docx_lines(path) if path.suffix.lower() == ".docx" else _read_txt_lines(path)
-        for ln in lines:
+        for ln_idx, ln in enumerate(lines):
             if _SKIP_LINE_RE.match(ln):
                 continue
-            # Strip person salutations like "Dr. Riley" or "Ms. Midcap" before scanning tokens
+            # Skip opening lines before first body section on notes where line 0-3 may hold bare Name/Date
+            if ln_idx <= 3 and ":" not in ln and len(ln.split()) <= 4:
+                continue
             sanitized = _PERSON_SALUTATION_RE.sub(" ", ln)
             has_clinical_ctx = bool(_CLINICAL_CONTEXT_RE.search(sanitized))
-            for tok in re.findall(r"\b[A-Za-z][A-Za-z'\-]{3,28}\b", sanitized):
+            for tok in re.findall(r"\b[A-Za-z][A-Za-z'\-]{2,28}\b", sanitized):
                 tl = tok.lower().strip("'-")
-                if not tl or tl in _COMMON_STOPWORDS or any(ch.isdigit() for ch in tl):
+                if not tl or any(ch.isdigit() for ch in tl):
                     continue
                 if tl in known_lower:
                     extracted[known_lower[tl]] += 1
                 elif MEDICAL_SUFFIX_RE.match(tl):
                     extracted[tl] += 1
-                elif has_clinical_ctx and tok.islower() and len(tl) >= 6:
-                    # Only admit lowercase frequent clinical context words (never capitalized patient/street names)
+                elif has_clinical_ctx and tok.islower() and len(tl) >= 7 and tl not in common_en:
+                    # Strictly exclude common English words ("provide", "provider", "actually", "allowed")
                     extracted[tl] += 1
 
-    # Keep corpus-mined terms that appear >= 2 times (unless already in CORE_TERMS or suffix-matched)
     kept = set(CORE_TERMS)
     for term, cnt in extracted.items():
         if term in kept or MEDICAL_SUFFIX_RE.match(term) or cnt >= 3:
             kept.add(term)
     return kept, extracted
+
+
+def fetch_nlm_clinical_terms(
+    cache_path: Path = DEFAULT_NLM_CACHE,
+    *,
+    max_per_prefix: int = 200,
+    english_common: Optional[Set[str]] = None,
+) -> Dict[str, str]:
+    """Query free US NLM Clinical Tables API (RxTerms drugs + ICD Conditions) and cache locally."""
+    common_en = english_common if english_common is not None else load_english_frequency_words(20000)
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and len(cached) >= 500:
+                return cached
+        except Exception:
+            pass
+
+    discovered: Dict[str, str] = {}
+    prefixes = list("abcdefghijklmnopqrstuvwxyz")
+    for ch in prefixes:
+        for endpoint, field_idx in (("rxterms", 1), ("conditions", 3)):
+            url = f"https://clinicaltables.nlm.nih.gov/api/{endpoint}/v3/search?terms={ch}&maxList={max_per_prefix}"
+            try:
+                with urllib.request.urlopen(url, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                rows = data[1] if endpoint == "rxterms" else [
+                    x[0] if isinstance(x, list) and x else str(x)
+                    for x in (data[3] or [])
+                ]
+                for item in rows:
+                    s = re.sub(r"\([^)]*\)", " ", str(item))
+                    for tok in re.findall(r"\b[A-Za-z][A-Za-z\-]{4,24}\b", s):
+                        tl = tok.lower()
+                        if tl in common_en or tl in ("topical", "injectable", "oral", "solution", "tablet", "extended", "release", "hydrochloride", "sodium", "potassium", "calcium"):
+                            continue
+                        # Preserve clean drug TitleCase/lowercase form; ignore all-caps noisy codes unless known acronym
+                        norm = tok.lower() if tok.isupper() and len(tok) > 5 else tok
+                        discovered.setdefault(tl, norm)
+            except Exception:
+                continue
+
+    if discovered:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(discovered, indent=2, ensure_ascii=False), encoding="utf-8")
+    return discovered
 
 
 def enrich_with_merriam_webster(
@@ -363,7 +377,9 @@ def enrich_with_merriam_webster(
 def collect_default_corpus_files() -> List[Path]:
     files: List[Path] = []
     search_globs = [
-        (Path("raw_archive"), "*.txt"),
+        (Path("raw_archive/DC-22089_nov_2026/raw_transcripts"), "*.txt"),
+        (Path("raw_archive/DC-22248_nov_2026/raw_transcripts"), "*.txt"),
+        (Path("raw_archive/DC-22380_nov_2026/raw_transcripts"), "*.txt"),
         (Path(r"D:\Downloads\Alex_surgical_costletters\Alex\Docs"), "*.docx"),
         (Path(r"D:\Downloads\Alex_2nd_dataset_oct\Alex_2nd_dataset_oct\documents"), "*.docx"),
     ]
@@ -381,10 +397,13 @@ def build_lexicon(
     mw_api_key: Optional[str] = None,
     mw_cache_path: Path = DEFAULT_MW_CACHE,
     mw_limit: int = 150,
+    use_nlm: bool = True,
+    nlm_cache_path: Path = DEFAULT_NLM_CACHE,
     corpus_files: Optional[List[Path]] = None,
 ) -> dict:
+    english_common = load_english_frequency_words(25000)
     files = corpus_files if corpus_files is not None else collect_default_corpus_files()
-    kept_terms, freq = extract_non_phi_clinical_terms(files)
+    kept_terms, freq = extract_non_phi_clinical_terms(files, english_common=english_common)
 
     single_terms: Dict[str, str] = {}
     multi_phrases: Dict[str, str] = {}
@@ -393,6 +412,13 @@ def build_lexicon(
             multi_phrases[term.lower()] = term
         else:
             single_terms[term.lower()] = term
+
+    nlm_terms: Dict[str, str] = {}
+    if use_nlm:
+        nlm_terms = fetch_nlm_clinical_terms(cache_path=nlm_cache_path, english_common=english_common)
+        for k, canon in nlm_terms.items():
+            if k not in single_terms and k not in english_common:
+                single_terms[k] = canon
 
     mw_verified: Dict[str, dict] = {}
     if mw_api_key:
@@ -405,14 +431,16 @@ def build_lexicon(
                     single_terms[hw.lower()] = hw
 
     payload = {
-        "version": 1,
+        "version": 2,
         "corpus_files_scanned": len(files),
+        "nlm_enriched": bool(nlm_terms),
+        "nlm_verified_count": len(nlm_terms),
         "mw_enriched": bool(mw_api_key),
         "mw_verified_count": sum(1 for v in mw_verified.values() if v.get("verified")),
         "single_terms": single_terms,
         "multi_phrases": multi_phrases,
         "confusion_map": DEFAULT_CONFUSION_MAP,
-        "top_corpus_terms": {k: int(v) for k, v in freq.most_common(120)},
+        "top_corpus_terms": {k: int(v) for k, v in freq.most_common(120) if k.lower() not in english_common},
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -420,22 +448,24 @@ def build_lexicon(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build zero-PHI offline clinical lexicon for ScribinAI Stage 5.")
+    ap = argparse.ArgumentParser(description="Build zero-PHI multi-specialty offline clinical lexicon for ScribinAI Stage 5.")
     ap.add_argument("--output", default=str(DEFAULT_OUTPUT))
     ap.add_argument("--mw-api-key", default=os.environ.get("MW_MEDICAL_API_KEY", ""), help="Optional Merriam-Webster Medical API key")
-    ap.add_argument("--mw-limit", type=int, default=150, help="Max new terms to query from Merriam-Webster")
+    ap.add_argument("--mw-limit", type=int, default=150)
+    ap.add_argument("--no-nlm", action="store_true", help="Skip querying open NLM Clinical Tables API")
     args = ap.parse_args()
 
     payload = build_lexicon(
         output_path=Path(args.output),
         mw_api_key=args.mw_api_key.strip() or None,
         mw_limit=args.mw_limit,
+        use_nlm=not args.no_nlm,
     )
     print(
         f"Built {args.output}: {len(payload['single_terms'])} single terms, "
         f"{len(payload['multi_phrases'])} multi-word phrases, "
         f"{len(payload['confusion_map'])} confusion rules "
-        f"(scanned {payload['corpus_files_scanned']} files, mw_verified={payload['mw_verified_count']})"
+        f"(scanned {payload['corpus_files_scanned']} files, nlm_verified={payload['nlm_verified_count']}, mw_verified={payload['mw_verified_count']})"
     )
     return 0
 

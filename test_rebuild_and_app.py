@@ -180,3 +180,34 @@ def test_clean_splitter_strips_meta_headers_and_scattered_macros():
     assert "Physical Examination:" not in kept_text
     assert "Review of Systems:" not in kept_text
     assert any(k == "foreign_script_clips" for k, _, _ in compare_runs.METRICS)
+
+    # Noisy zero-shot ASR misrecognition (e.g., diclofenac -> declifanac) still recovers genuine sentence
+    # while unspoken ROS/PE lines stay excluded.
+    noisy_raw = (
+        "Subjective: Patient reports neck pain.\n"
+        "Review of Systems:\n"
+        "Constitutional: Denies fevers, chills, sweats, or weight loss.\n"
+        "I did provide patient prescription for diclofenac 75 mg to take twice a day.\n"
+    )
+    noisy_units = rcd.split_clinical_sentences(noisy_raw)
+    noisy_asr = [
+        SimpleNamespace(word=w, start=i * 0.4, end=(i + 1) * 0.4)
+        for i, w in enumerate(
+            "subjective patient reports neck pain i did provide "
+            "declifanac 7 5 million to take twice daily".split()
+        )
+    ]
+
+    class NoisyASR:
+        def transcribe(self, *args, **kwargs):
+            return [SimpleNamespace(words=noisy_asr)], None
+
+    rcd.get_speech_timestamps = lambda *a, **kw: [{"start": 0, "end": 16000 * 8}]
+    try:
+        noisy_kept, _, _ = rcd.align_spoken_sentences(audio, noisy_units, NoisyASR(), vad_model=object(), total_dur=12.0)
+    finally:
+        rcd.get_speech_timestamps = orig_gst
+
+    noisy_text = " ".join(k["text"] for k in noisy_kept)
+    assert "diclofenac 75 mg" in noisy_text
+    assert "Denies fevers" not in noisy_text

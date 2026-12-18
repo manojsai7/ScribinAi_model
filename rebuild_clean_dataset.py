@@ -58,7 +58,7 @@ MAX_GAP_MERGE_SEC = 2.5
 MIN_DUR = 1.0
 MIN_SPEECH_RATIO = 0.20
 MIN_RMS_DBFS = -50.0
-MIN_CPS, MAX_CPS = 1.5, 28.0
+MIN_CPS, MAX_CPS = 1.5, 35.0
 
 _HEADER_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     (
@@ -236,10 +236,12 @@ def _norm_token_for_align(tok: str, asr_set: Optional[set[str]] = None) -> List[
     if m and asr_set is not None:
         mo, da, yr = int(m.group(1)), int(m.group(2)), m.group(3)
         yr_full = f"20{yr}" if len(yr) == 2 else yr
+        yr_short = str(int(yr) % 100)
+        yr_out = yr_short if (yr_short in asr_set and yr_full not in asr_set) else yr_full
         mname = _MONTH_NAMES.get(mo, "")
-        cands = [x for x in (mname, str(da), yr_full, str(mo)) if x and x in asr_set]
+        cands = [x for x in (mname, str(da), yr_full, yr_short, str(mo)) if x and x in asr_set]
         if cands:
-            return [mname or str(mo), str(da), yr_full]
+            return [mname or str(mo), str(da), yr_out]
     if clean.isdigit() and asr_set is not None and clean in asr_set:
         return [clean]
     exp = sd.expand_token_for_align(tok).split()
@@ -294,11 +296,24 @@ def split_clinical_sentences(raw_text: str) -> List[Dict[str, object]]:
     return units
 
 
+def _fuzzy_token_score(doc_w: str, asr_w: str) -> float:
+    if doc_w == asr_w:
+        return 1.0
+    if len(doc_w) < 3 or len(asr_w) < 3:
+        return 0.0
+    ratio = difflib.SequenceMatcher(None, doc_w, asr_w).ratio()
+    if ratio >= 0.68:
+        return 0.8
+    if len(doc_w) >= 6 and doc_w[:3] == asr_w[:3] and ratio >= 0.55:
+        return 0.6
+    return 0.0
+
+
 def _cluster_temporal_hits(
     hits: List[int],
     matched_doc: Dict[int, Tuple[float, float]],
     doc_flat: List[str],
-    max_gap_sec: float = 8.0,
+    max_gap_sec: float = 10.0,
 ) -> List[int]:
     """Prune stray SequenceMatcher matches far outside the main contiguous sentence timeline."""
     if len(hits) <= 1:
@@ -351,7 +366,7 @@ def align_spoken_sentences(
 
     asr_flat = [x[0] for x in asr_words]
     asr_set = set(asr_flat)
-    opening_flat = asr_flat[:45]
+    opening_flat = asr_flat[:50]
     opening_set = set(opening_flat)
 
     # Flatten units for sequence matching
@@ -369,10 +384,20 @@ def align_spoken_sentences(
         for k in range(n):
             matched_doc[i + k] = (asr_words[j + k][1], asr_words[j + k][2])
 
+    # Precompute strong monotonic anchor times per unit for local fuzzy alignment brackets
+    anchor_times: List[Optional[Tuple[float, float]]] = [None] * len(unit_spans)
+    for pos, (ui, u, s_idx, e_idx) in enumerate(unit_spans):
+        if str(u["kind"]).startswith("header_") or _STANDALONE_HEADING_RE.match(str(u["text"])):
+            continue
+        raw_hits = [k for k in range(s_idx, e_idx) if k in matched_doc]
+        cl = _cluster_temporal_hits(raw_hits, matched_doc, doc_flat)
+        if len(cl) >= 2:
+            anchor_times[pos] = (min(matched_doc[k][0] for k in cl), max(matched_doc[k][1] for k in cl))
+
     kept_units: List[dict] = []
     prev_dropped = False
 
-    for ui, u, s_idx, e_idx in unit_spans:
+    for pos, (ui, u, s_idx, e_idx) in enumerate(unit_spans):
         kind = str(u["kind"])
         unit_text = str(u["text"])
         n_tok = max(e_idx - s_idx, 1)
@@ -392,6 +417,9 @@ def align_spoken_sentences(
                 keep = val_hits >= max(2, len(val_toks) - 1) and len(hits) >= 1
             else:
                 keep = frac >= 0.50
+            eff_hits_map: Dict[int, Tuple[float, float, float]] = {
+                k: (matched_doc[k][0], matched_doc[k][1], 1.0) for k in hits
+            }
         elif _STANDALONE_HEADING_RE.match(unit_text):
             # Standalone EHR section heading (e.g. "Review of Systems:", "Physical Examination:"):
             # require 100% of non-stopword heading words tightly clustered in speech.
@@ -402,24 +430,62 @@ def align_spoken_sentences(
                 content_hits = [k for k in hits if k in set(content_idx)]
                 span_sec = (max(matched_doc[k][1] for k in hits) - min(matched_doc[k][0] for k in hits)) if hits else 999.0
                 keep = (len(content_hits) == len(content_idx)) and (span_sec <= len(content_idx) * 1.5 + 1.5)
+            eff_hits_map = {k: (matched_doc[k][0], matched_doc[k][1], 1.0) for k in hits}
         else:
-            # Body sentence: require both tight overall ratio and content-word support inside the cluster
-            content_idx = [k for k in range(s_idx, e_idx) if doc_flat[k] not in _STOPWORDS and len(doc_flat[k]) >= 2]
-            content_hits = sum(1 for k in hits if k in set(content_idx))
-            content_frac = (content_hits / len(content_idx)) if content_idx else frac
+            # Determine chronological ASR search window from surrounding anchors or this unit's hits
+            prev_end = max((anchor_times[p][1] for p in range(pos - 1, -1, -1) if anchor_times[p] is not None), default=0.0)
+            next_start = min((anchor_times[p][0] for p in range(pos + 1, len(unit_spans)) if anchor_times[p] is not None), default=total_dur)
             if hits:
-                span_sec = max(matched_doc[k][1] for k in hits) - min(matched_doc[k][0] for k in hits)
-                max_span = max(8.0, n_tok * 1.35 + 4.0)
+                h_lo = min(matched_doc[k][0] for k in hits) - 3.5
+                h_hi = max(matched_doc[k][1] for k in hits) + 3.5
+                win_lo = max(0.0, min(prev_end, h_lo) if prev_end <= h_hi else h_lo)
+                win_hi = min(total_dur, max(next_start, h_hi) if next_start >= h_lo else h_hi)
+            else:
+                win_lo, win_hi = max(0.0, prev_end - 1.5), min(total_dur, next_start + 1.5)
+
+            win_asr = [aw for aw in asr_words if aw[2] >= win_lo and aw[1] <= win_hi] if win_hi > win_lo else []
+            eff_hits_map = {k: (matched_doc[k][0], matched_doc[k][1], 1.0) for k in hits}
+            if win_asr and (len(hits) > 0 or (win_hi - win_lo <= max(22.0, n_tok * 1.5))):
+                for k in range(s_idx, e_idx):
+                    if k in eff_hits_map:
+                        continue
+                    best_s, best_t = 0.0, None
+                    dw = doc_flat[k]
+                    for aw_tok, aw_st, aw_en in win_asr:
+                        sc = _fuzzy_token_score(dw, aw_tok)
+                        if sc > best_s:
+                            best_s, best_t = sc, (aw_st, aw_en)
+                    if best_s > 0.0 and best_t is not None:
+                        eff_hits_map[k] = (best_t[0], best_t[1], best_s)
+
+            # Re-cluster all matched/fuzzy hits to guarantee tight temporal coherence
+            hit_keys = sorted(eff_hits_map)
+            if len(hit_keys) > 1:
+                tmp_md = {k: (eff_hits_map[k][0], eff_hits_map[k][1]) for k in hit_keys}
+                hit_keys = _cluster_temporal_hits(hit_keys, tmp_md, doc_flat)
+
+            eff_score = sum(eff_hits_map[k][2] for k in hit_keys) / n_tok
+            content_idx = [k for k in range(s_idx, e_idx) if doc_flat[k] not in _STOPWORDS and len(doc_flat[k]) >= 2]
+            content_set = set(content_idx)
+            eff_content_hits = sum(eff_hits_map[k][2] for k in hit_keys if k in content_set)
+            content_frac = (eff_content_hits / len(content_idx)) if content_idx else eff_score
+            min_content_ok = (sum(1 for k in hit_keys if k in content_set) >= 2) if len(content_idx) >= 2 else (len(hit_keys) >= 1)
+
+            if hit_keys:
+                span_sec = max(eff_hits_map[k][1] for k in hit_keys) - min(eff_hits_map[k][0] for k in hit_keys)
+                max_span = max(10.0, n_tok * 1.45 + 5.0)
             else:
                 span_sec, max_span = 999.0, 0.0
-            keep = (frac >= 0.50) and (content_frac >= 0.45) and (span_sec <= max_span)
+
+            keep = (eff_score >= 0.28) and (content_frac >= 0.25) and min_content_ok and (span_sec <= max_span)
+            hits = hit_keys
 
         if not keep:
             prev_dropped = True
             continue
 
-        # Compute exact start/end from clustered matched ASR words in THIS sentence only
-        times = [matched_doc[k] for k in hits]
+        # Compute exact start/end from clustered matched/fuzzy ASR words in THIS sentence only
+        times = [(eff_hits_map[k][0], eff_hits_map[k][1]) for k in hits if k in eff_hits_map]
         if not times:
             prev_dropped = True
             continue
@@ -607,15 +673,20 @@ def rebuild_doctor_dataset(
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "mostly_silence_vad"})
                 continue
 
-            # Acoustic content-word overlap check per clip
-            win_asr = [w for w, st, en in asr_words if en >= cl["start"] and st <= cl["end"]]
+            # Acoustic content-word overlap check per clip (fuzzy-aware for noisy zero-shot Whisper)
+            win_asr = [w for w, st, en in asr_words if en >= cl["start"] - 0.5 and st <= cl["end"] + 0.5]
             asr_win_set = set(win_asr)
             ch_all = {x for w in text.split() for x in _norm_token_for_align(w, asr_set=asr_win_set) if len(x) > 2}
             ch_content = {x for x in ch_all if x not in _STOPWORDS}
             ch_toks = ch_content if len(ch_content) >= 2 else ch_all
-            wa_set = {x for x in win_asr if len(x) > 2}
-            ov = len(ch_toks & wa_set) / max(len(ch_toks), 1)
-            if len(win_asr) < 2 or ov < 0.45:
+            matched_cnt = 0.0
+            for wt in ch_toks:
+                if wt in asr_win_set:
+                    matched_cnt += 1.0
+                elif any(_fuzzy_token_score(wt, aw) > 0.0 for aw in win_asr):
+                    matched_cnt += 0.8
+            ov = matched_cnt / max(len(ch_toks), 1)
+            if len(win_asr) < 2 or ov < 0.28:
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "acoustic_mismatch_or_macro"})
                 continue
 

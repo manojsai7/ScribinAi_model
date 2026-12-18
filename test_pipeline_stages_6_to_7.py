@@ -136,3 +136,120 @@ def test_validator_catches_hallucinated_values_and_laterality():
     assert "ungrounded_clinical_value" in codes
     assert "ungrounded_laterality" in codes
     assert "ungrounded_medication" in codes
+
+
+def test_dynamic_table_template_auto_match_and_roush_signature(tmp_path):
+    from pipeline.templates_registry import discover_templates
+
+    # 1. Build a brand-new arbitrary clinic .docx template containing column tables + custom fields + placeholder
+    tpl = docx.Document()
+    tpl.add_paragraph("WORKERS COMP CONSULTATION")
+    t_hdr = tpl.add_table(rows=2, cols=4)
+    t_hdr.cell(0, 0).text = "Patient Name:"
+    t_hdr.cell(0, 2).text = "Record #:"
+    t_hdr.cell(1, 0).text = "Date:"
+    t_hdr.cell(1, 2).text = "Work Status:"
+
+    t_body = tpl.add_table(rows=2, cols=2)
+    t_body.cell(0, 0).text = "Chief Complaint:"
+    t_body.cell(1, 0).text = "Diagnostic Impression:"
+
+    tpl.add_paragraph("Treatment/Plan:  {{Treatment/Plan}}")
+    tpl_path = tmp_path / "Workers_Comp_Consult.docx"
+    tpl.save(str(tpl_path))
+
+    reg = discover_templates(tmp_path)
+    assert "workers_comp_consult" in reg
+    spec = reg["workers_comp_consult"]
+    assert "work_status" in spec.sections
+    assert "chief_complaint" in spec.sections
+
+    transcript = (
+        "Patient Name is Atanel Beaubrun, Medicare 237836. "
+        "Chief Complaint: Persistent neck pain at C3-C4. "
+        "Work Status: Modified duty with no lifting over 10 pounds. "
+        "Diagnostic Impression: Cervical disc disruption C3-4. "
+        "Treatment/Plan: Recommend cervical epidural steroid injection."
+    )
+    doc = structure_clinical_transcript(
+        transcript,
+        "workers_comp_consult",
+        patient_meta={"visit_date": "11/25/2026"},
+        use_bedrock=False,
+        templates_dir=tmp_path,
+    )
+    assert doc.header["patient_name"] == "Atanel Beaubrun"
+    assert doc.header["record_number"] == "237836"
+    assert "Atanel Beaubrun" not in str(doc.sections.get("chief_complaint", ""))
+    val = validate_structured_document(doc, transcript, templates_dir=tmp_path)
+    assert val["status"] == "PASS", val
+
+    out_bytes = render_docx_bytes(doc, doctor_id="DC-22089_clean_v2", templates_dir=tmp_path)
+    out_doc = docx.Document(io.BytesIO(out_bytes))
+    assert out_doc.tables[0].cell(0, 1).text == "Atanel Beaubrun"
+    assert out_doc.tables[0].cell(0, 3).text == "237836"
+    assert "Modified duty" in out_doc.tables[0].cell(1, 3).text
+    assert "C3-C4" in out_doc.tables[1].cell(0, 1).text
+    assert "Cervical disc disruption" in out_doc.tables[1].cell(1, 1).text
+    assert "epidural steroid injection" in "\n".join(p.text for p in out_doc.paragraphs)
+
+    # 2. Auto-match picks Columna New Patient Evaluation for DC-22089_clean_v2 + stamps Roush signature
+    auto_doc = structure_clinical_transcript(
+        "Patient Name is Atanel Bobrun, Medicare 237836. Chief Complaint: Neck pain. "
+        "History of Present Illness: 45-year-old male after prior ACDF. "
+        "Family History is noncontributory. Social History: Nonsmoker. "
+        "Physical Examination: Trachea is midline. Diagnostic Impression: C3-4 disc disruption.",
+        "auto",
+        doctor_id="DC-22089_clean_v2",
+        use_bedrock=False,
+        templates_dir=TEMPLATES_DIR,
+    )
+    assert auto_doc.template_id == "columna_new_patient"
+    rendered_roush = render_txt(auto_doc, doctor_id="DC-22089_clean_v2", templates_dir=TEMPLATES_DIR)
+    assert "Thomas F. Roush, M.D." in rendered_roush
+    assert "TFR/pmt" in rendered_roush
+    assert "Jason M. Highsmith" not in rendered_roush
+
+
+def test_tel_template_smarttag_date_removed_and_bedrock_self_repair(monkeypatch):
+    import zipfile
+    import pipeline.structurer as st_mod
+
+    # Verify scrubbed header1.xml on Connecticut Telephone Note has zero stale 08/26/2025
+    with zipfile.ZipFile(TEMPLATES_DIR / "CONNECTICUT FOLLOWUP TELEPHONE NOTE.docx") as z:
+        assert "08/26/2025" not in z.read("word/header1.xml").decode("utf-8", "ignore")
+
+    # Mock Bedrock dropping HPI on attempt 1, then placing all sentences cleanly on repair attempt 2
+    calls = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        calls.append(usr_p)
+        if len(calls) == 1:
+            return {
+                "header_fields": {"visit_date": "11/25/2026"},
+                "sections": {"subjective": "Patient returns for cervical followup."},
+                "ros_overrides": {},
+                "ros_keep_defaults": False,
+                "provenance": {"subjective": "DICTATED"},
+            }, {"input_tokens": 200, "output_tokens": 80, "latency_sec": 0.4, "estimated_cost_usd": 0.0006, "stop_reason": "tool_use"}
+        return {
+            "header_fields": {"visit_date": "11/25/2026"},
+            "sections": {
+                "subjective": "Patient returns for cervical followup.",
+                "medications": "Takes Cymbalta 60 mg daily.",
+                "treatment_plan": "Proceed with bilateral C7-T3 radiofrequency ablation.",
+            },
+            "ros_overrides": {},
+            "ros_keep_defaults": False,
+            "provenance": {"subjective": "DICTATED", "medications": "DICTATED", "treatment_plan": "DICTATED"},
+        }, {"input_tokens": 240, "output_tokens": 110, "latency_sec": 0.5, "estimated_cost_usd": 0.0008, "stop_reason": "tool_use"}
+
+    monkeypatch.setattr(st_mod, "_invoke_bedrock", fake_invoke)
+    transcript = "Subjective: Patient returns for cervical followup. Medications: Takes Cymbalta 60 mg daily. Treatment/Plan: Proceed with bilateral C7-T3 radiofrequency ablation."
+    doc = structure_clinical_transcript(transcript, "connecticut_followup_tel", apply_template_defaults=False, use_bedrock=True)
+    assert len(calls) == 2
+    assert doc.usage.get("repair_pass") is True
+    assert doc.header["visit_date"] == "11/25/2026"
+    val = validate_structured_document(doc, transcript)
+    assert val["status"] == "PASS", val
+    assert val["sentence_coverage_pct"] == 100.0

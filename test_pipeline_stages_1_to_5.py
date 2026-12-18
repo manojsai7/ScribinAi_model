@@ -122,3 +122,24 @@ def test_stage5_lexicon_repairs_and_safety_guards():
     assert "5-/5 on left shoulder flexion at C1-C2-C3." in res["clean_text"]
     assert "Thanks for watching" not in res["clean_text"]
     assert any(a["reason"] == "whisper_ghost_inline" for a in res["audit_log"])
+
+
+def test_repetition_and_word_loops_and_strict_oov_guards():
+    import infer
+
+    assert infer.DEFAULT_BEAM_SIZE >= 5
+
+    # Whisper 'X, X and X and X' repetition collapses cleanly
+    looped, _, l_audit = filter_segment("Limited range due to pain, pain and pain and pain.")
+    assert looped.count("pain") == 1
+    assert any(a.reason == "repetition_loop_collapsed" for a in l_audit)
+
+    # Strictly OOV clinical slips fix cleanly while valid English ('painting') stays untouched
+    txt = "Patient reports neck painting. Medications include Duoxetine and Meclosine. History of prior AIDS, CdF and CT milogram."
+    fixed, lex_audit = apply_lexicon_correction(txt)
+    assert "neck painting" in fixed  # never blindly rewrite valid English word 'painting'
+    assert "Duloxetine" in fixed
+    assert "Meclizine" in fixed
+    assert "prior ACDF" in fixed
+    assert "myelogram" in fixed
+    assert len(lex_audit) >= 3

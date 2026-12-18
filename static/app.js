@@ -18,6 +18,7 @@
   const runLabel = document.getElementById("run-label");
 
   const templateSelect = document.getElementById("template-select");
+  const templateFileInput = document.getElementById("template-file-input");
   const bedrockSelect = document.getElementById("bedrock-select");
   const metaName = document.getElementById("meta-name");
   const metaRecord = document.getElementById("meta-record");
@@ -108,13 +109,22 @@
       }
 
       if (Array.isArray(data.templates) && data.templates.length > 0) {
+        const prevTpl = templateSelect.value;
         templateSelect.innerHTML = "";
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "auto";
+        autoOpt.textContent = "Auto-Match Best Template (Recommended)";
+        templateSelect.appendChild(autoOpt);
         for (const tpl of data.templates) {
           if (!tpl.available) continue;
           const opt = document.createElement("option");
           opt.value = tpl.template_id;
-          opt.textContent = tpl.display_name;
+          const secTag = tpl.dynamic ? ` [${(tpl.sections || []).length} fields]` : "";
+          opt.textContent = `${tpl.display_name}${secTag}`;
           templateSelect.appendChild(opt);
+        }
+        if (prevTpl && Array.from(templateSelect.options).some((o) => o.value === prevTpl)) {
+          templateSelect.value = prevTpl;
         }
       }
 
@@ -230,6 +240,25 @@
     dropZone.classList.remove("dragover");
     if (e.dataTransfer.files.length > 0) setAudioSelection(e.dataTransfer.files[0], e.dataTransfer.files[0].name);
   });
+
+  if (templateFileInput) {
+    templateFileInput.addEventListener("change", async () => {
+      if (templateFileInput.files.length === 0) return;
+      const form = new FormData();
+      form.append("file", templateFileInput.files[0]);
+      try {
+        const res = await fetch("/api/templates/upload", { method: "POST", body: form });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Template upload failed");
+        await refreshHealth();
+        if (data.template_id) templateSelect.value = data.template_id;
+        errBanner.classList.add("hidden");
+      } catch (err) {
+        errBanner.textContent = err.message;
+        errBanner.classList.remove("hidden");
+      }
+    });
+  }
 
   priorFileInput.addEventListener("change", async () => {
     if (priorFileInput.files.length === 0) return;

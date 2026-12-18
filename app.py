@@ -25,7 +25,14 @@ from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
-from pipeline.templates_registry import TEMPLATES_DIR, list_templates
+from pipeline.templates_registry import (
+    TEMPLATES_DIR,
+    _cached_introspect,
+    _slugify_key,
+    discover_templates,
+    list_templates,
+    scrub_docx_template_bytes,
+)
 from pipeline.validator import validate_structured_document
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -148,6 +155,35 @@ async def transcribe_endpoint(
                 pass
 
 
+@app.post("/api/templates/upload")
+async def upload_template(file: UploadFile = File(...)):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix != ".docx":
+        raise HTTPException(status_code=400, detail="Custom templates must be uploaded as .docx files.")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded template file is empty.")
+
+    TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9 ._\-]", "_", Path(file.filename or "custom_template.docx").name)
+    cleaned_bytes, scrub_notes = scrub_docx_template_bytes(data)
+    target = TEMPLATES_DIR / safe_name
+    target.write_bytes(cleaned_bytes)
+    _cached_introspect.cache_clear()
+
+    reg = discover_templates(TEMPLATES_DIR)
+    target_id = _slugify_key(target.stem)
+    matched = next((s for s in reg.values() if s.filename.lower() == safe_name.lower()), reg.get(target_id))
+    return {
+        "status": "uploaded",
+        "template_id": matched.template_id if matched else target_id,
+        "display_name": matched.display_name if matched else target.stem,
+        "sections": matched.sections if matched else [],
+        "scrub_notes": scrub_notes,
+        "templates": list_templates(TEMPLATES_DIR),
+    }
+
+
 @app.post("/api/prior-docs/upload")
 async def upload_prior_doc(
     file: UploadFile = File(...),
@@ -206,10 +242,12 @@ def generate_document(req: GenerateDocumentRequest):
             bedrock_model_id=req.bedrock_model_id,
             use_bedrock=(req.use_bedrock and req.bedrock_model_id != "offline_fallback"),
             profile_name=os.environ.get("AWS_PROFILE") or None,
+            doctor_id=req.doctor_id,
+            templates_dir=TEMPLATES_DIR,
         )
-        validation = validate_structured_document(structured, req.transcript)
+        validation = validate_structured_document(structured, req.transcript, templates_dir=TEMPLATES_DIR)
         docx_bytes = render_docx_bytes(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
-        txt_str = render_txt(structured, doctor_id=req.doctor_id)
+        txt_str = render_txt(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:

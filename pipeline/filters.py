@@ -42,9 +42,9 @@ _GHOST_INLINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Matches 1-6 word loops repeated >= 3 times consecutively (ignoring spacing/commas)
+# Matches 1-6 word loops repeated >= 3 times consecutively (with optional commas or "and")
 _LOOP_RE = re.compile(
-    r"\b([A-Za-z0-9'/\-]+(?:\s+[A-Za-z0-9'/\-]+){0,5})(?:[,\s]+\1){2,}\b",
+    r"\b([A-Za-z0-9'/\-]+(?:\s+[A-Za-z0-9'/\-]+){0,5})(?:[,\s]+(?:and\s+)?\1){2,}\b",
     re.IGNORECASE,
 )
 

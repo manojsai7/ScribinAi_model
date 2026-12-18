@@ -1,10 +1,11 @@
 """
-pipeline/docx_renderer.py: Stage 7B template-faithful .docx & .txt generator.
+pipeline/docx_renderer.py: Stage 7B universal template-faithful .docx & .txt generator.
 
-Clones the scrubbed .docx template from templates/, preserves margins, letterhead, Page fields,
-and bold section labels, populates body + page-2+ running headers, updates ROS overrides, inserts
-Imaging dynamically before Diagnostic Assessment/Impression if dictated, formats Surgical Cost
-Letters, and binds the selected doctor's signature block.
+Clones ANY .docx template from templates/ (both curated clinic forms and newly uploaded/custom
+clinic templates), preserves margins, letterhead, Page fields, fonts, and bold section labels,
+safely unwraps Word <w:smartTag> date traps, populates body paragraphs + Word table column fields
++ page-2+ running headers, updates ROS overrides, inserts Imaging dynamically before Diagnostic
+Assessment/Impression if dictated, formats Surgical Cost Letters, and binds doctor signatures.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import io
 import re
 from copy import deepcopy
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import docx
 from docx.oxml import OxmlElement
@@ -21,26 +22,52 @@ from pipeline.structurer import StructuredDocument
 from pipeline.templates_registry import (
     TEMPLATES_DIR,
     DoctorSignature,
+    TemplateFieldSlot,
     TemplateSpec,
+    canonical_header_key,
+    canonical_section_key,
+    cell_full_text,
     get_doctor_signature,
     get_template,
+    para_full_text,
 )
 
 
+def _strip_inline_xml_wrappers(para) -> None:
+    """Remove <w:smartTag> / <w:customXml> child wrappers from a paragraph before rewriting text."""
+    p_el = para._p
+    for child in list(p_el):
+        if child.tag.endswith("}smartTag") or child.tag.endswith("}customXml"):
+            p_el.remove(child)
+
+
+def _capture_first_font(para) -> Tuple[Optional[str], Optional[object]]:
+    if para.runs:
+        f0 = para.runs[0].font
+        return f0.name, f0.size
+    return None, None
+
+
 def _set_label_value_para(para, label: str, value: str, *, sep: str = "  ") -> None:
-    """Write '<bold label><value>' cleanly while preserving paragraph font style."""
+    """Write '<bold label><sep><value>' cleanly while stripping stale smartTags and preserving style."""
+    font_name, font_size = _capture_first_font(para)
+    _strip_inline_xml_wrappers(para)
+
     if not para.runs:
         r_lbl = para.add_run(label)
         r_lbl.bold = True
+        if font_name:
+            r_lbl.font.name = font_name
+        if font_size:
+            r_lbl.font.size = font_size
         if value:
             r_val = para.add_run(f"{sep}{value}")
             r_val.bold = False
+            if font_name:
+                r_val.font.name = font_name
+            if font_size:
+                r_val.font.size = font_size
         return
-
-    # Capture font settings from run 0
-    f0 = para.runs[0].font
-    font_name = f0.name
-    font_size = f0.size
 
     para.runs[0].text = label
     para.runs[0].bold = True
@@ -63,10 +90,56 @@ def _set_label_value_para(para, label: str, value: str, *, sep: str = "  ") -> N
         para.runs[1].text = sep
 
 
+def _set_plain_para_text(para, value: str) -> None:
+    """Replace paragraph text cleanly while preserving run-0 font metadata."""
+    font_name, font_size = _capture_first_font(para)
+    _strip_inline_xml_wrappers(para)
+    if not para.runs:
+        r = para.add_run(value)
+        if font_name:
+            r.font.name = font_name
+        if font_size:
+            r.font.size = font_size
+        return
+    para.runs[0].text = value
+    for r in para.runs[1:]:
+        r.text = ""
+
+
+def _set_cell_value(cell, label: str, value: str, *, is_list: bool = False, items: Optional[List[str]] = None) -> None:
+    """Populate a Word table cell cleanly (inline 'Label:  value' OR value-only adjacent column)."""
+    cur = cell_full_text(cell).strip()
+    lbl_clean = label.rstrip(":").strip()
+    has_inline_label = bool(re.match(rf"^{re.escape(lbl_clean)}\s*:", cur, re.IGNORECASE))
+
+    first_p = cell.paragraphs[0]
+    for extra_p in list(cell.paragraphs[1:]):
+        _remove_para(extra_p)
+
+    if is_list and items:
+        if has_inline_label:
+            _set_label_value_para(first_p, f"{lbl_clean}:", "")
+            for it in items:
+                np = cell.add_paragraph(it)
+                if np.runs:
+                    np.runs[0].bold = False
+        else:
+            _set_plain_para_text(first_p, items[0])
+            for it in items[1:]:
+                np = cell.add_paragraph(it)
+                if np.runs:
+                    np.runs[0].bold = False
+        return
+
+    if has_inline_label:
+        _set_label_value_para(first_p, f"{lbl_clean}:", value)
+    else:
+        _set_plain_para_text(first_p, value)
+
+
 def _insert_para_before(anchor_para, label: Optional[str], value: str, *, bold_label: bool = True):
     """Insert a new paragraph directly before anchor_para using XML element copy."""
     new_p = OxmlElement("w:p")
-    # Preserve paragraph spacing properties if anchor has them
     pPr = anchor_para._p.pPr
     if pPr is not None:
         new_p.append(deepcopy(pPr))
@@ -89,76 +162,221 @@ def _remove_para(para) -> None:
         el.getparent().remove(el)
 
 
-def _populate_headers(doc: docx.Document, header: Dict[str, str]) -> None:
-    """Populate body header fields AND page-2+ running headers while preserving letterhead & PAGE fields."""
-    hdr_values = {
-        "Patient Name:": header.get("patient_name", ""),
-        "Record #:": header.get("record_number", ""),
-        "Date:": header.get("visit_date", ""),
-        "Date of Birth:": header.get("dob", ""),
-        "Date of Injury:": header.get("doi", ""),
+def _build_header_label_map(spec: TemplateSpec, header: Dict[str, str]) -> Dict[str, str]:
+    """Map canonical & raw header labels ('Patient Name:', 'MRN:', 'Claim #:', ...) -> value."""
+    out: Dict[str, str] = {}
+    defaults = {
+        "patient_name": "Patient Name:",
+        "record_number": "Record #:",
+        "visit_date": "Date:",
+        "dob": "Date of Birth:",
+        "doi": "Date of Injury:",
     }
-    for sec in doc.sections:
-        for hdr_obj in (sec.header, sec.even_page_header):
-            for hp in hdr_obj.paragraphs:
-                t = hp.text.strip()
-                for lbl, val in hdr_values.items():
-                    if t.startswith(lbl):
-                        _set_label_value_para(hp, lbl, val)
-                        break
+    combined_fields = {**defaults, **(spec.header_fields or {})}
+    for key, lbl in combined_fields.items():
+        val = str(header.get(key, "") or "").strip()
+        out[lbl] = val
+    for k, v in header.items():
+        if k not in combined_fields:
+            lbl = k.replace("_", " ").title() + ":"
+            out[lbl] = str(v or "").strip()
+    return out
 
-    for bp in doc.paragraphs[:12]:
-        t = bp.text.strip()
-        for lbl, val in hdr_values.items():
-            if t.startswith(lbl):
-                _set_label_value_para(bp, lbl, val)
-                break
+
+def _replace_placeholders_in_para(para, mapping: Dict[str, str]) -> bool:
+    txt = para_full_text(para)
+    if "{{" not in txt and "[[" not in txt:
+        return False
+    changed = False
+
+    def _sub(m: re.Match[str]) -> str:
+        nonlocal changed
+        raw_name = (m.group(1) or m.group(2) or "").strip()
+        hk = canonical_header_key(raw_name)
+        sk = canonical_section_key(raw_name)
+        if hk in mapping:
+            changed = True
+            return mapping[hk]
+        if sk in mapping:
+            changed = True
+            return mapping[sk]
+        return m.group(0)
+
+    new_txt = re.sub(r"\{\{([^{}]+)\}\}|\[\[([^\[\]]+)\]\]", _sub, txt)
+    if changed:
+        _set_plain_para_text(para, new_txt)
+    return changed
+
+
+def _match_header_label(txt: str, label_map: Dict[str, str]) -> Optional[Tuple[str, str]]:
+    """Match 'Label:' prefix either from exact template header_fields OR canonical alias."""
+    m = re.match(r"^([A-Za-z0-9 #/]+?:)\s*(.*)$", txt.strip())
+    if not m:
+        return None
+    raw_lbl = m.group(1).strip()
+    for lbl, val in label_map.items():
+        if raw_lbl.lower() == lbl.lower() or canonical_header_key(raw_lbl) == canonical_header_key(lbl):
+            return raw_lbl, val
+    return None
+
+
+def _populate_headers(doc: docx.Document, spec: TemplateSpec, header: Dict[str, str]) -> None:
+    """Populate body header fields, table header cells, and running headers while preserving letterhead."""
+    label_map = _build_header_label_map(spec, header)
+    header_vals_by_key = {k: str(v or "").strip() for k, v in header.items()}
+
+    def _process_para(p) -> None:
+        t = para_full_text(p).strip()
+        if not t:
+            return
+        _replace_placeholders_in_para(p, header_vals_by_key)
+        t = para_full_text(p).strip()
+        hit = _match_header_label(t, label_map)
+        if hit is not None:
+            raw_lbl, val = hit
+            _set_label_value_para(p, raw_lbl, val)
+
+    for sec in doc.sections:
+        for hdr_obj in (sec.first_page_header, sec.header, sec.even_page_header):
+            for hp in hdr_obj.paragraphs:
+                _process_para(hp)
+            for tbl in hdr_obj.tables:
+                for row in tbl.rows:
+                    for cell in row.cells:
+                        for cp in cell.paragraphs:
+                            _process_para(cp)
+
+    for bp in doc.paragraphs[:15]:
+        _process_para(bp)
+
+    # Also populate header key-value pairs inside leading Word tables
+    for tbl in doc.tables[:2]:
+        for row in tbl.rows:
+            seen_tc = set()
+            cells = []
+            for cell in row.cells:
+                if id(cell._tc) not in seen_tc:
+                    seen_tc.add(id(cell._tc))
+                    cells.append(cell)
+            for j, cell in enumerate(cells):
+                for cp in cell.paragraphs:
+                    _replace_placeholders_in_para(cp, header_vals_by_key)
+                ct = cell_full_text(cell).strip()
+                hit = _match_header_label(ct, label_map)
+                if hit is not None:
+                    raw_lbl, val = hit
+                    # If adjacent right cell looks like a blank/placeholder column cell, fill it
+                    if j + 1 < len(cells):
+                        nxt_txt = cell_full_text(cells[j + 1]).strip()
+                        if not nxt_txt or re.fullmatch(r"[_\-\s./]+", nxt_txt) or "{{" in nxt_txt or "[[" in nxt_txt:
+                            _set_cell_value(cells[j + 1], raw_lbl, val)
+                            continue
+                    _set_cell_value(cell, raw_lbl, val)
 
 
 def _update_signature_block(doc: docx.Document, sig: DoctorSignature) -> None:
     """Update doctor name, credential, initials, and proofread footer lines in-place."""
     for p in doc.paragraphs[-12:]:
-        t = p.text.strip()
+        t = para_full_text(p).strip()
         if re.match(r"^(?:Thomas\s+F\.\s+Roush|Jason\s+M\.\s+Highsmith)", t, re.I):
-            p.text = sig.name_line
+            _set_plain_para_text(p, sig.name_line)
         elif re.match(r"^(?:Spine\s+Surgeon|Board\s+Certified\s+in\s+Neurological\s+Surgery)", t, re.I):
-            p.text = sig.credential_line
+            _set_plain_para_text(p, sig.credential_line)
         elif re.match(r"^(?:[A-Z]{2,5})?/pmt$", t, re.I):
-            p.text = sig.dictation_initials
+            _set_plain_para_text(p, sig.dictation_initials)
         elif re.match(r"^Dictated\s+but\s+not\s+proof\s*read\.?$", t, re.I):
-            p.text = sig.proofread_line
+            _set_plain_para_text(p, sig.proofread_line)
 
 
 def _render_clinical_note(doc: docx.Document, spec: TemplateSpec, structured: StructuredDocument) -> None:
     secs = structured.sections
     ros_map = structured.ros
+    slots = list(spec.field_slots)
+    slot_by_key = {s.key: s for s in slots}
 
-    # Map paragraph prefixes in template to section keys
-    label_targets: List[Tuple[re.Pattern[str], str, str]] = [
-        (re.compile(r"^Chief\s+Complaint\s*:", re.I), "Chief Complaint:", "chief_complaint"),
-        (re.compile(r"^History\s+of\s+Present\s+Illness\s*:", re.I), "History of Present Illness:", "hpi"),
-        (re.compile(r"^Subjective\s*:", re.I), "Subjective:", "subjective"),
-        (re.compile(r"^Family\s+History\s*:", re.I), "Family History:", "family_history"),
-        (re.compile(r"^Social\s+History\s*:", re.I), "Social History:", "social_history"),
-        (re.compile(r"^Past\s+Medical\s+History\s*:", re.I), "Past Medical History:", "pmh"),
-        (re.compile(r"^Past\s+Surgical\s+History\s*:", re.I), "Past Surgical History:", "psh"),
-        (re.compile(r"^Medications\s*:", re.I), "Medications:", "medications"),
-        (re.compile(r"^Allergies\s*:", re.I), "Allergies:", "allergies"),
-        (re.compile(r"^Physical\s+Examination\s*:", re.I), "Physical Examination:", "physical_exam"),
-        (re.compile(r"^Treatment/Plan\s*:", re.I), "Treatment/Plan:", "treatment_plan"),
+    flat_sec_map: Dict[str, str] = {}
+    for sk, sv in secs.items():
+        if isinstance(sv, list):
+            flat_sec_map[sk] = "\n".join(str(x) for x in sv if str(x).strip())
+        else:
+            flat_sec_map[sk] = str(sv or "").strip()
+
+    # Build dynamic label regex -> (display_label, section_key, slot) across ALL template slots
+    built_targets: List[Tuple[re.Pattern[str], str, str, Optional[TemplateFieldSlot]]] = [
+        (re.compile(r"^Chief\s+Complaint\s*:", re.I), "Chief Complaint:", "chief_complaint", slot_by_key.get("chief_complaint")),
+        (re.compile(r"^History\s+of\s+Present\s+Illness\s*:", re.I), "History of Present Illness:", "hpi", slot_by_key.get("hpi")),
+        (re.compile(r"^Subjective\s*:", re.I), "Subjective:", "subjective", slot_by_key.get("subjective")),
+        (re.compile(r"^Family\s+History\s*:", re.I), "Family History:", "family_history", slot_by_key.get("family_history")),
+        (re.compile(r"^Social\s+History\s*:", re.I), "Social History:", "social_history", slot_by_key.get("social_history")),
+        (re.compile(r"^Past\s+Medical\s+History\s*:", re.I), "Past Medical History:", "pmh", slot_by_key.get("pmh")),
+        (re.compile(r"^Past\s+Surgical\s+History\s*:", re.I), "Past Surgical History:", "psh", slot_by_key.get("psh")),
+        (re.compile(r"^Medications?\s*:", re.I), "Medications:", "medications", slot_by_key.get("medications")),
+        (re.compile(r"^Allergies\s*:", re.I), "Allergies:", "allergies", slot_by_key.get("allergies")),
+        (re.compile(r"^Physical\s+Examinations?\s*:", re.I), "Physical Examination:", "physical_exam", slot_by_key.get("physical_exam")),
+        (re.compile(r"^(?:Imaging|Radiology(?:\s+Data|\s+Review)?)\s*:", re.I), "Imaging:", "imaging", slot_by_key.get("imaging")),
+        (re.compile(r"^Treatment\s*/?\s*Plan\s*:", re.I), "Treatment/Plan:", "treatment_plan", slot_by_key.get("treatment_plan")),
     ]
+    known_keys = {t[2] for t in built_targets}
+    for sl in slots:
+        if sl.key in known_keys or sl.key == "diagnostic_assessment":
+            continue
+        lbl_core = sl.label.rstrip(":").strip()
+        if lbl_core:
+            built_targets.append((
+                re.compile(rf"^{re.escape(lbl_core)}\s*:?$", re.I),
+                f"{lbl_core}:",
+                sl.key,
+                sl,
+            ))
+            built_targets.append((
+                re.compile(rf"^{re.escape(lbl_core)}\s*:\s*", re.I),
+                f"{lbl_core}:",
+                sl.key,
+                sl,
+            ))
 
     ros_keys_lower = {k.lower(): k for k in spec.ros_defaults.keys()}
     assess_para = None
     ros_heading_para = None
     ros_to_remove: List[object] = []
+    rendered_imaging_in_slot = False
+    rendered_assess_in_table = False
 
+    # 1. Populate Word Table column/cell slots dynamically
+    for sl in slots:
+        if sl.slot_type == "table_cell" and sl.table_index is not None and sl.row_index is not None and sl.col_index is not None:
+            if sl.table_index < len(doc.tables):
+                tbl = doc.tables[sl.table_index]
+                if sl.row_index < len(tbl.rows) and sl.col_index < len(tbl.rows[sl.row_index].cells):
+                    cell = tbl.rows[sl.row_index].cells[sl.col_index]
+                    if sl.is_list:
+                        items = secs.get(sl.key) or []
+                        if not isinstance(items, list):
+                            items = [ln.strip() for ln in str(items).splitlines() if ln.strip()]
+                        _set_cell_value(cell, sl.label, "", is_list=True, items=items)
+                        if sl.key == "diagnostic_assessment":
+                            rendered_assess_in_table = True
+                    else:
+                        val = flat_sec_map.get(sl.key, "")
+                        _set_cell_value(cell, sl.label, val)
+                        if sl.key == "imaging" and val:
+                            rendered_imaging_in_slot = True
+
+    # Also update {{placeholder}} markers inside any table cell
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                for cp in cell.paragraphs:
+                    _replace_placeholders_in_para(cp, flat_sec_map)
+
+    # 2. Populate Paragraphs in body
     for p in list(doc.paragraphs):
-        t = p.text.strip()
+        _replace_placeholders_in_para(p, flat_sec_map)
+        t = para_full_text(p).strip()
         if not t:
             continue
 
-        # 1. ROS heading & subsystems
+        # ROS heading & subsystems
         if re.match(r"^Review\s+of\s+Systems\s*:", t, re.I):
             ros_heading_para = p
             continue
@@ -175,20 +393,28 @@ def _render_clinical_note(doc: docx.Document, spec: TemplateSpec, structured: St
         if matched_ros:
             continue
 
-        # 2. Diagnostic Assessment / Impression heading
-        if re.match(r"^Diagnostic\s+(?:Assessment|Impression)\s*:", t, re.I):
+        # Diagnostic Assessment / Impression heading
+        if re.match(r"^Diagnostic\s+(?:Assessment|Impression)\s*:?$", t, re.I) or re.match(r"^Diagnostic\s+(?:Assessment|Impression)\s*:", t, re.I):
             assess_para = p
             _set_label_value_para(p, f"{spec.assessment_heading}:", "")
             continue
 
-        # 3. Standard single-paragraph sections
-        for rx, lbl, sk in label_targets:
+        # Standard or dynamically discovered section paragraphs
+        for rx, lbl, sk, sl in built_targets:
             if rx.match(t):
-                val = str(secs.get(sk, "") or "").strip()
-                if sk == "physical_exam" and not val and structured.provenance.get(sk) == "NOT_DICTATED":
-                    _set_label_value_para(p, lbl, "")
+                if sl is not None and sl.is_list:
+                    items = secs.get(sk) or []
+                    if not isinstance(items, list):
+                        items = [ln.strip() for ln in str(items).splitlines() if ln.strip()]
+                    _set_label_value_para(p, lbl, "  ".join(items))
                 else:
-                    _set_label_value_para(p, lbl, val)
+                    val = flat_sec_map.get(sk, "")
+                    if sk == "physical_exam" and not val and structured.provenance.get(sk) == "NOT_DICTATED":
+                        _set_label_value_para(p, lbl, "")
+                    else:
+                        _set_label_value_para(p, lbl, val)
+                    if sk == "imaging":
+                        rendered_imaging_in_slot = True
                 break
 
     for rp in ros_to_remove:
@@ -196,21 +422,20 @@ def _render_clinical_note(doc: docx.Document, spec: TemplateSpec, structured: St
     if ros_heading_para is not None and not ros_map:
         _remove_para(ros_heading_para)
 
-    # Insert Imaging dynamically right before Diagnostic Assessment/Impression if dictated
-    imaging_txt = str(secs.get("imaging", "") or "").strip()
-    if imaging_txt and assess_para is not None:
+    # Insert Imaging dynamically right before Diagnostic Assessment/Impression if dictated & no fixed slot existed
+    imaging_txt = flat_sec_map.get("imaging", "")
+    if imaging_txt and not rendered_imaging_in_slot and assess_para is not None:
         _insert_para_before(assess_para, "Imaging:", imaging_txt, bold_label=True)
 
     # Populate Diagnostic Assessment / Impression lines right after the heading
     diag_items: List[str] = secs.get("diagnostic_assessment") or []
-    if assess_para is not None and diag_items:
-        # Find next non-empty paragraph after assess_para (typically Treatment/Plan:) as insertion anchor
+    if assess_para is not None and diag_items and not rendered_assess_in_table:
         paras = list(doc.paragraphs)
         idx = next((i for i, pp in enumerate(paras) if pp._p is assess_para._p), None)
         anchor = None
         if idx is not None:
             for cand in paras[idx + 1:]:
-                if cand.text.strip():
+                if para_full_text(cand).strip():
                     anchor = cand
                     break
         if anchor is not None:
@@ -227,11 +452,11 @@ def _render_cost_letter(doc: docx.Document, structured: StructuredDocument) -> N
     closing = str(secs.get("closing_line") or "If you have any other questions, please feel free to contact my office.").strip()
 
     paras = list(doc.paragraphs)
-    sal_para = next((p for p in paras if p.text.strip().lower().startswith("to whom")), None)
-    sig_anchor = next((p for p in paras if re.match(r"^(?:Thomas\s+F\.\s+Roush|Jason\s+M\.\s+Highsmith)", p.text.strip(), re.I)), None)
+    sal_para = next((p for p in paras if para_full_text(p).strip().lower().startswith("to whom")), None)
+    sig_anchor = next((p for p in paras if re.match(r"^(?:Thomas\s+F\.\s+Roush|Jason\s+M\.\s+Highsmith)", para_full_text(p).strip(), re.I)), None)
 
     if sal_para is not None:
-        sal_para.text = salutation
+        _set_plain_para_text(sal_para, salutation)
     anchor = sig_anchor or (paras[-1] if paras else None)
     if anchor is not None:
         if intro:
@@ -244,19 +469,29 @@ def _render_cost_letter(doc: docx.Document, structured: StructuredDocument) -> N
             _insert_para_before(anchor, None, closing, bold_label=False)
 
 
-def render_txt(structured: StructuredDocument, doctor_id: str) -> str:
-    """Render clean plain-text representation matching the generated .docx."""
-    spec = get_template(structured.template_id)
-    sig = get_doctor_signature(doctor_id, structured.template_id)
+def render_txt(
+    structured: StructuredDocument,
+    doctor_id: str,
+    *,
+    templates_dir: Path = TEMPLATES_DIR,
+) -> str:
+    """Render clean plain-text representation matching ANY curated or dynamic template."""
+    spec = get_template(structured.template_id, templates_dir=templates_dir)
+    sig = get_doctor_signature(doctor_id, structured.template_id, templates_dir=templates_dir)
     h = structured.header
-    lines = [
-        spec.title,
-        f"Patient Name:  {h.get('patient_name', '')}".rstrip(),
-        f"Record #:  {h.get('record_number', '')}".rstrip(),
-        f"Date:  {h.get('visit_date', '')}".rstrip(),
-        f"Date of Birth:  {h.get('dob', '')}".rstrip(),
-        f"Date of Injury:  {h.get('doi', '')}".rstrip(),
-    ]
+    lines = [spec.title]
+
+    hdr_defaults = spec.header_fields or {
+        "patient_name": "Patient Name:",
+        "record_number": "Record #:",
+        "visit_date": "Date:",
+        "dob": "Date of Birth:",
+        "doi": "Date of Injury:",
+    }
+    for hk, h_lbl in hdr_defaults.items():
+        lbl_clean = h_lbl.rstrip(":").strip()
+        lines.append(f"{lbl_clean}:  {h.get(hk, '')}".rstrip())
+
     secs = structured.sections
     if spec.kind == "cost_letter":
         lines.append(str(secs.get("salutation", "To Whom It May Concern:")))
@@ -267,7 +502,7 @@ def render_txt(structured: StructuredDocument, doctor_id: str) -> str:
         if secs.get("closing_line"):
             lines.append(str(secs["closing_line"]))
     else:
-        label_map = {
+        default_labels = {
             "chief_complaint": "Chief Complaint",
             "hpi": "History of Present Illness",
             "subjective": "Subjective",
@@ -281,6 +516,8 @@ def render_txt(structured: StructuredDocument, doctor_id: str) -> str:
             "imaging": "Imaging",
             "treatment_plan": "Treatment/Plan",
         }
+        slot_labels = {s.key: s.label.rstrip(":").strip() for s in spec.field_slots}
+        slot_objs = spec.slot_map()
         for sk in spec.sections:
             if sk == "ros":
                 if structured.ros:
@@ -290,13 +527,19 @@ def render_txt(structured: StructuredDocument, doctor_id: str) -> str:
             elif sk == "diagnostic_assessment":
                 items = secs.get("diagnostic_assessment") or []
                 lines.append(f"{spec.assessment_heading}:")
-                lines.extend(items)
+                lines.extend(items if isinstance(items, list) else [str(items)])
             else:
-                val = str(secs.get(sk, "") or "").strip()
-                if sk == "imaging" and not val:
-                    continue
-                lbl = label_map.get(sk, sk.replace("_", " ").title())
-                lines.append(f"{lbl}:  {val}".rstrip())
+                sl = slot_objs.get(sk)
+                lbl = default_labels.get(sk) or slot_labels.get(sk) or sk.replace("_", " ").title()
+                raw_val = secs.get(sk)
+                if sl and sl.is_list and isinstance(raw_val, list):
+                    lines.append(f"{lbl}:")
+                    lines.extend(str(x) for x in raw_val if str(x).strip())
+                else:
+                    val = str(raw_val or "").strip()
+                    if sk == "imaging" and not val:
+                        continue
+                    lines.append(f"{lbl}:  {val}".rstrip())
 
     lines.append(sig.name_line)
     if sig.credential_line:
@@ -313,19 +556,19 @@ def render_docx_bytes(
     templates_dir: Path = TEMPLATES_DIR,
 ) -> bytes:
     """Render StructuredDocument into a template-faithful .docx byte buffer."""
-    spec = get_template(structured.template_id)
+    spec = get_template(structured.template_id, templates_dir=templates_dir)
     tpl_path = spec.path(templates_dir)
     if not tpl_path.is_file():
         raise FileNotFoundError(f"Template .docx not found at {tpl_path}")
 
     doc = docx.Document(str(tpl_path))
-    _populate_headers(doc, structured.header)
+    _populate_headers(doc, spec, structured.header)
     if spec.kind == "cost_letter":
         _render_cost_letter(doc, structured)
     else:
         _render_clinical_note(doc, spec, structured)
 
-    sig = get_doctor_signature(doctor_id, structured.template_id)
+    sig = get_doctor_signature(doctor_id, structured.template_id, templates_dir=templates_dir)
     _update_signature_block(doc, sig)
 
     buf = io.BytesIO()

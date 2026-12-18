@@ -116,6 +116,50 @@ def test_app_prior_docs_and_generate_document_endpoints(tmp_path, monkeypatch):
     assert client.get("/api/download/../../etc/passwd").status_code in (400, 404)
 
 
+def test_upload_custom_template_and_generate(tmp_path, monkeypatch):
+    tpl_dir = tmp_path / "tpls"
+    tpl_dir.mkdir()
+    monkeypatch.setattr(web_app, "TEMPLATES_DIR", tpl_dir)
+    monkeypatch.setattr(web_app, "GENERATED_DIR", tmp_path / "gen")
+    monkeypatch.setattr(web_app, "prior_store", web_app.PriorDocStore(tmp_path / "prior"))
+
+    d = docx.Document()
+    d.add_paragraph("CUSTOM PAIN CONSULT")
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Patient Name:"
+    tbl.cell(1, 0).text = "Chief Complaint:"
+    d.add_paragraph("Work Status:  ")
+    d.add_paragraph("Treatment/Plan:  ")
+    buf = io.BytesIO()
+    d.save(buf)
+
+    client = TestClient(web_app.app)
+    r_up = client.post(
+        "/api/templates/upload",
+        files={"file": ("Pain_Consult.docx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert r_up.status_code == 200
+    up = r_up.json()
+    assert up["template_id"] == "pain_consult"
+    assert "work_status" in up["sections"]
+
+    r_gen = client.post(
+        "/api/generate-document",
+        json={
+            "transcript": "Patient Name is Jane Doe. Chief Complaint: Lumbar pain at L4-L5. Work Status: Off work pending MRI. Treatment/Plan: Order lumbar MRI.",
+            "template_id": "auto",
+            "doctor_id": "DC-22089_clean_v2",
+            "use_bedrock": False,
+        },
+    )
+    assert r_gen.status_code == 200
+    g = r_gen.json()
+    assert g["structured"]["template_id"] == "pain_consult"
+    assert g["structured"]["header"]["patient_name"] == "Jane Doe"
+    assert "Off work pending MRI" in g["rendered_txt"]
+    assert "Thomas F. Roush, M.D." in g["rendered_txt"]
+
+
 def test_benchmark_bedrock_offline_and_train_lora_dora_flags(tmp_path):
     res = benchmark_bedrock.run_benchmark(
         ["offline_fallback"],

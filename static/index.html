@@ -84,6 +84,7 @@
         <div class="field">
           <label for="template-select">Output Document Template</label>
           <select id="template-select">
+            <option value="auto">Auto-Match Best Template (Recommended)</option>
             <option value="connecticut_followup_tel">Connecticut Followup Telephone Note</option>
           </select>
         </div>
@@ -122,6 +123,8 @@
         <div class="prior-row">
           <label class="btn-ghost" for="prior-file-input">Index Prior Note (.docx/.txt)</label>
           <input id="prior-file-input" type="file" accept=".docx,.txt" hidden />
+          <label class="btn-ghost" for="template-file-input">+ Upload Template (.docx)</label>
+          <input id="template-file-input" type="file" accept=".docx" hidden />
           <span id="prior-status" class="hint">0 prior notes indexed</span>
         </div>
         <label class="toggle"><input id="chk-tpl-defaults" type="checkbox" checked /> <span>Keep Template ROS/Exam Defaults (with provenance tags)</span></label>

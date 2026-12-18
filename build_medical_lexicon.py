@@ -160,6 +160,15 @@ DEFAULT_CONFUSION_MAP: Dict[str, str] = {
     "perco cet": "Percocet",
     "dilau did": "Dilaudid",
     "trama dol": "tramadol",
+    "duoxetine": "duloxetine",
+    "meclosine": "meclizine",
+    "brachioralitis": "brachioradialis",
+    "brachioradialitis": "brachioradialis",
+    "milogram": "myelogram",
+    "faset": "facet",
+    "rhizzoic": "rhizotomy",
+    "prior aids, cdf": "prior ACDF",
+    "prior aids cdf": "prior ACDF",
 }
 
 # Clinical suffixes used to recognize genuine domain words from corpus bodies safely

@@ -15,13 +15,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -42,6 +43,13 @@ MAX_DIRECT_SEC = 28.0
 TARGET_CHUNK_SEC = 24.0
 PAD_SEC = 0.12
 DEFAULT_BASE_MODEL = "openai/whisper-large-v3-turbo"
+DEFAULT_BEAM_SIZE = 5
+CLINICAL_HOTWORDS = (
+    "Cymbalta, duloxetine, rosuvastatin, Celebrex, meclizine, gabapentin, ACDF, "
+    "discectomy, rhizotomy, afebrile, HEENT, trachea, nondistended, Spurling, "
+    "brachioradialis, myelogram, facet, cervical, lumbar, radiculopathy, "
+    "spondylolisthesis, osteophyte, foraminal, stenosis"
+)
 
 
 def decode_audio_16k(audio_path: str | Path) -> np.ndarray:
@@ -195,6 +203,7 @@ class _LoadedBackend:
     name_case: str = "title"
     suppress_tokens: Optional[List[int]] = None
     supports_word_timestamps: bool = False
+    transcribe_params: Set[str] = field(default_factory=set)
 
 
 def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
@@ -262,9 +271,13 @@ class TranscriberEngine:
             compute_type = "float16" if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
             suppress = get_ct2_suppress_tokens(source)
+            try:
+                sig_params = set(inspect.signature(fw_model.transcribe).parameters.keys())
+            except Exception:
+                sig_params = set()
             loaded = _LoadedBackend(
                 backend, source, device, compute_type, fw_model, None,
-                date_style, name_case, suppress, supports_wt,
+                date_style, name_case, suppress, supports_wt, sig_params,
             )
         else:
             from transformers import WhisperForConditionalGeneration, WhisperProcessor
@@ -308,18 +321,25 @@ class TranscriberEngine:
         chunk_audio: np.ndarray,
         offset_sec: float = 0.0,
         initial_prompt: str = "",
+        beam_size: int = DEFAULT_BEAM_SIZE,
     ) -> Tuple[str, List[WordToken]]:
         if loaded.backend in ("ct2", "ct2_base"):
             kw: Dict[str, Any] = {
                 "language": "en",
                 "task": "transcribe",
-                "beam_size": 1,
+                "beam_size": max(1, int(beam_size)),
                 "vad_filter": False,
-                "no_repeat_ngram_size": 5,
+                "no_repeat_ngram_size": 4,
                 "suppress_tokens": loaded.suppress_tokens or [-1],
                 "condition_on_previous_text": False,
                 "word_timestamps": bool(loaded.supports_word_timestamps),
             }
+            if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
+                kw["patience"] = 1.0
+            if "repetition_penalty" in loaded.transcribe_params:
+                kw["repetition_penalty"] = 1.12
+            if "hotwords" in loaded.transcribe_params:
+                kw["hotwords"] = CLINICAL_HOTWORDS
             if initial_prompt.strip():
                 kw["initial_prompt"] = initial_prompt.strip()
             try:
@@ -353,10 +373,12 @@ class TranscriberEngine:
         feats = feats.to(device=loaded.device, dtype=dtype)
         gen_kw: Dict[str, Any] = {
             "input_features": feats,
+            "num_beams": max(1, int(beam_size)),
             "max_new_tokens": 384,
             "language": "en",
             "task": "transcribe",
-            "no_repeat_ngram_size": 5,
+            "no_repeat_ngram_size": 4,
+            "repetition_penalty": 1.12,
         }
         if loaded.suppress_tokens:
             gen_kw["suppress_tokens"] = loaded.suppress_tokens
@@ -383,6 +405,7 @@ class TranscriberEngine:
         normalize_dates: bool = True,
         apply_lexicon: bool = True,
         allow_base_fallback: bool = False,
+        beam_size: int = DEFAULT_BEAM_SIZE,
     ) -> Dict[str, Any]:
         t0 = time.time()
         audio = decode_audio_16k(audio_path)
@@ -397,7 +420,7 @@ class TranscriberEngine:
             if len(clip) < int(0.3 * SR):
                 continue
             raw_seg, words = self._transcribe_chunk_with_words(
-                loaded, clip, offset_sec=s_sec, initial_prompt=initial_prompt
+                loaded, clip, offset_sec=s_sec, initial_prompt=initial_prompt, beam_size=beam_size
             )
             raw_segments.append({
                 "index": idx,

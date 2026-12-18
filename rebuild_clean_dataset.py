@@ -275,6 +275,9 @@ def split_clinical_sentences(raw_text: str) -> List[Dict[str, object]]:
                 continue
             units.append({"text": ln, "kind": f"header_{hdr_kind}", "val": hdr_val or ln})
             continue
+        if li <= 1 and ":" not in ln and re.fullmatch(r"[A-Z][a-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+){1,3}", ln):
+            units.append({"text": ln, "kind": "header_patient_name", "val": ln})
+            continue
 
         # Split long paragraphs (like Physical Examination or HPI) at subsection labels then sentences
         sub_blocks = [b.strip() for b in _SUBSECTION_SPLIT_RE.split(ln) if b.strip()]
@@ -608,7 +611,7 @@ def rebuild_doctor_dataset(
     if not is_en_only and hasattr(asr_model, "hf_tokenizer"):
         try:
             en_ids = build_us_english_suppress_tokens(asr_model.hf_tokenizer)
-            align_suppress = [-1, *en_ids] if en_ids else [-1]
+            align_suppress = en_ids if en_ids else []
         except Exception:
             align_suppress = None
 

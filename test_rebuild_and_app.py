@@ -256,6 +256,12 @@ def test_clean_splitter_strips_meta_headers_and_scattered_macros():
     assert "diclofenac 75 mg" in noisy_text
     assert "Denies fevers" not in noisy_text
 
+    # Bare opening patient-name header without label (e.g. "Jane Doe\n11/3/26 OV: ...") must be dropped when unspoken
+    bare_hdr = "Jane Doe\n11/3/26 OV: She tolerates the procedure well.\nXX/pmt Dictated but not proofread"
+    bare_units = rcd.split_clinical_sentences(bare_hdr)
+    assert bare_units[0]["kind"] == "header_patient_name"
+    assert not any("XX/pmt" in str(u["text"]) for u in bare_units)
+
 
 def test_app_clinician_dedupe_flags_forwarding_bedrock_warning_and_ttl_purge(tmp_path, monkeypatch):
     import os

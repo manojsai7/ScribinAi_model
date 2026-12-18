@@ -1,16 +1,16 @@
 """
-build_medical_lexicon.py: Build a zero-PHI, multi-specialty offline clinical lexicon for Stage 5.
+build_medical_lexicon.py: Build a de-identified, multi-specialty offline clinical lexicon for Stage 5.
 
 Combines:
   1. Curated US Spine, Neurosurgery, Orthopedics, Aesthetics/Dermatology, Ophthalmology/ENT,
      Pharmacology vocabulary & unambiguous OOV ASR split/garble confusion rules.
   2. Free open NLM Clinical Tables API enrichment (RxTerms US drugs + ICD Conditions, zero PHI,
-     cached locally in lexicon/nlm_cache.json) + optional Merriam-Webster Medical Dictionary API
-     (--mw-api-key or MW_MEDICAL_API_KEY).
-  3. Multi-specialty clinical terms mined from non-PHI body text across ALL doctors
-     (DC-22089 Spine, DC-22248 Dermatology/Aesthetics, DC-22380 Neurosurgery), strictly filtered
-     against a 46,942-word standard English frequency vocabulary (lexicon/english_words_50k.txt.gz)
-     so common English words ("provide", "actually", "allowed") never pollute single_terms.
+     cached locally in lexicon/nlm_cache.json).
+  3. Multi-specialty clinical terms mined from non-PHI body text across local corpus folders
+     (configured via --corpus-dir or SCRIBIN_CORPUS_DIRS, falling back to raw_archive/),
+     strictly filtered against a 46,942-word standard English frequency vocabulary
+     (lexicon/english_words_50k.txt.gz) and lowercase suffix rules so common English words
+     and capitalized personal names never pollute single_terms.
 
 Outputs:
   lexicon/medical_lexicon.json  (loaded in <15 ms at inference time; zero PHI sent externally)
@@ -22,18 +22,14 @@ import gzip
 import json
 import os
 import re
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
+import urllib.request
 
 import docx
 
 DEFAULT_OUTPUT = Path("lexicon/medical_lexicon.json")
-DEFAULT_MW_CACHE = Path("lexicon/mw_api_cache.json")
 DEFAULT_NLM_CACHE = Path("lexicon/nlm_cache.json")
 ENGLISH_DICT_PATH = Path("lexicon/english_words_50k.txt.gz")
 
@@ -55,7 +51,8 @@ CORE_TERMS: List[str] = [
     "sacroiliac", "quadratus", "lumborum", "splenius", "capitis", "trapezius", "rhomboids",
     "sternocleidomastoid", "deltoid", "biceps", "triceps", "brachioradialis", "quadriceps",
     "hamstring", "gastrocnemius", "patella", "patellar", "achilles", "calcaneal",
-    "anterolateral", "posterolateral", "anteromedial", "posteromedial", "dermatomal",
+    "anterolateral", "posterolateral", "anteromedial", "posteromedial", "medial", "lateral",
+    "dermatomal", "vestibular", "cervicothoracic",
     "myotomal", "paresthesia", "paresthesias", "dysesthesia", "hypoesthesia",
     "allodynia", "clonus", "spasticity", "atrophy", "fasciculation", "crepitus",
     # Clinical exam maneuvers, signs & Dermatology/Aesthetics/Ophtho/ENT terminology
@@ -65,7 +62,7 @@ CORE_TERMS: List[str] = [
     "nontender", "nondistended", "photophobia", "diplopia", "tinnitus", "hemoptysis",
     "polyphagia", "polydipsia", "polyuria", "glycosuria", "pruritus", "erythema",
     "lymphadenopathy", "suboccipital", "occipital", "myofascial",
-    "HEENT", "PERRLA", "EOMI", "NTTX", "BTX", "DAO", "NLF", "ACDF", "GLP-1",
+    "HEENT", "PERRLA", "EOMI", "NTTX", "BTX", "DAO", "NLF", "ACDF", "PRP", "MRI", "EMG", "ESI", "GLP-1",
     "glabella", "glabellar", "rhytides", "hooding", "periorbital", "perioral",
     "commissure", "marionette", "nasolabial", "submalar", "mentalis", "frontalis",
     "corrugator", "procerus", "platysma", "masseter", "melasma", "rosacea",
@@ -117,6 +114,7 @@ CORE_TERMS: List[str] = [
     "maximum medical improvement", "permanent partial impairment",
     "postoperative care", "postprocedure care", "pain management",
     "deviated septum", "marionette zone", "oral commissure",
+    "Spurling's maneuver", "Babinski sign", "Hoffmann sign", "prior ACDF",
 ]
 
 # Strictly unambiguous OOV / split-word phonetic ASR confusion rules
@@ -152,14 +150,9 @@ DEFAULT_CONFUSION_MAP: Dict[str, str] = {
     "radiculo pathy": "radiculopathy",
     "rhizo tomy": "rhizotomy",
     "ryzotomy": "rhizotomy",
-    "foraminal encroachment": "foraminal encroachment",
     "medial branch box": "medial branch blocks",
-    "cervical spine": "cervical spine",
-    "lumbar spine": "lumbar spine",
-    "thecal sac": "thecal sac",
     "fecal sac": "thecal sac",
     "spurling maneuver": "Spurling's maneuver",
-    "babinski sign": "Babinski sign",
     "hoffman sign": "Hoffmann sign",
     "diclo fenac": "diclofenac",
     "diclophenac": "diclofenac",
@@ -195,11 +188,11 @@ MEDICAL_SUFFIX_RE = re.compile(
 )
 
 _SKIP_LINE_RE = re.compile(
-    r"^(?:Patient\s+Name|Record\s*#|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?|DOB|DOI|"
-    r"Referred\s*:|Dear\s+(?:Mr|Ms|Mrs|Dr)\.?|To\s+Whom|[A-Z]{2,5}/pmt|Dictated\s+but\s+not|"
-    r"Thomas\s+F\.\s+Roush|Jason\s+M\.\s+Highsmith|Spine\s+Surgeon|Board\s+Certified|"
-    r"Sincerely|FOLLOWUP|NEW\s+PATIENT|PATIENT\s+EVALUATION|SURGICAL\s+COST|"
-    r"TELEPHONE\s+CONVERSATION|POSTOPERATIVE\s+NOTE|RADIOLOGIC)",
+    r"^(?:(?:Patient\s+Name|Record\s*#|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?|DOB|DOI|"
+    r"Referred|Dear\s+(?:Mr|Ms|Mrs|Dr)\.?|To\s+Whom|Dictated\s+but\s+not|"
+    r"Spine\s+Surgeon|Board\s+Certified|Sincerely|[A-Z]{2,5}/pmt)\b|"
+    r"(?:FOLLOWUP|NEW\s+PATIENT|PATIENT\s+EVALUATION|SURGICAL\s+COST|"
+    r"TELEPHONE\s+CONVERSATION|POSTOPERATIVE\s+NOTE|RADIOLOGIC)\b(?:\s+|$))",
     re.IGNORECASE,
 )
 _PERSON_SALUTATION_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr)\.\s+[A-Z][A-Za-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+)?")
@@ -270,7 +263,7 @@ def extract_non_phi_clinical_terms(
                     continue
                 if tl in known_lower:
                     extracted[known_lower[tl]] += 1
-                elif MEDICAL_SUFFIX_RE.match(tl):
+                elif tok.islower() and MEDICAL_SUFFIX_RE.match(tl):
                     extracted[tl] += 1
                 elif has_clinical_ctx and tok.islower() and len(tl) >= 7 and tl not in common_en:
                     # Strictly exclude common English words ("provide", "provider", "actually", "allowed")
@@ -329,80 +322,51 @@ def fetch_nlm_clinical_terms(
     return discovered
 
 
-def enrich_with_merriam_webster(
-    terms: List[str],
-    api_key: str,
-    cache_path: Path = DEFAULT_MW_CACHE,
-    limit: int = 150,
-    sleep_sec: float = 0.08,
-) -> Dict[str, dict]:
-    """Optional build-time lookup on Merriam-Webster Medical Dictionary API (zero PHI sent)."""
-    cache: Dict[str, dict] = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            cache = {}
-
-    queried = 0
-    for term in terms:
-        key_l = term.lower()
-        if " " in key_l or key_l in cache:
-            continue
-        if queried >= limit:
-            break
-        url = f"https://www.dictionaryapi.com/api/v3/references/medical/json/{urllib.parse.quote(key_l)}?key={urllib.parse.quote(api_key)}"
-        try:
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, list) and data and isinstance(data[0], dict):
-                entry = data[0]
-                headword = re.sub(r"\*", "", str(entry.get("hwi", {}).get("hw", key_l)))
-                fl = str(entry.get("fl", ""))
-                shortdef = [str(s) for s in (entry.get("shortdef") or [])[:2]]
-                cache[key_l] = {"verified": True, "headword": headword, "pos": fl, "shortdef": shortdef}
-            elif isinstance(data, list):
-                cache[key_l] = {"verified": False, "suggestions": [str(x) for x in data[:5]]}
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            cache[key_l] = {"verified": False, "error": str(exc)}
-        queried += 1
-        if sleep_sec > 0:
-            time.sleep(sleep_sec)
-
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
-    return cache
-
-
-def collect_default_corpus_files() -> List[Path]:
+def collect_default_corpus_files(corpus_dirs: Optional[List[Path]] = None) -> List[Path]:
+    """Collect .txt/.docx files from configured corpus directories (no hardcoded user paths)."""
     files: List[Path] = []
-    search_globs = [
-        (Path("raw_archive/DC-22089_nov_2026/raw_transcripts"), "*.txt"),
-        (Path("raw_archive/DC-22248_nov_2026/raw_transcripts"), "*.txt"),
-        (Path("raw_archive/DC-22380_nov_2026/raw_transcripts"), "*.txt"),
-        (Path(r"D:\Downloads\Alex_surgical_costletters\Alex\Docs"), "*.docx"),
-        (Path(r"D:\Downloads\Alex_2nd_dataset_oct\Alex_2nd_dataset_oct\documents"), "*.docx"),
-    ]
-    for root, pat in search_globs:
-        if root.is_dir():
-            files.extend(sorted(root.rglob(pat)))
-    t1 = Path(r"D:\Downloads\testing_1.docx")
-    if t1.is_file():
-        files.append(t1)
+    if corpus_dirs is None:
+        env_dirs = os.environ.get("SCRIBIN_CORPUS_DIRS", "").strip()
+        if env_dirs:
+            corpus_dirs = [Path(d.strip()) for d in env_dirs.split(os.pathsep) if d.strip()]
+        else:
+            corpus_dirs = [p for p in Path("raw_archive").glob("*_nov_2026") if p.is_dir()] if Path("raw_archive").is_dir() else []
+
+    for root in corpus_dirs:
+        if root.is_file() and root.suffix.lower() in (".txt", ".docx"):
+            files.append(root)
+        elif root.is_dir():
+            files.extend(sorted(root.rglob("*.txt")))
+            files.extend(sorted(root.rglob("*.docx")))
     return files
+
+
+def _validate_confusion_map(
+    confusion_map: Dict[str, str],
+    single_terms: Dict[str, str],
+    multi_phrases: Dict[str, str],
+) -> None:
+    """Assert build-time invariants: no no-op entries and every target exists in lexicon."""
+    for src, tgt in confusion_map.items():
+        if src.lower().strip() == tgt.lower().strip():
+            raise AssertionError(f"No-op confusion_map entry detected: {src!r} -> {tgt!r}")
+        tl = tgt.lower().strip()
+        if " " in tl:
+            if tl not in multi_phrases:
+                raise AssertionError(f"confusion_map phrase target {tgt!r} missing from multi_phrases")
+        elif tl not in single_terms:
+            raise AssertionError(f"confusion_map target {tgt!r} missing from single_terms")
 
 
 def build_lexicon(
     output_path: Path = DEFAULT_OUTPUT,
-    mw_api_key: Optional[str] = None,
-    mw_cache_path: Path = DEFAULT_MW_CACHE,
-    mw_limit: int = 150,
     use_nlm: bool = True,
     nlm_cache_path: Path = DEFAULT_NLM_CACHE,
     corpus_files: Optional[List[Path]] = None,
+    corpus_dirs: Optional[List[Path]] = None,
 ) -> dict:
     english_common = load_english_frequency_words(25000)
-    files = corpus_files if corpus_files is not None else collect_default_corpus_files()
+    files = corpus_files if corpus_files is not None else collect_default_corpus_files(corpus_dirs=corpus_dirs)
     kept_terms, freq = extract_non_phi_clinical_terms(files, english_common=english_common)
 
     single_terms: Dict[str, str] = {}
@@ -420,23 +384,13 @@ def build_lexicon(
             if k not in single_terms and k not in english_common:
                 single_terms[k] = canon
 
-    mw_verified: Dict[str, dict] = {}
-    if mw_api_key:
-        candidates = sorted(single_terms.keys(), key=lambda k: (-freq.get(single_terms[k], 0), k))
-        mw_verified = enrich_with_merriam_webster(candidates, mw_api_key, cache_path=mw_cache_path, limit=mw_limit)
-        for k, meta in mw_verified.items():
-            if meta.get("verified") and meta.get("headword"):
-                hw = str(meta["headword"]).strip()
-                if hw and hw.isalpha() and hw.lower() not in single_terms:
-                    single_terms[hw.lower()] = hw
+    _validate_confusion_map(DEFAULT_CONFUSION_MAP, single_terms, multi_phrases)
 
     payload = {
         "version": 2,
         "corpus_files_scanned": len(files),
         "nlm_enriched": bool(nlm_terms),
         "nlm_verified_count": len(nlm_terms),
-        "mw_enriched": bool(mw_api_key),
-        "mw_verified_count": sum(1 for v in mw_verified.values() if v.get("verified")),
         "single_terms": single_terms,
         "multi_phrases": multi_phrases,
         "confusion_map": DEFAULT_CONFUSION_MAP,
@@ -448,24 +402,23 @@ def build_lexicon(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build zero-PHI multi-specialty offline clinical lexicon for ScribinAI Stage 5.")
+    ap = argparse.ArgumentParser(description="Build de-identified multi-specialty offline clinical lexicon for ScribinAI Stage 5.")
     ap.add_argument("--output", default=str(DEFAULT_OUTPUT))
-    ap.add_argument("--mw-api-key", default=os.environ.get("MW_MEDICAL_API_KEY", ""), help="Optional Merriam-Webster Medical API key")
-    ap.add_argument("--mw-limit", type=int, default=150)
+    ap.add_argument("--corpus-dir", action="append", default=None, help="Repeatable corpus folder/file path (overrides SCRIBIN_CORPUS_DIRS)")
     ap.add_argument("--no-nlm", action="store_true", help="Skip querying open NLM Clinical Tables API")
     args = ap.parse_args()
 
+    cdirs = [Path(p) for p in args.corpus_dir] if args.corpus_dir else None
     payload = build_lexicon(
         output_path=Path(args.output),
-        mw_api_key=args.mw_api_key.strip() or None,
-        mw_limit=args.mw_limit,
         use_nlm=not args.no_nlm,
+        corpus_dirs=cdirs,
     )
     print(
         f"Built {args.output}: {len(payload['single_terms'])} single terms, "
         f"{len(payload['multi_phrases'])} multi-word phrases, "
         f"{len(payload['confusion_map'])} confusion rules "
-        f"(scanned {payload['corpus_files_scanned']} files, nlm_verified={payload['nlm_verified_count']}, mw_verified={payload['mw_verified_count']})"
+        f"(scanned {payload['corpus_files_scanned']} files, nlm_verified={payload['nlm_verified_count']})"
     )
     return 0
 

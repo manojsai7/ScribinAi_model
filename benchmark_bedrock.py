@@ -50,11 +50,11 @@ def load_benchmark_cases() -> List[dict]:
 
     cost_dir = Path(r"D:\Downloads\Alex_surgical_costletters\Alex\Docs")
     if cost_dir.is_dir():
-        for p in sorted(cost_dir.glob("*.docx")):
+        for idx, p in enumerate(sorted(cost_dir.glob("*.docx")), start=1):
             d = docx.Document(str(p))
             txt = "\n".join(p.text for p in d.paragraphs if p.text.strip())
             cases.append({
-                "case_id": p.stem[:45],
+                "case_id": f"cost_letter_{idx:02d}",
                 "template_id": "connecticut_surgical_cost",
                 "doctor_id": "DC-22089",
                 "text": txt,

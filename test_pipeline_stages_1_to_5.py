@@ -221,3 +221,9 @@ def test_lexicon_general_english_protection_5char_oov_and_spine_ambiguities():
         assert -1 not in sup
         assert 25 not in sup  # ':' token ID MUST remain unsuppressed
         assert len(sup) > 10000
+
+    # Acronyms (PRP, MRI, EMG, ESI, ACDF) and 'vestibular' must remain untouched and lowercase suffix guard must skip capitalized words
+    ac_res = run_text_stages_2_to_5("Reviewed MRI, EMG, PRP, ESI, ACDF and vestibular symptoms.")
+    for term in ("MRI", "EMG", "PRP", "ESI", "ACDF", "vestibular"):
+        assert term in ac_res["clean_text"]
+    assert not ac_res["review_flags"]

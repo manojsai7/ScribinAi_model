@@ -28,6 +28,7 @@ from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
 from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
+from pipeline.term_repair import repair_flagged_medical_terms
 from pipeline.templates_registry import (
     DOCTOR_SIGNATURES,
     TEMPLATES_DIR,
@@ -171,6 +172,16 @@ class GenerateDocumentRequest(BaseModel):
     use_bedrock: bool = True
     asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
     low_conf_spans: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class RepairTermsRequest(BaseModel):
+    transcript: str
+    low_conf_spans: List[Dict[str, Any]] = Field(default_factory=list)
+    asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
+    patient_meta: Dict[str, str] = Field(default_factory=dict)
+    bedrock_model_id: str = DEFAULT_BEDROCK_MODEL
+    min_confidence: float = 0.85
+    require_baa_ack: bool = False
 
 
 def _get_lan_ip() -> str:
@@ -415,6 +426,29 @@ def generate_document(req: GenerateDocumentRequest):
         "docx_download_url": f"/api/download/{doc_id}?fmt=docx",
         "txt_download_url": f"/api/download/{doc_id}?fmt=txt",
     }
+
+
+@app.post("/api/repair-terms")
+def repair_terms_endpoint(req: RepairTermsRequest):
+    """HIPAA Minimum-Necessary repair: sends ONLY de-identified flagged sentences to AWS Bedrock."""
+    if not req.transcript.strip():
+        raise HTTPException(status_code=400, detail="Transcript text is empty.")
+    try:
+        return repair_flagged_medical_terms(
+            req.transcript,
+            low_conf_spans=req.low_conf_spans,
+            asr_review_flags=req.asr_review_flags,
+            patient_meta=req.patient_meta,
+            phi_vault=phi_vault,
+            bedrock_model_id=req.bedrock_model_id,
+            profile_name=os.environ.get("AWS_PROFILE") or None,
+            min_confidence=req.min_confidence,
+            require_baa_ack=req.require_baa_ack,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=403, detail=phi_vault.sanitize_error(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Term repair failed: {phi_vault.sanitize_error(exc)}") from exc
 
 
 @app.delete("/api/session-artifacts")

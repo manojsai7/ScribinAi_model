@@ -1074,6 +1074,8 @@ def _invoke_bedrock(
     tool_cfg: dict,
     region_name: str = "us-east-1",
     profile_name: Optional[str] = None,
+    max_tokens: int = 3072,
+    endpoint_url: Optional[str] = None,
 ) -> Tuple[dict, dict]:
     import boto3
     from botocore.config import Config as BotocoreConfig
@@ -1085,6 +1087,10 @@ def _invoke_bedrock(
             f"Bedrock region '{region_name}' is not in approved US regions {sorted(allowed_regions)}."
         )
 
+    eff_endpoint = (endpoint_url if endpoint_url is not None else os.environ.get("SCRIBIN_BEDROCK_ENDPOINT_URL", "")).strip()
+    if eff_endpoint and not eff_endpoint.lower().startswith("https://"):
+        raise ValueError(f"SCRIBIN_BEDROCK_ENDPOINT_URL must use HTTPS (got '{eff_endpoint.split(':', 1)[0]}://').")
+
     boto_cfg = BotocoreConfig(
         signature_version="v4",
         retries={"max_attempts": 2, "mode": "standard"},
@@ -1092,9 +1098,12 @@ def _invoke_bedrock(
         read_timeout=60,
     )
     sess = boto3.Session(profile_name=profile_name, region_name=region_name) if profile_name else boto3.Session(region_name=region_name)
-    client = sess.client("bedrock-runtime", region_name=region_name, config=boto_cfg)
+    client_kw: Dict[str, Any] = {"region_name": region_name, "config": boto_cfg}
+    if eff_endpoint:
+        client_kw["endpoint_url"] = eff_endpoint
+    client = sess.client("bedrock-runtime", **client_kw)
 
-    inf_cfg: Dict[str, Any] = {"maxTokens": 3072}
+    inf_cfg: Dict[str, Any] = {"maxTokens": int(max_tokens)}
     if "haiku-5" not in model_id.lower() and "claude-5" not in model_id.lower():
         inf_cfg["temperature"] = 0.0
 

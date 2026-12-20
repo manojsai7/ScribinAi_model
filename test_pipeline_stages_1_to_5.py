@@ -227,3 +227,39 @@ def test_lexicon_general_english_protection_5char_oov_and_spine_ambiguities():
     for term in ("MRI", "EMG", "PRP", "ESI", "ACDF", "vestibular"):
         assert term in ac_res["clean_text"]
     assert not ac_res["review_flags"]
+
+
+def test_workstream_a_hardening_edges():
+    from pipeline.runner import process_asr_segments
+    from postprocess import collapse_body_spelled_acronyms, format_dates_mdyy
+
+    # 1. Punctuated ghost phrase drops + cur_words stays synced
+    txt, wds, _ = filter_segment("Thank you!", segment_index=0)
+    assert txt == "" and wds == []
+    txt2, wds2, _ = filter_segment(
+        "Neck pain thanks for watching.",
+        words=[WordToken("Neck", 0.0, 0.2, 0.9), WordToken("pain", 0.25, 0.45, 0.9), WordToken("thanks", 0.5, 0.7, 0.8), WordToken("for", 0.71, 0.8, 0.8), WordToken("watching.", 0.81, 1.0, 0.8)],
+    )
+    assert txt2 == "Neck pain"
+    assert [w.word for w in wds2] == ["Neck", "pain"]
+
+    # 2. Pre-2000 DOB & lowercase clinical acronym collapse
+    assert format_dates_mdyy("DOB: 03/30/1960") == "DOB: 3/30/60"
+    assert collapse_body_spelled_acronyms("Exam shows h-e-e-n-t normal.") == "Exam shows HEENT normal."
+
+    # 3. _MULTI_CMD_PATTERNS audit + per-date diff audit + seg0 dropped header collapse still fires
+    out_segs = process_asr_segments(
+        [
+            {"index": 0, "start_sec": 0.0, "end_sec": 1.0, "raw": "Thank you!"},
+            {"index": 1, "start_sec": 1.2, "end_sec": 5.0, "raw": "Patient Name: A A R O N, B R O W N  03/30/1960 question mark next paragraph neck pain."},
+        ],
+        normalize_dates=True,
+        date_style="mdyy",
+        collapse_spelled_header=True,
+    )
+    assert "Aaron" in out_segs["clean_text"] and "Brown" in out_segs["clean_text"]
+    assert "3/30/60" in out_segs["clean_text"]
+    reasons = {a["reason"] for a in out_segs["audit_log"]}
+    assert "dictation_command_multi" in reasons
+    date_audits = [a for a in out_segs["audit_log"] if a["reason"] == "date_mdyy"]
+    assert date_audits and date_audits[0]["original"] == "03/30/1960" and date_audits[0]["replacement"] == "3/30/60"

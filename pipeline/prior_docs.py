@@ -24,6 +24,7 @@ import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import date as _dt_date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -89,13 +90,26 @@ _MACRO_RE = re.compile(
 )
 
 
-def _canon_date_key(raw: str) -> str:
+def _canon_date_key(raw: str, *, prefer_past: bool = False) -> str:
     m = _DATE_TOKEN_RE.search(raw or "")
     if not m:
         return (raw or "").strip()
     mo, da, yr = int(m.group(1)), int(m.group(2)), m.group(3)
-    yr4 = f"20{yr}" if len(yr) == 2 else yr
+    if len(yr) == 2:
+        y2 = int(yr)
+        cur_yy = _dt_date.today().year % 100
+        # 2-digit years ahead of current_yy+1 (e.g. 60, 84, 99) map to 19xx; DOB also pivots cleanly
+        century = "19" if (y2 > cur_yy + 1 or (prefer_past and y2 >= cur_yy)) else "20"
+        yr4 = f"{century}{yr}"
+    else:
+        yr4 = yr
     return f"{mo:02d}/{da:02d}/{yr4}"
+
+
+def _date_sort_key(doc: "PriorDocument") -> Tuple[int, float]:
+    m = _DATE_TOKEN_RE.search(_canon_date_key(doc.visit_date or ""))
+    ymd = (int(m.group(3)) * 10000 + int(m.group(1)) * 100 + int(m.group(2))) if m else 0
+    return (ymd, float(doc.created_at or 0.0))
 
 
 def _section_canonical(raw_sec: str) -> Optional[str]:
@@ -246,10 +260,21 @@ class PriorDocStore:
     def _load(self) -> None:
         if not self.index_path.is_file():
             return
+        valid_fields = set(PriorDocument.__dataclass_fields__.keys())
         try:
             raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
             for k, v in raw.items():
-                self.docs[k] = PriorDocument(**v)
+                if not isinstance(v, dict):
+                    continue
+                filtered = {fk: fv for fk, fv in v.items() if fk in valid_fields}
+                if "doc_id" not in filtered:
+                    filtered["doc_id"] = str(k)
+                try:
+                    self.docs[str(k)] = PriorDocument(**filtered)
+                except Exception:
+                    continue
         except Exception:
             self.docs = {}
 
@@ -309,6 +334,11 @@ class PriorDocStore:
                         p.unlink()
                     except OSError:
                         pass
+        if self.index_path.is_file():
+            try:
+                self.index_path.write_text("{}", encoding="utf-8")
+            except OSError:
+                pass
         return removed
 
     def add_file(self, path: Path | str, doc_id: Optional[str] = None) -> PriorDocument:
@@ -363,7 +393,7 @@ class PriorDocStore:
             if hint_hits:
                 cands = hint_hits
 
-        return cands
+        return sorted(cands, key=_date_sort_key, reverse=True)
 
 
 def detect_macros_and_references(text: str) -> Dict[str, object]:
@@ -450,7 +480,7 @@ def resolve_prior_references(
             })
             continue
 
-        # Apply explicit spoken overrides (e.g. "change weight to 264")
+        # Apply explicit spoken overrides (e.g. "change weight to 264"); flag unhandled directives
         if ref["override"]:
             for ov_k, ov_v in ref["override"].items():
                 if "weight" in ov_k:
@@ -467,6 +497,14 @@ def resolve_prior_references(
                             v,
                             flags=re.IGNORECASE,
                         )
+                else:
+                    flags.append({
+                        "stage": "prior_docs",
+                        "action": "flagged",
+                        "reason": "unhandled_prior_override",
+                        "original": ref["raw_phrase"],
+                        "details": {"doc_id": doc.doc_id, "override_key": ov_k, "override_val": ov_v},
+                    })
 
         resolved_snippets.append({
             "raw_phrase": ref["raw_phrase"],

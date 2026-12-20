@@ -161,40 +161,146 @@ def _in_same_antonym_group(a: str, b: str) -> bool:
 
 
 @lru_cache(maxsize=2)
-def load_english_vocab(dict_path: str = str(ENGLISH_DICT_PATH), max_words: int = 35000) -> Set[str]:
+def _load_english_vocab_cached(dict_path: str, mtime_ns: int, size: int, max_words: int) -> Set[str]:
     vocab = set(COMMON_ENGLISH_GUARD)
     p = Path(dict_path)
-    if p.is_file():
-        opener = gzip.open if p.suffix == ".gz" else open
-        with opener(p, "rt", encoding="utf-8", errors="ignore") as f:
-            for i, ln in enumerate(f):
-                if i >= max_words:
-                    break
-                w = ln.strip().lower()
-                if w:
-                    vocab.add(w)
+    opener = gzip.open if p.suffix == ".gz" else open
+    with opener(p, "rt", encoding="utf-8", errors="ignore") as f:
+        for i, ln in enumerate(f):
+            if i >= max_words:
+                break
+            w = ln.strip().lower()
+            if w:
+                vocab.add(w)
     return vocab
 
 
+def load_english_vocab(dict_path: str = str(ENGLISH_DICT_PATH), max_words: int = 35000) -> Set[str]:
+    p = Path(dict_path)
+    if not p.is_file():
+        return set(COMMON_ENGLISH_GUARD)
+    st = p.stat()
+    return _load_english_vocab_cached(str(p.resolve()), st.st_mtime_ns, st.st_size, max_words)
+
+
 @lru_cache(maxsize=4)
+def _load_medical_lexicon_cached(path_str: str, mtime_ns: int, size: int) -> dict:
+    return json.loads(Path(path_str).read_text(encoding="utf-8"))
+
+
 def load_medical_lexicon(path: str = str(DEFAULT_LEXICON_PATH)) -> dict:
     p = Path(path)
     if not p.is_file():
         return {"single_terms": {}, "multi_phrases": {}, "confusion_map": {}}
-    return json.loads(p.read_text(encoding="utf-8"))
+    st = p.stat()
+    return _load_medical_lexicon_cached(str(p.resolve()), st.st_mtime_ns, st.st_size)
 
 
 @lru_cache(maxsize=4)
-def _compiled_lexicon_index(path: str) -> Tuple[List[str], Dict[str, str], Dict[str, List[str]], Dict[str, List[str]]]:
-    lex = load_medical_lexicon(path)
+def _compiled_lexicon_index_cached(
+    path_str: str, mtime_ns: int, size: int
+) -> Tuple[
+    List[str],
+    Dict[str, str],
+    Dict[str, List[str]],
+    Dict[str, List[str]],
+    Dict[int, List[str]],
+    Optional[re.Pattern[str]],
+    Dict[str, str],
+    Dict[int, List[str]],
+    Dict[str, str],
+]:
+    lex = _load_medical_lexicon_cached(path_str, mtime_ns, size)
     single_terms: Dict[str, str] = lex.get("single_terms", {})
     vocab_keys = list(single_terms.keys())
     strict_map: Dict[str, List[str]] = {}
     loose_map: Dict[str, List[str]] = {}
+    vocab_by_len: Dict[int, List[str]] = {}
     for k in vocab_keys:
         strict_map.setdefault(_phonetic_key(k), []).append(k)
         loose_map.setdefault(_loose_phonetic_key(k), []).append(k)
-    return vocab_keys, single_terms, strict_map, loose_map
+        vocab_by_len.setdefault(len(k), []).append(k)
+
+    raw_conf: Dict[str, str] = lex.get("confusion_map", {})
+    conf_lookup: Dict[str, str] = {}
+    conf_alts: List[str] = []
+    for bad in sorted(raw_conf.keys(), key=len, reverse=True):
+        good = raw_conf[bad]
+        if bad.lower() != good.lower():
+            conf_lookup[bad.lower()] = good
+            conf_alts.append(re.escape(bad))
+    conf_rx = re.compile(rf"(?<!\w)(?:{'|'.join(conf_alts)})(?!\w)", re.IGNORECASE) if conf_alts else None
+
+    multi_phrases: Dict[str, str] = lex.get("multi_phrases", {})
+    multi_by_len: Dict[int, List[str]] = {}
+    for mk in multi_phrases:
+        wc = len(mk.split())
+        if 2 <= wc <= 4:
+            multi_by_len.setdefault(wc, []).append(mk)
+
+    return vocab_keys, single_terms, strict_map, loose_map, vocab_by_len, conf_rx, conf_lookup, multi_by_len, multi_phrases
+
+
+def _compiled_lexicon_index(path: str):
+    p = Path(path)
+    if not p.is_file():
+        return [], {}, {}, {}, {}, None, {}, {}, {}
+    st = p.stat()
+    return _compiled_lexicon_index_cached(str(p.resolve()), st.st_mtime_ns, st.st_size)
+
+
+@lru_cache(maxsize=4096)
+def _lookup_oov_token(
+    lex_path_str: str,
+    lex_mtime_ns: int,
+    lex_size: int,
+    tl: str,
+    auto_cutoff: float,
+    flag_cutoff: float,
+    min_margin: float,
+) -> Optional[Tuple[str, float, Tuple[str, ...], str]]:
+    """Memoized fuzzy+phonetic candidate scorer bucketed by word length (len +- 2)."""
+    _, single_terms, strict_map, loose_map, vocab_by_len, _, _, _, _ = _compiled_lexicon_index_cached(
+        lex_path_str, lex_mtime_ns, lex_size
+    )
+    pkey = _phonetic_key(tl)
+    lpkey = _loose_phonetic_key(tl)
+    cands = set(strict_map.get(pkey, [])) | set(loose_map.get(lpkey, []))
+
+    pool: List[str] = []
+    tlen = len(tl)
+    for ln in range(max(3, tlen - 2), tlen + 3):
+        pool.extend(vocab_by_len.get(ln, ()))
+    if pool:
+        for c_k, _, _ in process.extract(tl, pool, scorer=fuzz.ratio, score_cutoff=flag_cutoff - 4.0, limit=8):
+            cands.add(c_k)
+
+    scored: List[Tuple[float, str, int]] = []
+    for c in cands:
+        if _in_same_antonym_group(tl, c):
+            continue
+        sc = fuzz.ratio(tl, c)
+        if _phonetic_key(c) == pkey:
+            sc = min(100.0, sc + 6.0)
+        elif _loose_phonetic_key(c) == lpkey and abs(len(c) - tlen) <= 2:
+            sc = min(100.0, sc + 3.0)
+        if sc >= flag_cutoff:
+            ed = Levenshtein.distance(tl, c)
+            scored.append((sc, single_terms[c], ed))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda x: (-x[0], x[2], x[1]))
+    best_score, best_term, best_ed = scored[0]
+    second_score = scored[1][0] if len(scored) > 1 else 0.0
+    short_ok = (tlen <= 5 and best_ed <= 1 and best_score >= 80.0)
+    edit1_oov_ok = (tlen >= 6 and best_ed == 1 and best_score >= 85.0)
+    long_ok = (tlen >= 6 and best_score >= auto_cutoff)
+    if (short_ok or edit1_oov_ok or long_ok) and (best_score - second_score) >= min_margin:
+        tier = "auto_high" if best_score >= 92.0 else "auto"
+    else:
+        tier = "flag"
+    return (best_term, best_score, tuple(t for _, t, _ in scored[:3]), tier)
 
 
 def _apply_adjacent_split_join(
@@ -250,27 +356,22 @@ def _apply_adjacent_split_join(
 def _apply_multi_phrases(
     text: str,
     multi_phrases: Dict[str, str],
+    by_len_cands: Dict[int, List[str]],
     english_vocab: Set[str],
     audit: List[AuditEntry],
 ) -> str:
     """Apply multi_phrases canonicalization when sliding n-gram windows match with high confidence."""
-    if not multi_phrases:
-        return text
-    by_len: Dict[int, List[Tuple[str, str]]] = {}
-    for k, v in multi_phrases.items():
-        wc = len(k.split())
-        if 2 <= wc <= 4:
-            by_len.setdefault(wc, []).append((k, v))
-    if not by_len:
+    if not multi_phrases or not by_len_cands:
         return text
 
     toks = text.split(" ")
     n = len(toks)
     out: List[str] = []
     i = 0
+    wc_desc = sorted(by_len_cands.keys(), reverse=True)
     while i < n:
         matched = False
-        for wc in sorted(by_len.keys(), reverse=True):
+        for wc in wc_desc:
             if i + wc > n:
                 continue
             span = toks[i : i + wc]
@@ -278,7 +379,6 @@ def _apply_multi_phrases(
             core_words = [re.sub(r"[^\w']", "", w.lower()) for w in span]
             if any(cw in PROTECTED_CLINICAL_WORDS for cw in core_words):
                 continue
-            # Require at least one non-common-English token or exact lowercase match differing only in casing/punctuation
             clean_low = " ".join(core_words)
             if clean_low in multi_phrases:
                 canon = multi_phrases[clean_low]
@@ -291,8 +391,7 @@ def _apply_multi_phrases(
                     matched = True
                     break
             elif any(cw and cw not in english_vocab for cw in core_words):
-                cands = [k for k, _ in by_len[wc]]
-                res = process.extractOne(clean_low, cands, scorer=fuzz.ratio, score_cutoff=90.0)
+                res = process.extractOne(clean_low, by_len_cands[wc], scorer=fuzz.ratio, score_cutoff=90.0)
                 if res:
                     best_k, sc, _ = res
                     canon = multi_phrases[best_k]
@@ -322,24 +421,23 @@ def apply_lexicon_correction(
     if not text:
         return "", audit
 
-    lex_path_str = str(lexicon_path)
-    lex = load_medical_lexicon(lex_path_str)
-    confusion_map: Dict[str, str] = lex.get("confusion_map", {})
-    multi_phrases: Dict[str, str] = lex.get("multi_phrases", {})
-    vocab_keys, single_terms, strict_map, loose_map = _compiled_lexicon_index(lex_path_str)
+    p = Path(lexicon_path)
+    if not p.is_file():
+        return text, audit
+    st = p.stat()
+    lex_path_str = str(p.resolve())
+    _, single_terms, _, _, _, conf_rx, conf_lookup, multi_by_len, multi_phrases = _compiled_lexicon_index_cached(
+        lex_path_str, st.st_mtime_ns, st.st_size
+    )
     english_vocab = load_english_vocab()
 
     out = text
 
-    # Step 5A-1: Unambiguous OOV / split-word confusion rules
-    for bad in sorted(confusion_map.keys(), key=len, reverse=True):
-        good = confusion_map[bad]
-        if bad.lower() == good.lower():
-            continue
-        rx = re.compile(rf"(?<!\w){re.escape(bad)}(?!\w)", re.IGNORECASE)
-
-        def _conf_repl(m: re.Match[str], target: str = good) -> str:
+    # Step 5A-1: Single-pass union regex for unambiguous OOV / split-word confusion rules
+    if conf_rx is not None:
+        def _conf_repl(m: re.Match[str]) -> str:
             orig = m.group(0)
+            target = conf_lookup.get(orig.lower(), orig)
             rep = _match_case(orig, target)
             audit.append(AuditEntry(
                 stage="lexicon",
@@ -350,16 +448,16 @@ def apply_lexicon_correction(
             ))
             return rep
 
-        out = rx.sub(_conf_repl, out)
+        out = conf_rx.sub(_conf_repl, out)
 
     if not single_terms:
         return out, audit
 
     # Step 5A-2: Multi-word phrase & adjacent 2-token split-word join
-    out = _apply_multi_phrases(out, multi_phrases, english_vocab, audit)
+    out = _apply_multi_phrases(out, multi_phrases, multi_by_len, english_vocab, audit)
     out = _apply_adjacent_split_join(out, single_terms, english_vocab, audit)
 
-    # Step 5B: OOV single-word & hyphenated scan (with 35k+ general English dictionary guard)
+    # Step 5B: OOV single-word & hyphenated scan (with 35k+ general English dictionary guard + memoized length-bucket lookup)
     tokens = re.findall(r"[A-Za-z0-9'/\-]+|\s+|[^\w\s]", out)
     rebuilt: List[str] = []
     prev_word = ""
@@ -371,7 +469,6 @@ def apply_lexicon_correction(
             rebuilt.append(tok)
             continue
 
-        # Allow pure alpha tokens >= 4 chars OR alpha hyphenated compounds >= 6 chars (excluding C4-5 / numeric codes)
         is_alpha_compound = bool(re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z]+)*", tok))
         if not is_alpha_compound or len(tok.replace("-", "")) < 4:
             if tok.strip():
@@ -393,9 +490,11 @@ def apply_lexicon_correction(
             rebuilt.append(tok)
             continue
 
-        # Check consecutive capitalized proper-name pair guard (e.g., "Robin Weissman")
+        # Check consecutive capitalized proper-name pair guard without crossing sentence punctuation/newlines
         next_alpha = ""
         for fwd in tokens[tidx + 1 : tidx + 4]:
+            if "\n" in fwd or any(ch in fwd for ch in ".,;:!?"):
+                break
             if fwd.isalpha():
                 next_alpha = fwd
                 break
@@ -408,44 +507,16 @@ def apply_lexicon_correction(
             rebuilt.append(tok)
             continue
 
-        # Candidate search: exact strict/loose phonetic keys + rapidfuzz top-N across full vocabulary (no first-letter lock)
-        pkey = _phonetic_key(tl)
-        lpkey = _loose_phonetic_key(tl)
-        cands = set(strict_map.get(pkey, [])) | set(loose_map.get(lpkey, []))
-        for c_k, _, _ in process.extract(tl, vocab_keys, scorer=fuzz.ratio, score_cutoff=flag_cutoff - 4.0, limit=8):
-            cands.add(c_k)
-
-        scored: List[Tuple[float, str, int]] = []
-        for c in cands:
-            if _in_same_antonym_group(tl, c):
-                continue
-            sc = fuzz.ratio(tl, c)
-            if _phonetic_key(c) == pkey:
-                sc = min(100.0, sc + 6.0)
-            elif _loose_phonetic_key(c) == lpkey and abs(len(c) - len(tl)) <= 2:
-                sc = min(100.0, sc + 3.0)
-            if sc >= flag_cutoff:
-                ed = Levenshtein.distance(tl, c)
-                scored.append((sc, single_terms[c], ed))
-
-        if not scored:
+        hit = _lookup_oov_token(lex_path_str, st.st_mtime_ns, st.st_size, tl, auto_cutoff, flag_cutoff, min_margin)
+        if hit is None:
             prev_word = tl
             rebuilt.append(tok)
             continue
 
-        scored.sort(key=lambda x: (-x[0], x[2], x[1]))
-        best_score, best_term, best_ed = scored[0]
-        second_score = scored[1][0] if len(scored) > 1 else 0.0
-
-        # Strict length-tiered auto-replace:
-        #   - 4-5 chars: require exact edit_distance == 1 + clear margin + OOV
-        #   - 6+ chars: require edit_distance == 1 with score >= 85.0 OR score >= auto_cutoff (88.0) + clear margin
-        short_ok = (len(tl) <= 5 and best_ed <= 1 and best_score >= 80.0)
-        edit1_oov_ok = (len(tl) >= 6 and best_ed == 1 and best_score >= 85.0)
-        long_ok = (len(tl) >= 6 and best_score >= auto_cutoff)
+        best_term, best_score, top_cands, tier = hit
         name_pair_block = (tok[:1].isupper() and next_alpha[:1].isupper() and best_score < 92.0)
 
-        if (short_ok or edit1_oov_ok or long_ok) and (best_score - second_score) >= min_margin and not name_pair_block:
+        if tier in ("auto_high", "auto") and not name_pair_block:
             rep = _match_case(tok, best_term)
             audit.append(AuditEntry(
                 stage="lexicon",
@@ -464,7 +535,7 @@ def apply_lexicon_correction(
                 original=tok,
                 replacement=best_term,
                 confidence=round(best_score / 100.0, 3),
-                details={"candidates": [t for _, t, _ in scored[:3]]},
+                details={"candidates": list(top_cands)},
             ))
             rebuilt.append(tok)
 

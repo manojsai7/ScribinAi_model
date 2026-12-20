@@ -67,12 +67,12 @@ _MONTH_MAP = {
     "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
 }
 _MONTH_DATE_RE = re.compile(
-    r"\b(January|Jan|February|Feb|March|Mar|April|Apr|May|June|Jun|July|Jul|"
+    r"(?<![\d/-])\b(January|Jan|February|Feb|March|Mar|April|Apr|May|June|Jun|July|Jul|"
     r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)"
-    r"\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{2,4})\b",
+    r"\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{2,4})\b(?![\d/])",
     re.IGNORECASE,
 )
-_FULL_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b")
+_FULL_NUMERIC_DATE_RE = re.compile(r"(?<![\d/-])(\d{1,2})[/-](\d{1,2})[/-]((?:19|20)\d{2})(?![\d/])")
 
 _MULTI_CMD_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\s*\b(?:new|next)\s+paragraph\b[,.]?\s*", re.IGNORECASE), "\n\n"),
@@ -108,7 +108,7 @@ _NON_PAREN_WORDS = {
     "parenteral", "paralysis", "paresthesia", "paraspinal", "paraspinous",
 }
 
-_HYPHEN_ACRONYM_RE = re.compile(r"\b([A-Z])(?:-([A-Z])){2,7}\b")
+_HYPHEN_ACRONYM_RE = re.compile(r"\b([A-Za-z])(?:-([A-Za-z])){2,7}\b")
 
 DEFAULT_CLINICAL_ACRONYMS = {
     "HEENT", "PERRLA", "EOMI", "ACDF", "NTTX", "BTX", "DAO", "NLF",

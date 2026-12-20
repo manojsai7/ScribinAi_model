@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from infer import TranscriberEngine, discover_doctors
 from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
+from pipeline.phi_vault import PhiAuditLogger, PhiVault
 from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
 from pipeline.templates_registry import (
@@ -73,7 +74,15 @@ def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> 
 def _cleanup_expired_session_artifacts() -> Dict[str, int]:
     gen_removed = _purge_expired_generated()
     prior_removed = prior_store.purge_expired(GENERATED_TTL_MINUTES)
-    return {"generated": gen_removed, "prior_docs": prior_removed}
+    phi_removed = phi_vault.purge_expired()
+    if (gen_removed + prior_removed) > 0 and phi_removed == 0:
+        phi_vault.audit_logger.log_event(
+            "PURGE_EXPIRED",
+            "SESSION_ARTIFACTS",
+            purged_count=gen_removed + prior_removed,
+            meta={"source": "cleanup_expired"},
+        )
+    return {"generated": gen_removed, "prior_docs": prior_removed, "phi_sessions": phi_removed}
 
 
 def _clinician_display_name(doctor_id: str) -> str:
@@ -144,6 +153,11 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="ScribinAI Medical ASR Workstation", version="2.0.0", lifespan=_lifespan)
 engine = TranscriberEngine(models_root="models")
 prior_store = PriorDocStore()
+phi_audit_logger = PhiAuditLogger()
+phi_vault = PhiVault(
+    default_ttl_sec=GENERATED_TTL_MINUTES * 60.0 if GENERATED_TTL_MINUTES > 0 else 3600.0,
+    audit_logger=phi_audit_logger,
+)
 
 
 class GenerateDocumentRequest(BaseModel):
@@ -245,9 +259,9 @@ async def transcribe_endpoint(
         result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))
         return result
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=phi_vault.sanitize_error(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {phi_vault.sanitize_error(exc)}") from exc
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -334,7 +348,11 @@ def generate_document(req: GenerateDocumentRequest):
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
 
     _cleanup_expired_session_artifacts()
+    phi_sid = phi_vault.create_session()
     try:
+        # Pre-seed patient_meta values into vault so even early-stage errors scrub them
+        if req.patient_meta:
+            phi_vault.redact_text(phi_sid, "", patient_meta=req.patient_meta)
         structured = structure_clinical_transcript(
             req.transcript,
             req.template_id,
@@ -349,6 +367,8 @@ def generate_document(req: GenerateDocumentRequest):
             templates_dir=TEMPLATES_DIR,
             low_conf_spans=req.low_conf_spans,
             asr_review_flags=req.asr_review_flags,
+            phi_vault=phi_vault,
+            phi_session_id=phi_sid,
         )
         validation = validate_structured_document(
             structured,
@@ -359,11 +379,14 @@ def generate_document(req: GenerateDocumentRequest):
         docx_bytes = render_docx_bytes(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
         txt_str = render_txt(structured, doctor_id=req.doctor_id, templates_dir=TEMPLATES_DIR)
     except KeyError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=phi_vault.sanitize_error(exc, session_id=phi_sid)) from exc
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=phi_vault.sanitize_error(exc, session_id=phi_sid)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Document generation failed: {exc}") from exc
+        safe_err = phi_vault.sanitize_error(exc, session_id=phi_sid)
+        raise HTTPException(status_code=500, detail=f"Document generation failed: {safe_err}") from exc
+    finally:
+        phi_vault.purge_session(phi_sid)
 
     doc_id = f"doc_{uuid.uuid4().hex[:12]}"
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
@@ -385,7 +408,7 @@ def generate_document(req: GenerateDocumentRequest):
 
 @app.delete("/api/session-artifacts")
 def clear_session_artifacts():
-    """Immediately delete all generated draft documents and indexed prior notes."""
+    """Immediately delete all generated draft documents, indexed prior notes, and PHI vault sessions."""
     gen_deleted = 0
     if GENERATED_DIR.is_dir():
         for p in list(GENERATED_DIR.iterdir()):
@@ -396,10 +419,18 @@ def clear_session_artifacts():
                 except OSError:
                     pass
     prior_deleted = prior_store.clear_all()
+    phi_cleared = phi_vault.clear_all()
+    phi_vault.audit_logger.log_event(
+        "PURGE_EXPLICIT",
+        "SESSION_ARTIFACTS",
+        purged_count=gen_deleted + prior_deleted + phi_cleared,
+        meta={"source": "delete_session_artifacts", "status": "cleared"},
+    )
     return {
         "status": "cleared",
         "deleted_generated": gen_deleted,
         "deleted_prior_docs": prior_deleted,
+        "cleared_phi_sessions": phi_cleared,
         "ttl_minutes": GENERATED_TTL_MINUTES,
     }
 

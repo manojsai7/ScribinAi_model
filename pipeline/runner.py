@@ -17,7 +17,7 @@ from pipeline.commands import convert_commands
 from pipeline.filters import filter_segment
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, apply_lexicon_correction, load_medical_lexicon
 from pipeline.normalize import normalize_clinical_numbers
-from postprocess import clean_ws, collapse_body_spelled_acronyms, collapse_spelled_letters, postprocess_prediction
+from postprocess import clean_ws, collapse_body_spelled_acronyms, postprocess_prediction
 
 
 def process_asr_segments(
@@ -38,6 +38,16 @@ def process_asr_segments(
     clean_parts: List[str] = []
 
     effective_date_style = date_style if normalize_dates else "preserve"
+    acronyms = None
+    if apply_lexicon:
+        lex_data = load_medical_lexicon(str(lexicon_path))
+        acronyms = {
+            v.upper()
+            for v in (lex_data.get("single_terms") or {}).values()
+            if v.isupper() and 2 <= len(v) <= 8
+        } or None
+
+    header_done = False
 
     for seg in segments:
         idx = int(seg.get("index", len(processed_segments)))
@@ -86,9 +96,7 @@ def process_asr_segments(
 
         # Stage 5: Guarded medical lexicon correction & body acronym normalization
         if apply_lexicon:
-            lex_data = load_medical_lexicon(str(lexicon_path))
-            acronyms = {v.upper() for v in (lex_data.get("single_terms") or {}).values() if v.isupper() and 2 <= len(v) <= 8}
-            cur_txt = collapse_body_spelled_acronyms(cur_txt, acronyms=acronyms or None)
+            cur_txt = collapse_body_spelled_acronyms(cur_txt, acronyms=acronyms)
             cur_txt, lex_audit = apply_lexicon_correction(cur_txt, lexicon_path=lexicon_path)
             for entry in lex_audit:
                 entry.segment_index = idx
@@ -96,8 +104,9 @@ def process_asr_segments(
                 entry.end_sec = e_sec
             all_audit.extend(lex_audit)
 
-        # Collapse spelled-out patient names cleanly in opening header (for all doctors)
-        if collapse_spelled_header and idx == 0:
+        # Collapse spelled-out patient names cleanly on first kept opening segment
+        if collapse_spelled_header and not header_done:
+            header_done = True
             cur_txt = postprocess_prediction(
                 cur_txt,
                 rewrite_commands=False,

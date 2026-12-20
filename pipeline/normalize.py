@@ -14,11 +14,12 @@ Handles both spoken-word forms and already-formatted EHR notation idempotently:
 """
 from __future__ import annotations
 
+import datetime
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from pipeline import AuditEntry, WordToken
-from postprocess import format_dates_mdyy
+from postprocess import _MONTH_MAP, format_dates_mdyy
 
 _WORD_NUMS: Dict[str, int] = {
     "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
@@ -89,6 +90,58 @@ _AMBIGUOUS_NUM_RE = re.compile(
     r"([CTLS]\d+)-\1|\d+\s*[Mm]0)\b",
     re.IGNORECASE,
 )
+
+_FOUR_PLUS_PART_DATE_RE = re.compile(r"(?:\d{1,4}[/-]){3,}\d{1,4}")
+_HEADER_NUMERIC_DATE_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$")
+_HEADER_MONTH_DATE_RE = re.compile(
+    r"^(January|Jan|February|Feb|March|Mar|April|Apr|May|June|Jun|July|Jul|"
+    r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)"
+    r"\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{2}|\d{4})$",
+    re.IGNORECASE,
+)
+
+
+def _expand_two_digit_year(y2: int, *, prefer_past: bool) -> int:
+    cur_yy = datetime.date.today().year % 100
+    is_prev_century = (y2 > cur_yy) if prefer_past else (y2 > cur_yy + 1)
+    return (1900 + y2) if is_prev_century else (2000 + y2)
+
+
+def normalize_header_date(raw: str, *, prefer_past: bool = False) -> Tuple[str, bool]:
+    """Validate and normalize header dates (MM/DD/YYYY). Rejects 4-part slash dates and invalid calendar dates."""
+    s = (raw or "").strip()
+    if not s:
+        return ("", False)
+    if _FOUR_PLUS_PART_DATE_RE.search(s):
+        return (s, False)
+
+    m_num = _HEADER_NUMERIC_DATE_RE.fullmatch(s)
+    if m_num:
+        mo, da, yr_s = int(m_num.group(1)), int(m_num.group(2)), m_num.group(3)
+        yr = _expand_two_digit_year(int(yr_s), prefer_past=prefer_past) if len(yr_s) == 2 else int(yr_s)
+        if not (1900 <= yr <= 2100):
+            return (s, False)
+        try:
+            datetime.date(yr, mo, da)
+        except ValueError:
+            return (s, False)
+        return (f"{mo:02d}/{da:02d}/{yr:04d}", True)
+
+    m_mon = _HEADER_MONTH_DATE_RE.fullmatch(s)
+    if m_mon:
+        mo = _MONTH_MAP[m_mon.group(1).lower()]
+        da = int(m_mon.group(2))
+        yr_s = m_mon.group(3)
+        yr = _expand_two_digit_year(int(yr_s), prefer_past=prefer_past) if len(yr_s) == 2 else int(yr_s)
+        if not (1900 <= yr <= 2100):
+            return (s, False)
+        try:
+            datetime.date(yr, mo, da)
+        except ValueError:
+            return (s, False)
+        return (f"{mo:02d}/{da:02d}/{yr:04d}", True)
+
+    return (s, False)
 
 
 def _to_int(tok: str) -> Optional[int]:
@@ -225,9 +278,15 @@ def normalize_clinical_numbers(
 
     # 5. Date style alignment (preserve MM/DD/YYYY for Roush/Highsmith unless clinic uses mdyy)
     if date_style == "mdyy":
+        from postprocess import _FULL_NUMERIC_DATE_RE, _MONTH_DATE_RE
         dated = format_dates_mdyy(out)
         if dated != out:
-            log_sub("date_mdyy", out, dated)
+            for d_rx in (_MONTH_DATE_RE, _FULL_NUMERIC_DATE_RE):
+                for dm in d_rx.finditer(out):
+                    raw_dt = dm.group(0)
+                    norm_dt = format_dates_mdyy(raw_dt)
+                    if norm_dt != raw_dt:
+                        log_sub("date_mdyy", raw_dt, norm_dt)
             out = dated
 
     # 6. Flag ambiguous numeric fragments or low-confidence numeric/spine words

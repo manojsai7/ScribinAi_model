@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 from difflib import SequenceMatcher
+from functools import lru_cache
 import inspect
 import json
+import logging
 import os
 import re
 import subprocess
@@ -47,6 +49,7 @@ OVERLAP_SEC = 1.0
 PAD_SEC = 0.25
 DEFAULT_BASE_MODEL = "openai/whisper-large-v3-turbo"
 DEFAULT_BEAM_SIZE = 5
+logger = logging.getLogger(__name__)
 CLINICAL_HOTWORDS = (
     "Cymbalta, duloxetine, rosuvastatin, Celebrex, meclizine, gabapentin, Xeomin, Dysport, "
     "Jeuveau, Sculptra, ACDF, discectomy, rhizotomy, afebrile, HEENT, PERRLA, EOMI, "
@@ -55,13 +58,10 @@ CLINICAL_HOTWORDS = (
 )
 
 
-def _build_clinical_hotwords(lexicon_path: Path | str = Path("lexicon/medical_lexicon.json"), max_terms: int = 120) -> str:
-    """Dynamically build balanced multi-specialty ASR hotwords from the built clinical lexicon."""
-    p = Path(lexicon_path)
-    if not p.is_file():
-        return CLINICAL_HOTWORDS
+@lru_cache(maxsize=4)
+def _build_clinical_hotwords_cached(path_str: str, mtime_ns: int, size: int, max_terms: int) -> str:
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(Path(path_str).read_text(encoding="utf-8"))
         top_freq = list((data.get("top_corpus_terms") or {}).keys())
         singles = data.get("single_terms") or {}
         chosen: List[str] = []
@@ -83,6 +83,15 @@ def _build_clinical_hotwords(lexicon_path: Path | str = Path("lexicon/medical_le
         return ", ".join(chosen) if chosen else CLINICAL_HOTWORDS
     except Exception:
         return CLINICAL_HOTWORDS
+
+
+def _build_clinical_hotwords(lexicon_path: Path | str = Path("lexicon/medical_lexicon.json"), max_terms: int = 120) -> str:
+    """Dynamically build balanced multi-specialty ASR hotwords from the built clinical lexicon."""
+    p = Path(lexicon_path)
+    if not p.is_file():
+        return CLINICAL_HOTWORDS
+    st = p.stat()
+    return _build_clinical_hotwords_cached(str(p.resolve()), st.st_mtime_ns, st.st_size, max_terms)
 
 
 def decode_audio_16k(audio_path: str | Path) -> np.ndarray:
@@ -287,7 +296,7 @@ class TranscriberEngine:
     def __init__(self, models_root: str | Path = "models", base_model_id: str = DEFAULT_BASE_MODEL):
         self.models_root = Path(models_root)
         self.base_model_id = base_model_id
-        self._cache: Dict[Tuple[str, bool], _LoadedBackend] = {}
+        self._cache: Dict[Tuple[str, str, bool], _LoadedBackend] = {}
         self._vad_model: Any = None
 
     def _get_vad(self):
@@ -300,7 +309,7 @@ class TranscriberEngine:
         backend, source = resolve_model_source(
             doctor_id, self.models_root, allow_base_fallback=allow_base_fallback, base_model_id=self.base_model_id
         )
-        key = (backend, source)
+        key = (backend, source, bool(allow_base_fallback))
         if key in self._cache:
             return self._cache[key]
 
@@ -323,10 +332,15 @@ class TranscriberEngine:
                         fe = json.loads(p_cfg.read_text(encoding="utf-8")).get("feature_extractor")
                         if isinstance(fe, dict):
                             (src_dir / "preprocessor_config.json").write_text(json.dumps(fe, indent=2), encoding="utf-8")
+                    except OSError as exc:
+                        logger.warning("Read-only CT2 dir %s; skipping preprocessor_config.json patch: %s", src_dir, exc)
                     except Exception:
                         pass
             if backend == "ct2" and src_dir.is_dir():
-                ensure_ct2_alignment_heads(src_dir, self.models_root / "merged" / doctor_id)
+                try:
+                    ensure_ct2_alignment_heads(src_dir, self.models_root / "merged" / doctor_id)
+                except OSError as exc:
+                    logger.warning("Could not update alignment_heads in %s: %s", src_dir, exc)
                 supports_wt = ct2_has_alignment_heads(src_dir)
             else:
                 supports_wt = True
@@ -384,8 +398,10 @@ class TranscriberEngine:
         offset_sec: float = 0.0,
         initial_prompt: str = "",
         beam_size: int = DEFAULT_BEAM_SIZE,
+        word_timestamps: Optional[bool] = None,
     ) -> Tuple[str, List[WordToken]]:
         if loaded.backend in ("ct2", "ct2_base"):
+            use_wt = bool(loaded.supports_word_timestamps) if word_timestamps is None else bool(word_timestamps and loaded.supports_word_timestamps)
             kw: Dict[str, Any] = {
                 "language": "en",
                 "task": "transcribe",
@@ -394,7 +410,7 @@ class TranscriberEngine:
                 "no_repeat_ngram_size": 5,
                 "suppress_tokens": loaded.suppress_tokens if loaded.suppress_tokens is not None else [],
                 "condition_on_previous_text": False,
-                "word_timestamps": bool(loaded.supports_word_timestamps),
+                "word_timestamps": use_wt,
             }
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = 1.0
@@ -458,9 +474,20 @@ class TranscriberEngine:
         return clean_ws(loaded.processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)[0]), []
 
     def _transcribe_chunk(
-        self, loaded: _LoadedBackend, chunk_audio: np.ndarray, initial_prompt: str = ""
+        self,
+        loaded: _LoadedBackend,
+        chunk_audio: np.ndarray,
+        initial_prompt: str = "",
+        beam_size: int = DEFAULT_BEAM_SIZE,
+        offset_sec: float = 0.0,
     ) -> str:
-        txt, _ = self._transcribe_chunk_with_words(loaded, chunk_audio, initial_prompt=initial_prompt)
+        txt, _ = self._transcribe_chunk_with_words(
+            loaded,
+            chunk_audio,
+            offset_sec=offset_sec,
+            initial_prompt=initial_prompt,
+            beam_size=beam_size,
+        )
         return txt
 
     def transcribe_file(
@@ -474,6 +501,7 @@ class TranscriberEngine:
         apply_lexicon: bool = True,
         allow_base_fallback: bool = False,
         beam_size: int = DEFAULT_BEAM_SIZE,
+        word_timestamps: Optional[bool] = None,
     ) -> Dict[str, Any]:
         t0 = time.time()
         audio = decode_audio_16k(audio_path)
@@ -491,7 +519,12 @@ class TranscriberEngine:
             if len(clip) < int(0.1 * SR) and rms < 1e-4:
                 continue
             raw_seg, words = self._transcribe_chunk_with_words(
-                loaded, clip, offset_sec=s_sec, initial_prompt=initial_prompt, beam_size=beam_size
+                loaded,
+                clip,
+                offset_sec=s_sec,
+                initial_prompt=initial_prompt,
+                beam_size=beam_size,
+                word_timestamps=word_timestamps,
             )
             # Deduplicate boundary overlap if overlapping time window matches trailing tokens of previous segment
             if raw_segments and s_sec < raw_segments[-1]["end_sec"] and raw_seg.strip():
@@ -506,9 +539,11 @@ class TranscriberEngine:
                         best_k = k
                         break
                 if best_k > 0:
+                    prev_end = float(raw_segments[-1]["end_sec"])
                     raw_seg = " ".join(cur_toks[best_k:]).strip()
-                    if len(words) >= best_k:
-                        words = words[best_k:]
+                    if words:
+                        trimmed_by_ts = [w for w in words if float(w.end) > (prev_end - 0.12)]
+                        words = trimmed_by_ts if trimmed_by_ts else words[min(best_k, len(words)):]
             if not raw_seg:
                 continue
             raw_segments.append({

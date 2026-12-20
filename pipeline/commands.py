@@ -89,7 +89,17 @@ def convert_commands(
     out = _TRAILING_DICTATION_CMD_RE.sub("", out)
     for pat, sym in _MULTI_CMD_PATTERNS:
         if pat.search(out):
-            out = pat.sub(sym, out)
+            def _log_multi(m: re.Match[str], rep: str = sym) -> str:
+                rendered = m.expand(rep)
+                audit.append(AuditEntry(
+                    stage="commands",
+                    action="replaced",
+                    reason="dictation_command_multi",
+                    original=m.group(0).strip(),
+                    replacement=rendered.strip() or repr(rendered),
+                ))
+                return rendered
+            out = pat.sub(_log_multi, out)
 
     # Process line-by-line preserving monotonic word timeline cursor across lines
     new_lines: List[str] = []
@@ -111,13 +121,14 @@ def convert_commands(
             if core in ("period", "periods"):
                 blocked = _period_pre_blocked(core, prev_core) or (next_core in _PERIOD_POST_BLOCK)
                 gap_after = gaps[idx]
-                next_starts_sentence = (
+                next_alpha_tok = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", next_tok)
+                next_is_sentence_starter = bool(
                     not next_tok
-                    or next_tok[0].isdigit()
-                    or any(c.isalpha() and c.isupper() for c in next_tok[:2])
+                    or (next_tok[0].isdigit() and not re.match(r"^\d+/\d+$", next_tok))
+                    or (re.match(r"^[A-Z][a-z]+", next_alpha_tok) is not None)
                 )
                 has_pause = (gap_after is not None and gap_after >= pause_threshold_sec)
-                if not blocked and (has_pause or (gap_after is None and next_starts_sentence) or not next_tok):
+                if not blocked and (has_pause or (gap_after is None and next_is_sentence_starter) or not next_tok):
                     if rebuilt:
                         rebuilt[-1] = re.sub(r"[.,:;]+$", "", rebuilt[-1]) + "."
                     else:

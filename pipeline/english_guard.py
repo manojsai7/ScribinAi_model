@@ -9,10 +9,13 @@ foreign scripts cannot be sampled during HF or CTranslate2 (faster-whisper) deco
 from __future__ import annotations
 
 import json
+import logging
 import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Set
+
+logger = logging.getLogger(__name__)
 
 # Keep standard clinical/typographic symbols; suppress all other non-ASCII tokens.
 ALLOWED_NON_ASCII_CHARS: Set[str] = set("°µ–—’‘“”±×÷≤≥•")
@@ -24,13 +27,15 @@ FOREIGN_SCRIPT_RE = re.compile(
     r"[\u0400-\u04FF"  # Cyrillic
     r"\u0590-\u05FF"   # Hebrew
     r"\u0600-\u06FF"   # Arabic
-    r"\u0900-\u097F"   # Devanagari
+    r"\u0900-\u0DFF"   # Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala
     r"\u0E00-\u0E7F"   # Thai
     r"\u1100-\u11FF"   # Hangul Jamo
+    r"\u1200-\u137F"   # Ethiopic
     r"\u3040-\u30FF"   # Hiragana / Katakana
     r"\u3130-\u318F"   # Hangul Compat Jamo
     r"\u4E00-\u9FFF"   # CJK Unified Ideographs
-    r"\uAC00-\uD7AF]"  # Hangul Syllables
+    r"\uAC00-\uD7AF"   # Hangul Syllables
+    r"\U0001F300-\U0001FAFF]"  # Pictographs / Emoji
 )
 
 
@@ -93,23 +98,34 @@ def build_us_english_suppress_tokens(tokenizer_or_path: Any) -> List[int]:
 
 
 @lru_cache(maxsize=8)
+def _cached_suppress_tokens_by_stat(tok_path_str: str, mtime_ns: int, size: int) -> Tuple[int, ...]:
+    ids = build_us_english_suppress_tokens(tok_path_str)
+    return tuple(ids) if ids else ()
+
+
 def get_ct2_suppress_tokens(model_dir_or_id: str) -> List[int]:
-    """Return sorted non-ASCII/foreign-script IDs for faster-whisper (never -1, which suppresses ':'/'/'/'#'/'('/')')."""
+    """Return sorted non-ASCII/foreign-script IDs for faster-whisper, keyed by tokenizer stat."""
     p = Path(model_dir_or_id)
     tok_json: Optional[Path] = None
     if p.is_dir():
         cand = p / "tokenizer.json"
         if cand.is_file():
             tok_json = cand
+        else:
+            # Prefer matching sibling merged/adapter tokenizer for the exact checkpoint name first
+            for sibling_root in (p.parent.parent / "merged" / p.name, p.parent.parent / "adapters" / p.name):
+                sib_tok = sibling_root / "tokenizer.json"
+                if sib_tok.is_file():
+                    tok_json = sib_tok
+                    break
     if tok_json is None:
-        # Fallback to any local adapter tokenizer.json for the same Whisper turbo vocab
         for fallback in sorted(Path("models/adapters").glob("*/tokenizer.json")) if Path("models/adapters").is_dir() else []:
             tok_json = fallback
             break
-    if tok_json is None:
+    if tok_json is None or not tok_json.is_file():
         return []
-    ids = build_us_english_suppress_tokens(tok_json)
-    return ids if ids else []
+    st = tok_json.stat()
+    return list(_cached_suppress_tokens_by_stat(str(tok_json.resolve()), st.st_mtime_ns, st.st_size))
 
 
 def ct2_has_alignment_heads(model_dir: str | Path) -> bool:
@@ -148,7 +164,11 @@ def ensure_ct2_alignment_heads(ct2_dir: str | Path, merged_dir: Optional[str | P
                 heads = gdata.get("alignment_heads")
                 if isinstance(heads, list) and heads:
                     cfg_data["alignment_heads"] = heads
-                    ct2_cfg.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+                    try:
+                        ct2_cfg.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+                    except OSError as exc:
+                        logger.warning("Read-only CT2 config %s; skipping alignment_heads write: %s", ct2_cfg, exc)
+                        return False
                     return True
             except Exception:
                 pass

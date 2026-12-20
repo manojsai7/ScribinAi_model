@@ -49,6 +49,28 @@ _LOOP_RE = re.compile(
 )
 
 
+_GHOST_NORM_PHRASES = {re.sub(r"[^\w\s]", "", p).strip() for p in GHOST_EXACT_PHRASES}
+
+
+def _sync_words_to_text(text: str, words: List[WordToken]) -> List[WordToken]:
+    """Keep cur_words synchronized in order when inline ghost phrases or loops mutate text."""
+    if not words or not text:
+        return []
+    toks = [re.sub(r"[^\w']", "", t.lower()) for t in text.split()]
+    out: List[WordToken] = []
+    wi = 0
+    for tk in toks:
+        if not tk:
+            continue
+        for probe in range(wi, len(words)):
+            wk = re.sub(r"[^\w']", "", words[probe].word.lower())
+            if wk == tk or (len(wk) >= 3 and wk in tk):
+                out.append(words[probe])
+                wi = probe + 1
+                break
+    return out
+
+
 def _collapse_loops(text: str) -> Tuple[str, List[str]]:
     loops: List[str] = []
 
@@ -109,8 +131,9 @@ def filter_segment(
         cur = stripped
         cur_words = [w for w in cur_words if not has_foreign_script(w.word)]
 
-    # 2. Exact ghost phrase segment (e.g. trailing silence hallucination)
-    if cur.lower() in GHOST_EXACT_PHRASES:
+    # 2. Exact ghost phrase segment (e.g. trailing silence hallucination, ignoring punctuation)
+    cur_norm = re.sub(r"[^\w\s]", "", cur.lower()).strip()
+    if cur.lower() in GHOST_EXACT_PHRASES or cur_norm in _GHOST_NORM_PHRASES:
         audit.append(AuditEntry(
             stage="filter",
             action="dropped",
@@ -138,6 +161,7 @@ def filter_segment(
             confidence=avg_prob,
         ))
         cur = stripped
+        cur_words = _sync_words_to_text(cur, cur_words)
         if not cur:
             return "", [], audit
 
@@ -156,6 +180,7 @@ def filter_segment(
             confidence=avg_prob,
         ))
         cur = de_looped
+        cur_words = _sync_words_to_text(cur, cur_words)
 
     # 5. Very low acoustic confidence check (protect numeric/date/dosage tokens from dropping)
     if avg_prob is not None and avg_prob < min_avg_prob:

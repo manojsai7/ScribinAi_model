@@ -73,7 +73,8 @@ CORE_TERMS: List[str] = [
     "hypertension", "hypothyroidism", "dyslipidemia", "hyperlipidemia", "osteoarthritis",
     # Procedures & Surgeries
     "discectomy", "microdiscectomy", "laminotomy", "laminectomy", "laminoplasty",
-    "foraminotomy", "arthroplasty", "arthrodesis", "arthroscopy", "rhizotomy",
+    "foraminotomy", "facetectomy", "subarticular", "subtotal", "tenosynovectomy", "tenovaginectomy",
+    "arthroplasty", "arthrodesis", "arthroscopy", "rhizotomy",
     "corpectomy", "osteotomy", "kyphoplasty", "vertebroplasty", "meniscectomy",
     "chondroplasty", "decompression", "fusion", "hardware", "instrumentation",
     "transforaminal", "interlaminar", "caudal", "radiofrequency", "ablation",
@@ -105,7 +106,9 @@ CORE_TERMS: List[str] = [
     "warfarin", "Coumadin", "Plavix", "clopidogrel", "aspirin", "Betadine", "mupirocin",
     "hydrocortisone", "tretinoin", "clobetasol", "sumatriptan", "topiramate", "meclizine",
     # Multi-word phrases
-    "medial branch blocks", "medial branch block", "transforaminal epidural steroid injection",
+    "medial branch blocks", "medial branch block", "medial facetectomy",
+    "subarticular medial facetectomy", "subtotal medial facetectomy",
+    "transforaminal epidural steroid injection",
     "epidural steroid injection", "radiofrequency ablation", "microdiscectomy with laminotomy",
     "total disc arthroplasty", "anterior cervical discectomy and fusion",
     "lumbar disc disruption", "cervical disc disruption", "straight leg raise",

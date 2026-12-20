@@ -3473,7 +3473,12 @@
     "zerviate": "zerviate",
     "zykadia": "zykadia",
     "zulresso": "zulresso",
-    "mucormycosis": "Mucormycosis"
+    "mucormycosis": "Mucormycosis",
+    "tenosynovectomy": "tenosynovectomy",
+    "tenovaginectomy": "tenovaginectomy",
+    "facetectomy": "facetectomy",
+    "subarticular": "subarticular",
+    "subtotal": "subtotal"
   },
   "multi_phrases": {
     "anterior cervical discectomy and fusion": "anterior cervical discectomy and fusion",
@@ -3505,7 +3510,10 @@
     "straight leg raise": "straight leg raise",
     "thecal sac": "thecal sac",
     "total disc arthroplasty": "total disc arthroplasty",
-    "transforaminal epidural steroid injection": "transforaminal epidural steroid injection"
+    "transforaminal epidural steroid injection": "transforaminal epidural steroid injection",
+    "medial facetectomy": "medial facetectomy",
+    "subarticular medial facetectomy": "subarticular medial facetectomy",
+    "subtotal medial facetectomy": "subtotal medial facetectomy"
   },
   "confusion_map": {
     "rosa vastatin": "rosuvastatin",

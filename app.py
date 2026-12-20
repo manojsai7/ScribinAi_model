@@ -238,7 +238,7 @@ async def transcribe_endpoint(
     apply_lexicon: bool = Form(True),
     initial_prompt: str = Form(""),
     allow_base_fallback: bool = Form(False),
-    decode_mode: str = Form("balanced"),
+    decode_mode: str = Form("accurate"),
 ):
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
     if suffix not in ALLOWED_EXTS:
@@ -257,13 +257,13 @@ async def transcribe_endpoint(
             tmp.write(data)
             tmp_path = tmp.name
 
-        mode = (decode_mode or "balanced").strip().lower()
+        mode = (decode_mode or "accurate").strip().lower()
         if mode == "fast":
             beam_size, use_wt = 1, False
-        elif mode == "accurate":
-            beam_size, use_wt = 5, True
-        else:
+        elif mode == "balanced":
             beam_size, use_wt = 2, True
+        else:
+            beam_size, use_wt = 5, True
 
         result = engine.transcribe_file(
             tmp_path,

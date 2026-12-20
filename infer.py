@@ -412,7 +412,7 @@ class TranscriberEngine:
                 "condition_on_previous_text": False,
                 "word_timestamps": use_wt,
             }
-            if "patience" in loaded.transcribe_params and kw["beam_size"] >= 4:
+            if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = 1.0
             if "repetition_penalty" in loaded.transcribe_params:
                 kw["repetition_penalty"] = 1.05
@@ -422,7 +422,7 @@ class TranscriberEngine:
                 kw["log_prob_threshold"] = -1.5
             if "compression_ratio_threshold" in loaded.transcribe_params:
                 kw["compression_ratio_threshold"] = 2.6
-            if "hotwords" in loaded.transcribe_params and loaded.backend in ("ct2", "ct2_base"):
+            if "hotwords" in loaded.transcribe_params and loaded.backend == "ct2_base":
                 kw["hotwords"] = _build_clinical_hotwords()
             if initial_prompt.strip():
                 kw["initial_prompt"] = initial_prompt.strip()

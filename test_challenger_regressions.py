@@ -337,3 +337,85 @@ def test_auto_repair_po_box_never_leaks_box_number_after_sentence_split(tmp_path
     blob = "\n".join(outbound_payloads)
     assert "11223" not in blob, "Raw PO Box number '11223' leaked to outbound Bedrock payload"
 
+
+def test_term_repair_never_splits_dr_title_or_leaks_prior_sentence_patient_surname(tmp_path, monkeypatch):
+    """Stage 6 term_repair must NOT split 'Dr. <Name>' or omit prior-sentence Patient Name from PhiVault."""
+    import pipeline.term_repair as tr_mod
+
+    captured_payloads: list[str] = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        captured_payloads.append(usr_p)
+        return ({"repairs": []}, {"input_tokens": 10, "output_tokens": 5})
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+
+    vault = PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl"))
+    flags = [
+        {
+            "action": "flagged",
+            "original": "tinnovectomy",
+            "reason": "lexicon_low_confidence_candidate",
+            "details": {"candidates": ["tenosynovectomy", "tenovaginectomy"]},
+        }
+    ]
+
+    # Case 1: "Dr. Marcus Vance" in the same sentence as flagged term
+    tr_mod.repair_flagged_medical_terms(
+        "Dr. Marcus Vance performed tinnovectomy at Mercy Hospital.",
+        asr_review_flags=flags,
+        phi_vault=vault,
+    )
+    assert "Marcus Vance" not in captured_payloads[-1], (
+        f"Raw clinician name leaked due to 'Dr.' split: {captured_payloads[-1]}"
+    )
+
+    # Case 2: Patient Name in sentence 0, surname re-mention in sentence 1 without explicit patient_meta
+    tr_mod.repair_flagged_medical_terms(
+        "Patient Name: Jordan Avery.\nAvery underwent tinnovectomy.",
+        asr_review_flags=flags,
+        phi_vault=vault,
+    )
+    assert "Avery" not in captured_payloads[-1], (
+        f"Raw patient surname leaked when full transcript wasn't pre-redacted: {captured_payloads[-1]}"
+    )
+
+
+def test_lexicon_multi_phrases_preserves_parentheses_from_stage3():
+    """Stage 5 _apply_multi_phrases must preserve surrounding parentheses produced by Stage 3."""
+    from pipeline.lexicon import apply_lexicon_correction
+    from pipeline.runner import run_text_stages_2_to_5
+
+    exact_res = run_text_stages_2_to_5(
+        "Patient underwent parentheses anterior cervical discectomy and fusion in parentheses."
+    )
+    assert "(anterior cervical discectomy and fusion)" in exact_res["clean_text"], exact_res
+
+    fuzzy_out, _ = apply_lexicon_correction("Patient had (subartikular medial facetectomy).")
+    assert fuzzy_out == "Patient had (subarticular medial facetectomy)."
+
+
+def test_lexicon_multi_phrases_matches_after_newline_and_double_space():
+    """Stage 5 multi-word phrase flagging/matching must still trigger immediately after newlines or double spaces."""
+    from pipeline.lexicon import apply_lexicon_correction
+
+    for txt in (
+        "First line.\nSubacral medial facetectomy at L4-5.",
+        "First line\n\nsubacral medial facetectomy at L4-5.",
+        "Subacral  medial facetectomy at L4-5.",
+    ):
+        _, audit = apply_lexicon_correction(txt)
+        flagged = [a for a in audit if a.action == "flagged"]
+        assert len(flagged) == 1, f"Expected single multi-phrase flag for {txt!r}, got {flagged}"
+        assert flagged[0].original.lower() == "subacral medial facetectomy", (
+            f"Expected multi-phrase flag instead of single-token fallback for {txt!r}: {flagged}"
+        )
+
+    # Mixed newline + non-newline occurrences must both be flagged (never silently skipped by skip_intervals)
+    mixed = "Patient had subacral medial facetectomy. First line.\nSubacral medial facetectomy."
+    _, mixed_audit = apply_lexicon_correction(mixed)
+    mixed_flags = [a for a in mixed_audit if a.action == "flagged"]
+    assert len(mixed_flags) == 2, f"Expected both occurrences to be flagged in {mixed!r}, got {mixed_flags}"
+    assert all(a.original.lower() == "subacral medial facetectomy" for a in mixed_flags)
+
+

@@ -15,8 +15,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from difflib import SequenceMatcher
 from functools import lru_cache
+import gc
 import inspect
 import json
 import logging
@@ -52,9 +54,18 @@ DEFAULT_BEAM_SIZE = 5
 logger = logging.getLogger(__name__)
 CLINICAL_HOTWORDS = (
     "Cymbalta, duloxetine, rosuvastatin, Celebrex, meclizine, gabapentin, Xeomin, Dysport, "
-    "Jeuveau, Sculptra, ACDF, discectomy, rhizotomy, afebrile, HEENT, PERRLA, EOMI, "
+    "Jeuveau, Sculptra, ACDF, discectomy, rhizotomy, tenosynovectomy, tenovaginectomy, "
+    "subarticular, subtotal, facetectomy, medial facetectomy, afebrile, HEENT, PERRLA, EOMI, "
     "rhytides, glabella, trachea, nondistended, Spurling, brachioradialis, myelogram, "
     "facet, cervical, lumbar, radiculopathy, spondylolisthesis, osteophyte, foraminal, stenosis"
+)
+_PRIORITY_SURGICAL_HOTWORDS = (
+    "tenosynovectomy",
+    "tenovaginectomy",
+    "subarticular",
+    "subtotal",
+    "facetectomy",
+    "medial facetectomy",
 )
 
 
@@ -64,22 +75,30 @@ def _build_clinical_hotwords_cached(path_str: str, mtime_ns: int, size: int, max
         data = json.loads(Path(path_str).read_text(encoding="utf-8"))
         top_freq = list((data.get("top_corpus_terms") or {}).keys())
         singles = data.get("single_terms") or {}
+        multi_phrases = data.get("multi_phrases") or {}
         chosen: List[str] = []
         seen: Set[str] = set()
+        for term in _PRIORITY_SURGICAL_HOTWORDS:
+            if len(chosen) >= max_terms:
+                break
+            tl = term.lower()
+            if tl not in seen:
+                chosen.append(singles.get(tl) or multi_phrases.get(tl) or term)
+                seen.add(tl)
         for t in top_freq:
+            if len(chosen) >= max_terms // 2:
+                break
             tl = t.lower()
             if tl in singles and len(t) >= 4 and tl not in seen:
                 chosen.append(singles[tl])
                 seen.add(tl)
-            if len(chosen) >= max_terms // 2:
-                break
         for k, v in singles.items():
+            if len(chosen) >= max_terms:
+                break
             if len(v) >= 4 and (v.isupper() or any(suf in k for suf in ("statin", "prazole", "ectomy", "otomy", "plasty", "pathy", "tox", "mab", "nib", "caine", "pam", "pine"))):
                 if k not in seen:
                     chosen.append(v)
                     seen.add(k)
-            if len(chosen) >= max_terms:
-                break
         return ", ".join(chosen) if chosen else CLINICAL_HOTWORDS
     except Exception:
         return CLINICAL_HOTWORDS
@@ -290,13 +309,61 @@ def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
     return "mdyy", "title"
 
 
+def _norm_overlap_token(token: str) -> str:
+    return re.sub(r"[^\w']", "", token.lower())
+
+
+def _trim_overlap_words(
+    words: List[WordToken],
+    trimmed_tokens: List[str],
+    remaining_tokens: List[str],
+    prev_end: float,
+) -> List[WordToken]:
+    """Consume leading WordTokens matching trimmed_tokens so words stay 1:1 with raw_seg."""
+    if not words:
+        return words
+
+    trimmed_norm = "".join(_norm_overlap_token(t) for t in trimmed_tokens)
+    n_words = len(words)
+    wi = 0
+    aligned = False
+
+    if not trimmed_norm:
+        while wi < n_words and wi < len(trimmed_tokens) and not _norm_overlap_token(words[wi].word):
+            wi += 1
+        aligned = wi > 0
+    else:
+        acc = ""
+        probe = 0
+        while probe < n_words:
+            w_norm = _norm_overlap_token(words[probe].word)
+            acc += w_norm
+            probe += 1
+            if acc == trimmed_norm:
+                wi = probe
+                aligned = True
+                break
+            if len(acc) > len(trimmed_norm) or not trimmed_norm.startswith(acc):
+                break
+
+    if aligned:
+        next_rem_is_punct = bool(remaining_tokens) and not _norm_overlap_token(remaining_tokens[0])
+        if not next_rem_is_punct:
+            while wi < n_words and not _norm_overlap_token(words[wi].word):
+                wi += 1
+        return words[wi:]
+
+    trimmed_by_ts = [w for w in words if float(w.end) > (prev_end - 0.12)]
+    return trimmed_by_ts if trimmed_by_ts else words[min(len(trimmed_tokens), len(words)):]
+
+
 class TranscriberEngine:
-    """Lazy-loading, RAM-conscious inference engine caching one active model + Silero VAD."""
+    """Lazy-loading, VRAM-aware LRU inference engine caching active model(s) + Silero VAD."""
 
     def __init__(self, models_root: str | Path = "models", base_model_id: str = DEFAULT_BASE_MODEL):
         self.models_root = Path(models_root)
         self.base_model_id = base_model_id
-        self._cache: Dict[Tuple[str, str, bool], _LoadedBackend] = {}
+        self._cache: OrderedDict[Tuple[str, str, bool], _LoadedBackend] = OrderedDict()
         self._vad_model: Any = None
 
     def _get_vad(self):
@@ -311,14 +378,33 @@ class TranscriberEngine:
         )
         key = (backend, source, bool(allow_base_fallback))
         if key in self._cache:
+            self._cache.move_to_end(key)
             return self._cache[key]
 
-        # Keep at most 1 model loaded in memory on 14 GB laptop RAM
-        self._cache.clear()
         import torch
 
-        has_cuda = torch.cuda.is_available()
+        has_cuda = bool(torch.cuda.is_available())
         device = "cuda" if has_cuda else "cpu"
+        max_cached = 1
+        if has_cuda:
+            try:
+                if torch.cuda.get_device_properties(0).total_memory >= 12 * (1024 ** 3):
+                    max_cached = 3
+            except Exception:
+                max_cached = 1
+
+        evicted_any = False
+        while len(self._cache) >= max_cached:
+            _, evicted = self._cache.popitem(last=False)
+            del evicted
+            evicted_any = True
+        if evicted_any:
+            gc.collect()
+            if has_cuda:
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         date_style, name_case = _read_clinic_style(source)
 
@@ -346,7 +432,7 @@ class TranscriberEngine:
                 supports_wt = True
             compute_type = "float16" if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
-            suppress = get_ct2_suppress_tokens(source)
+            suppress = [] if backend == "ct2" else get_ct2_suppress_tokens(source)
             try:
                 sig_params = set(inspect.signature(fw_model.transcribe).parameters.keys())
             except Exception:
@@ -408,10 +494,12 @@ class TranscriberEngine:
                 "beam_size": max(1, int(beam_size)),
                 "vad_filter": False,
                 "no_repeat_ngram_size": 5,
-                "suppress_tokens": loaded.suppress_tokens if loaded.suppress_tokens is not None else [],
+                "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
                 "condition_on_previous_text": False,
                 "word_timestamps": use_wt,
             }
+            if "temperature" in loaded.transcribe_params:
+                kw["temperature"] = 0.0
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = 1.0
             if "repetition_penalty" in loaded.transcribe_params:
@@ -540,10 +628,11 @@ class TranscriberEngine:
                         break
                 if best_k > 0:
                     prev_end = float(raw_segments[-1]["end_sec"])
-                    raw_seg = " ".join(cur_toks[best_k:]).strip()
+                    trimmed_toks = cur_toks[:best_k]
+                    rem_toks = cur_toks[best_k:]
+                    raw_seg = " ".join(rem_toks).strip()
                     if words:
-                        trimmed_by_ts = [w for w in words if float(w.end) > (prev_end - 0.12)]
-                        words = trimmed_by_ts if trimmed_by_ts else words[min(best_k, len(words)):]
+                        words = _trim_overlap_words(words, trimmed_toks, rem_toks, prev_end)
             if not raw_seg:
                 continue
             raw_segments.append({

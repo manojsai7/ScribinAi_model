@@ -1,6 +1,8 @@
 """Unit tests for Stages 1-5: US-English guard, filters, commands, normalization, and guarded lexicon."""
 from pathlib import Path
 
+import pytest
+
 from pipeline import WordToken
 from pipeline.commands import convert_commands
 from pipeline.english_guard import (
@@ -263,3 +265,85 @@ def test_workstream_a_hardening_edges():
     assert "dictation_command_multi" in reasons
     date_audits = [a for a in out_segs["audit_log"] if a["reason"] == "date_mdyy"]
     assert date_audits and date_audits[0]["original"] == "03/30/1960" and date_audits[0]["replacement"] == "3/30/60"
+
+
+def test_apply_multi_phrases_medial_capitalization_and_protected_positions():
+    from pipeline.lexicon import _apply_multi_phrases, load_english_vocab
+
+    multi_phrases = {
+        "medial facetectomy": "medial facetectomy",
+        "subarticular medial facetectomy": "subarticular medial facetectomy",
+        "subtotal medial facetectomy": "subtotal medial facetectomy",
+        "anterior cervical discectomy and fusion": "anterior cervical discectomy and fusion",
+        "medial branch blocks": "medial branch blocks",
+    }
+    by_len = {
+        2: ["medial facetectomy"],
+        3: ["subarticular medial facetectomy", "subtotal medial facetectomy", "medial branch blocks"],
+        6: ["anterior cervical discectomy and fusion"],
+    }
+    english_vocab = load_english_vocab()
+
+    # 1. Sentence-initial capitalization preserved without spurious 'replaced' audits
+    audit_cap = []
+    cap_in = "Anterior cervical discectomy and fusion was performed. Medial facetectomy."
+    cap_out = _apply_multi_phrases(cap_in, multi_phrases, by_len, english_vocab, audit_cap)
+    assert cap_out == cap_in
+    assert not [a for a in audit_cap if a.action == "replaced"]
+
+    # 2. Phrases containing 'medial' (exact/near-exact) are matched cleanly, not blocked by PROTECTED_CLINICAL_WORDS
+    audit_med = []
+    med_in = "Patient had subartikular medial facetectomy and subtotal medial facetectomy."
+    med_out = _apply_multi_phrases(med_in, multi_phrases, by_len, english_vocab, audit_med)
+    assert "subarticular medial facetectomy" in med_out
+    assert "subtotal medial facetectomy" in med_out
+
+    # 3. Protected positional/laterality words MUST NEVER be flipped
+    for protected_text in (
+        "Patient had lateral facetectomy and lateral branch blocks.",
+        "Posterior cervical discectomy and fusion was discussed.",
+        "Left medial facetectomy and right medial branch blocks.",
+    ):
+        audit_prot = []
+        prot_out = _apply_multi_phrases(protected_text, multi_phrases, by_len, english_vocab, audit_prot)
+        assert prot_out == protected_text
+        assert not [a for a in audit_prot if a.action == "replaced"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Patient underwent right tinnovectomy.",
+        "Left wrist tinnovectomy was performed.",
+    ],
+)
+def test_tinnovectomy_flagged_not_auto_replaced_with_surgical_candidates(text):
+    out, audit = apply_lexicon_correction(text)
+    assert "tinnovectomy" in out  # MUST NOT silently auto-replace ambiguous surgical procedure
+    flagged = [a for a in audit if a.action == "flagged" and a.original.lower() == "tinnovectomy"]
+    assert len(flagged) == 1
+    cands = flagged[0].details.get("candidates", [])
+    assert "tenosynovectomy" in cands
+    assert "tenovaginectomy" in cands
+
+
+def test_subacral_medial_perusectomy_normalizes_and_flags_without_duplicate_single_token_flag():
+    out, audit = apply_lexicon_correction("Patient underwent subacral medial perusectomy at L4-5.")
+    assert "subacral medial facetectomy" in out
+    assert "perusectomy" not in out
+
+    # Multi-phrase flag emitted on 'subacral medial facetectomy' with no duplicate single-token flag on 'subacral'
+    flagged = [a for a in audit if a.action == "flagged"]
+    assert len(flagged) == 1
+    assert flagged[0].original.lower() == "subacral medial facetectomy"
+    cands = flagged[0].details.get("candidates", [])
+    assert "subarticular medial facetectomy" in cands
+    assert "subtotal medial facetectomy" in cands
+
+
+def test_bursectomy_not_corrupted_by_medial_perusectomy_rule():
+    txt = "Patient underwent left subacromial bursectomy and trochanteric bursectomy."
+    out, audit = apply_lexicon_correction(txt)
+    assert out == txt
+    assert "facetectomy" not in out
+    assert not [a for a in audit if a.action == "replaced"]

@@ -23,7 +23,12 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
+from pipeline.lexicon import (
+    DEFAULT_LEXICON_PATH,
+    PROTECTED_CLINICAL_WORDS,
+    _in_same_antonym_group,
+    load_medical_lexicon,
+)
 from pipeline.phi_vault import PhiAuditLogger, PhiVault, VAULT_TOKEN_RE
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, _invoke_bedrock
 
@@ -35,7 +40,27 @@ _PROTECTED_CLINICAL_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+def _split_sentences(text: str) -> List[str]:
+    """Split text on newlines and sentence boundaries without splitting on titles, abbreviations, initials, or list numbers."""
+    out: List[str] = []
+    for raw_line in (text or "").splitlines():
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", ln) if p.strip()]
+        idx = 0
+        while idx < len(parts):
+            cur = parts[idx]
+            while idx + 1 < len(parts) and (
+                re.fullmatch(r"\d{1,2}\.", cur)
+                or re.search(r"(?:^|\s)(?:Mr|Mrs|Ms|Mx|Dr|Prof|St|vs|approx|No|P\.\s*O|e\.g|i\.e)\.$", cur, re.I)
+                or re.search(r"(?:^|\s)(?:[A-Z]|M\.D|D\.O|Ph\.D|Jr|Sr)\.$", cur)
+            ):
+                idx += 1
+                cur = f"{cur} {parts[idx]}"
+            out.append(cur)
+            idx += 1
+    return out
 
 
 def _collect_flagged_terms(
@@ -95,17 +120,15 @@ def _extract_flagged_sentences(text: str, flagged_terms: List[dict]) -> List[Tup
     """Return ONLY [(sent_idx, sentence_text, matching_flag_items)] containing flagged terms."""
     if not text or not flagged_terms:
         return []
-    raw_sents = _SENT_SPLIT_RE.split(text)
+    raw_sents = _split_sentences(text)
     selected: List[Tuple[int, str, List[dict]]] = []
-    for idx, s in enumerate(raw_sents):
-        sc = s.strip()
-        if not sc:
-            continue
+    for idx, sc in enumerate(raw_sents):
         s_low = sc.lower()
         hits = []
         for ft in flagged_terms:
             tl = ft["term"].lower()
-            if re.search(rf"(?<!\w){re.escape(tl)}(?!\w)", s_low):
+            tl_pat = r"[ \t]+".join(re.escape(p) for p in tl.split()) if " " in tl else re.escape(tl)
+            if re.search(rf"(?<!\w){tl_pat}(?!\w)", s_low):
                 hits.append(ft)
         if hits:
             selected.append((idx, sc, hits))
@@ -163,6 +186,18 @@ def _reject_reason_for_edit(
         return "touches_phi_token"
     if _PROTECTED_CLINICAL_VALUE_RE.search(orig) or _PROTECTED_CLINICAL_VALUE_RE.search(rep):
         return "touches_protected_clinical_value"
+    orig_words = re.findall(r"[a-z]+", orig.lower())
+    rep_words = re.findall(r"[a-z]+", rep.lower())
+    if len(orig_words) == 1 and orig_words[0] in PROTECTED_CLINICAL_WORDS:
+        return "touches_protected_clinical_value"
+    if len(orig_words) > 1:
+        for ow in orig_words:
+            if ow in PROTECTED_CLINICAL_WORDS and ow not in rep_words:
+                return "touches_protected_clinical_value"
+        if len(orig_words) == len(rep_words):
+            for ow, rw in zip(orig_words, rep_words):
+                if _in_same_antonym_group(ow, rw) and ow != rw:
+                    return "touches_protected_clinical_value"
     orig_clean = orig.lower().strip(".,;:!?")
     orig_toks = set(re.findall(r"[a-z0-9'\-/]+", orig_clean))
     if orig_clean not in allowed_tokens_low and not (orig_toks and orig_toks.issubset(allowed_tokens_low)):
@@ -201,7 +236,7 @@ def repair_flagged_medical_terms(
             "applied_repairs": [],
             "rejected_repairs": [],
             "sent_sentence_count": 0,
-            "total_sentence_count": len([s for s in _SENT_SPLIT_RE.split(cleaned_transcript or "") if s.strip()]),
+            "total_sentence_count": len(_split_sentences(cleaned_transcript or "")),
             "usage": {},
             "model_id": "none_needed",
             "status": "NO_FLAGGED_SPANS",
@@ -210,9 +245,8 @@ def repair_flagged_medical_terms(
     vault = phi_vault if phi_vault is not None else PhiVault(audit_logger=PhiAuditLogger())
     sid = vault.create_session()
     try:
-        # Pre-seed explicit patient_meta so free-text mentions in flagged sentences are masked
-        if patient_meta:
-            vault.redact_text(sid, "", patient_meta=patient_meta)
+        # Warm PhiVault session on full transcript + patient_meta so cross-sentence surnames/clinicians are always tracked
+        vault.redact_text(sid, cleaned_transcript or "", patient_meta=patient_meta)
 
         redacted_payload_items: List[dict] = []
         lex_terms = load_medical_lexicon(str(lexicon_path)).get("single_terms", {})
@@ -291,7 +325,8 @@ def repair_flagged_medical_terms(
                 })
                 continue
 
-            rx = re.compile(rf"(?<!\w){re.escape(orig)}(?!\w)")
+            rx_pat = r"[ \t]+".join(re.escape(p) for p in orig.split()) if " " in orig else re.escape(orig)
+            rx = re.compile(rf"(?<!\w){rx_pat}(?!\w)")
             new_txt, n_sub = rx.subn(rep, repaired_text, count=1)
             if n_sub:
                 repaired_text = new_txt
@@ -309,7 +344,7 @@ def repair_flagged_medical_terms(
                     "reason": "original_not_found_exact",
                 })
 
-        total_sents = len([s for s in _SENT_SPLIT_RE.split(cleaned_transcript or "") if s.strip()])
+        total_sents = len(_split_sentences(cleaned_transcript or ""))
         return {
             "repaired_text": repaired_text,
             "applied_repairs": applied,

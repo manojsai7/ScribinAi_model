@@ -235,7 +235,7 @@ def _compiled_lexicon_index_cached(
     multi_by_len: Dict[int, List[str]] = {}
     for mk in multi_phrases:
         wc = len(mk.split())
-        if 2 <= wc <= 4:
+        if 2 <= wc <= 5:
             multi_by_len.setdefault(wc, []).append(mk)
 
     return vocab_keys, single_terms, strict_map, loose_map, vocab_by_len, conf_rx, conf_lookup, multi_by_len, multi_phrases
@@ -249,6 +249,35 @@ def _compiled_lexicon_index(path: str):
     return _compiled_lexicon_index_cached(str(p.resolve()), st.st_mtime_ns, st.st_size)
 
 
+_SURGICAL_SUFFIXES: Tuple[str, ...] = ("ectomy", "otomy", "plasty", "pathy", "scopy", "desis")
+
+
+@lru_cache(maxsize=4)
+def _multi_phrase_words_cached(path_str: str, mtime_ns: int, size: int) -> frozenset[str]:
+    _, _, _, _, _, _, _, _, multi_phrases = _compiled_lexicon_index_cached(path_str, mtime_ns, size)
+    return frozenset(w for mk in multi_phrases for w in mk.split())
+
+
+def _has_surgical_affinity(tl: str, c: str) -> bool:
+    for suf in _SURGICAL_SUFFIXES:
+        if tl.endswith(suf) and c.endswith(suf):
+            return True
+    if tl.startswith("sub") and tl.endswith(("al", "ar")) and c.startswith("sub") and c.endswith(("al", "ar")):
+        return True
+    if tl.startswith(("teno", "tinno", "tino")) and c.startswith("teno"):
+        return True
+    return False
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    n = 0
+    for ch_a, ch_b in zip(a, b):
+        if ch_a != ch_b:
+            break
+        n += 1
+    return n
+
+
 @lru_cache(maxsize=4096)
 def _lookup_oov_token(
     lex_path_str: str,
@@ -259,23 +288,34 @@ def _lookup_oov_token(
     flag_cutoff: float,
     min_margin: float,
 ) -> Optional[Tuple[str, float, Tuple[str, ...], str]]:
-    """Memoized fuzzy+phonetic candidate scorer bucketed by word length (len +- 2)."""
+    """Memoized fuzzy+phonetic candidate scorer bucketed by word length (len -3..+4)."""
     _, single_terms, strict_map, loose_map, vocab_by_len, _, _, _, _ = _compiled_lexicon_index_cached(
         lex_path_str, lex_mtime_ns, lex_size
     )
+    multi_phrase_words = _multi_phrase_words_cached(lex_path_str, lex_mtime_ns, lex_size)
     pkey = _phonetic_key(tl)
     lpkey = _loose_phonetic_key(tl)
     cands = set(strict_map.get(pkey, [])) | set(loose_map.get(lpkey, []))
 
     pool: List[str] = []
     tlen = len(tl)
-    for ln in range(max(3, tlen - 2), tlen + 3):
+    for ln in range(max(3, tlen - 3), tlen + 5):
         pool.extend(vocab_by_len.get(ln, ()))
     if pool:
         for c_k, _, _ in process.extract(tl, pool, scorer=fuzz.ratio, score_cutoff=flag_cutoff - 4.0, limit=8):
             cands.add(c_k)
+        if (
+            any(tl.endswith(s) for s in _SURGICAL_SUFFIXES)
+            or (tl.startswith("sub") and tl.endswith(("al", "ar")))
+            or tl.startswith(("teno", "tinno", "tino"))
+        ):
+            surg_pool = [k for k in pool if _has_surgical_affinity(tl, k)]
+            if surg_pool:
+                for c_k, _, _ in process.extract(tl, surg_pool, scorer=fuzz.ratio, score_cutoff=58.0, limit=15):
+                    cands.add(c_k)
 
-    scored: List[Tuple[float, str, int]] = []
+    primary_scored: List[Tuple[float, str, int, str]] = []
+    flag_discovered: List[Tuple[float, str, int, str]] = []
     for c in cands:
         if _in_same_antonym_group(tl, c):
             continue
@@ -284,23 +324,56 @@ def _lookup_oov_token(
             sc = min(100.0, sc + 6.0)
         elif _loose_phonetic_key(c) == lpkey and abs(len(c) - tlen) <= 2:
             sc = min(100.0, sc + 3.0)
+        ed = Levenshtein.distance(tl, c)
         if sc >= flag_cutoff:
-            ed = Levenshtein.distance(tl, c)
-            scored.append((sc, single_terms[c], ed))
+            primary_scored.append((sc, single_terms[c], ed, c))
+        elif _has_surgical_affinity(tl, c) and sc >= 58.0:
+            flag_discovered.append((sc, single_terms[c], ed, c))
 
-    if not scored:
+    if not primary_scored and not flag_discovered:
         return None
-    scored.sort(key=lambda x: (-x[0], x[2], x[1]))
-    best_score, best_term, best_ed = scored[0]
-    second_score = scored[1][0] if len(scored) > 1 else 0.0
-    short_ok = (tlen <= 5 and best_ed <= 1 and best_score >= 80.0)
-    edit1_oov_ok = (tlen >= 6 and best_ed == 1 and best_score >= 85.0)
-    long_ok = (tlen >= 6 and best_score >= auto_cutoff)
-    if (short_ok or edit1_oov_ok or long_ok) and (best_score - second_score) >= min_margin:
-        tier = "auto_high" if best_score >= 92.0 else "auto"
+
+    if primary_scored:
+        primary_scored.sort(key=lambda x: (-x[0], x[2], x[1]))
+        best_score, best_term, best_ed, _ = primary_scored[0]
+        second_score = primary_scored[1][0] if len(primary_scored) > 1 else 0.0
+        short_ok = (tlen <= 5 and best_ed <= 1 and best_score >= 80.0)
+        edit1_oov_ok = (tlen >= 6 and best_ed == 1 and best_score >= 85.0)
+        long_ok = (tlen >= 6 and best_score >= auto_cutoff)
+        if (short_ok or edit1_oov_ok or long_ok) and (best_score - second_score) >= min_margin:
+            tier = "auto_high" if best_score >= 92.0 else "auto"
+            return (best_term, best_score, tuple(t for _, t, _, _ in primary_scored[:3]), tier)
     else:
-        tier = "flag"
-    return (best_term, best_score, tuple(t for _, t, _ in scored[:3]), tier)
+        flag_discovered.sort(key=lambda x: (-x[0], x[2], x[1]))
+        best_score = flag_discovered[0][0]
+
+    all_flag = primary_scored + flag_discovered
+
+    def _flag_rank_key(item: Tuple[float, str, int, str]) -> Tuple[int, float, int, str]:
+        sc, term, ed, ck = item
+        is_teno_pair = tl.startswith(("teno", "tinno", "tino")) and ck.startswith("teno") and any(
+            tl.endswith(s) and ck.endswith(s) for s in _SURGICAL_SUFFIXES
+        )
+        is_core_sub_al = (
+            tl.startswith("sub") and tl.endswith(("al", "ar"))
+            and ck.startswith("sub") and ck.endswith(("al", "ar"))
+            and ck in multi_phrase_words
+        )
+        is_core_suf = (
+            ck in multi_phrase_words
+            and tl[:1] == ck[:1]
+            and any(tl.endswith(s) and ck.endswith(s) for s in _SURGICAL_SUFFIXES)
+        )
+        affinity_tier = 1 if (is_teno_pair or is_core_sub_al or is_core_suf) else 0
+        if affinity_tier > 0:
+            rank_sc = 0.5 * sc + 0.5 * fuzz.partial_ratio(tl, ck) + 2.0 * _common_prefix_len(tl, ck)
+        else:
+            rank_sc = sc
+        return (-affinity_tier, -rank_sc, ed, term)
+
+    all_flag.sort(key=_flag_rank_key)
+    top_cands = tuple(t for _, t, _, _ in all_flag[:3])
+    return (top_cands[0], best_score, top_cands, "flag")
 
 
 def _apply_adjacent_split_join(
@@ -353,59 +426,196 @@ def _apply_adjacent_split_join(
     return "".join(out_toks)
 
 
+def _protected_tokens_preserved(
+    core_words: List[str],
+    cand_words: List[str],
+    known_vocab: Optional[Set[str]] = None,
+) -> bool:
+    if len(core_words) != len(cand_words):
+        return False
+    for cw, cand_w in zip(core_words, cand_words):
+        if cw in PROTECTED_CLINICAL_WORDS and cw != cand_w:
+            return False
+        if _in_same_antonym_group(cw, cand_w) and cw != cand_w:
+            return False
+        if known_vocab and cand_w in PROTECTED_CLINICAL_WORDS and cw != cand_w and cw in known_vocab:
+            return False
+    return True
+
+
 def _apply_multi_phrases(
     text: str,
     multi_phrases: Dict[str, str],
     by_len_cands: Dict[int, List[str]],
     english_vocab: Set[str],
     audit: List[AuditEntry],
+    *,
+    single_terms: Optional[Dict[str, str]] = None,
+    flagged_phrases_out: Optional[List[str]] = None,
 ) -> str:
     """Apply multi_phrases canonicalization when sliding n-gram windows match with high confidence."""
     if not multi_phrases or not by_len_cands:
         return text
 
-    toks = text.split(" ")
-    n = len(toks)
-    out: List[str] = []
-    i = 0
+    known_vocab = set(english_vocab) | set(PROTECTED_CLINICAL_WORDS)
+    if single_terms:
+        known_vocab.update(single_terms.keys())
+
     wc_desc = sorted(by_len_cands.keys(), reverse=True)
-    while i < n:
-        matched = False
-        for wc in wc_desc:
-            if i + wc > n:
-                continue
-            span = toks[i : i + wc]
-            raw_span = " ".join(span)
-            core_words = [re.sub(r"[^\w']", "", w.lower()) for w in span]
-            if any(cw in PROTECTED_CLINICAL_WORDS for cw in core_words):
-                continue
-            clean_low = " ".join(core_words)
-            if clean_low in multi_phrases:
-                canon = multi_phrases[clean_low]
-                if raw_span.rstrip(".,;:!?") != canon:
-                    trail = re.search(r"[.,;:!?]+$", span[-1])
-                    punct = trail.group(0) if trail else ""
-                    out.append(canon + punct)
-                    audit.append(AuditEntry(stage="lexicon", action="replaced", reason="multi_phrase_match", original=raw_span, replacement=canon + punct))
+    rebuilt_segments: List[str] = []
+
+    for seg in re.split(r"(\r?\n+)", text):
+        if not seg:
+            continue
+        if seg[0] in "\r\n":
+            rebuilt_segments.append(seg)
+            continue
+
+        parts = [p for p in re.split(r"([ \t]+)", seg) if p]
+        if not parts:
+            continue
+        lead_ws = parts[0] if parts[0][0] in " \t" else ""
+        idx_p = 1 if lead_ws else 0
+        word_items: List[Tuple[str, str]] = []
+        while idx_p < len(parts):
+            w_tok = parts[idx_p]
+            ws_tok = parts[idx_p + 1] if (idx_p + 1 < len(parts) and parts[idx_p + 1][0] in " \t") else ""
+            word_items.append((w_tok, ws_tok))
+            idx_p += 2 if ws_tok else 1
+
+        n = len(word_items)
+        line_chunks: List[str] = [lead_ws] if lead_ws else []
+        i = 0
+        while i < n:
+            matched = False
+            for wc in wc_desc:
+                if i + wc > n:
+                    continue
+                span_items = word_items[i : i + wc]
+                span_words = [w for w, _ in span_items]
+
+                m_lead = re.match(r"^([^\w']*)", span_words[0])
+                lead_punct = m_lead.group(1) if m_lead else ""
+                first_body = span_words[0][len(lead_punct):]
+                m_trail = re.search(r"([^\w']*)$", span_words[-1])
+                trail_punct = m_trail.group(1) if m_trail else ""
+                last_body = span_words[-1][: len(span_words[-1]) - len(trail_punct)] if trail_punct else span_words[-1]
+
+                if not first_body or not last_body:
+                    continue
+                if re.search(r"[^\w'\-]", first_body) or re.search(r"[^\w'\-]", last_body):
+                    continue
+                if any(re.search(r"[^\w'\-]", w) for w in span_words[1:-1]):
+                    continue
+
+                inner_words = [first_body, *span_words[1:-1], last_body]
+                core_words = [w.lower() for w in inner_words]
+                if any(not cw for cw in core_words):
+                    continue
+
+                raw_span = "".join(w + (ws if k < wc - 1 else "") for k, (w, ws) in enumerate(span_items))
+                raw_inner_norm = " ".join(inner_words)
+                clean_low = " ".join(core_words)
+                after_ws = span_items[-1][1]
+
+                if clean_low in multi_phrases:
+                    canon = multi_phrases[clean_low]
+                    if canon.islower():
+                        if raw_inner_norm.lower() != canon.lower():
+                            rep_inner = _match_case(first_body, canon)
+                            rep_full = lead_punct + rep_inner + trail_punct
+                            line_chunks.append(rep_full + after_ws)
+                            audit.append(AuditEntry(
+                                stage="lexicon",
+                                action="replaced",
+                                reason="multi_phrase_match",
+                                original=raw_span,
+                                replacement=rep_full,
+                            ))
+                        else:
+                            for w, ws in span_items:
+                                line_chunks.append(w + ws)
+                    else:
+                        if raw_inner_norm != canon:
+                            rep_inner = _match_case(first_body, canon)
+                            rep_full = lead_punct + rep_inner + trail_punct
+                            if rep_full != raw_span:
+                                line_chunks.append(rep_full + after_ws)
+                                audit.append(AuditEntry(
+                                    stage="lexicon",
+                                    action="replaced",
+                                    reason="multi_phrase_match",
+                                    original=raw_span,
+                                    replacement=rep_full,
+                                ))
+                            else:
+                                for w, ws in span_items:
+                                    line_chunks.append(w + ws)
+                        else:
+                            for w, ws in span_items:
+                                line_chunks.append(w + ws)
                     i += wc
                     matched = True
                     break
-            elif any(cw and cw not in english_vocab for cw in core_words):
-                res = process.extractOne(clean_low, by_len_cands[wc], scorer=fuzz.ratio, score_cutoff=90.0)
-                if res:
-                    best_k, sc, _ = res
+                elif not any("-" in cw for cw in core_words) and any(
+                    re.fullmatch(r"[a-z']+", cw) and cw not in known_vocab for cw in core_words
+                ):
+                    eligible = [
+                        ck for ck in by_len_cands[wc]
+                        if _protected_tokens_preserved(core_words, ck.split(), known_vocab=known_vocab)
+                    ]
+                    if not eligible:
+                        continue
+                    matches = process.extract(clean_low, eligible, scorer=fuzz.ratio, score_cutoff=72.0, limit=5)
+                    if not matches:
+                        continue
+                    best_k, sc, _ = matches[0]
+                    second_sc = matches[1][1] if len(matches) > 1 else 0.0
                     canon = multi_phrases[best_k]
-                    trail = re.search(r"[.,;:!?]+$", span[-1])
-                    punct = trail.group(0) if trail else ""
-                    out.append(canon + punct)
-                    audit.append(AuditEntry(stage="lexicon", action="replaced", reason="multi_phrase_fuzzy_match", original=raw_span, replacement=canon + punct, confidence=round(sc / 100.0, 3)))
-                    i += wc
-                    matched = True
-                    break
-        if not matched:
-            out.append(toks[i])
-            i += 1
-    return " ".join(out)
+                    if sc >= 90.0 and (len(matches) == 1 or (sc - second_sc) >= 5.0):
+                        rep_inner = _match_case(first_body, canon) if (canon.islower() or first_body[:1].isupper()) else canon
+                        rep_full = lead_punct + rep_inner + trail_punct
+                        if rep_full != raw_span:
+                            line_chunks.append(rep_full + after_ws)
+                            audit.append(AuditEntry(
+                                stage="lexicon",
+                                action="replaced",
+                                reason="multi_phrase_fuzzy_match",
+                                original=raw_span,
+                                replacement=rep_full,
+                                confidence=round(sc / 100.0, 3),
+                            ))
+                        else:
+                            for w, ws in span_items:
+                                line_chunks.append(w + ws)
+                        i += wc
+                        matched = True
+                        break
+                    else:
+                        top_multi_cands = [multi_phrases[k] for k, _, _ in matches[:3]]
+                        for w, ws in span_items:
+                            line_chunks.append(w + ws)
+                        audit.append(AuditEntry(
+                            stage="lexicon",
+                            action="flagged",
+                            reason="lexicon_low_confidence_candidate",
+                            original=raw_inner_norm,
+                            replacement=canon,
+                            confidence=round(sc / 100.0, 3),
+                            details={"candidates": top_multi_cands},
+                        ))
+                        if flagged_phrases_out is not None:
+                            flagged_phrases_out.append(raw_inner_norm)
+                        i += wc
+                        matched = True
+                        break
+            if not matched:
+                w, ws = word_items[i]
+                line_chunks.append(w + ws)
+                i += 1
+        rebuilt_segments.append("".join(line_chunks))
+
+    return "".join(rebuilt_segments)
 
 
 def apply_lexicon_correction(
@@ -454,16 +664,37 @@ def apply_lexicon_correction(
         return out, audit
 
     # Step 5A-2: Multi-word phrase & adjacent 2-token split-word join
-    out = _apply_multi_phrases(out, multi_phrases, multi_by_len, english_vocab, audit)
+    flagged_multi_phrases: List[str] = []
+    out = _apply_multi_phrases(
+        out,
+        multi_phrases,
+        multi_by_len,
+        english_vocab,
+        audit,
+        single_terms=single_terms,
+        flagged_phrases_out=flagged_multi_phrases,
+    )
     out = _apply_adjacent_split_join(out, single_terms, english_vocab, audit)
+
+    skip_intervals: List[Tuple[int, int]] = []
+    for fp in set(flagged_multi_phrases):
+        fp_parts = fp.split()
+        if not fp_parts:
+            continue
+        fp_pat = r"[ \t]+".join(re.escape(w) for w in fp_parts)
+        for m in re.finditer(rf"(?<!\w){fp_pat}(?!\w)", out, re.IGNORECASE):
+            skip_intervals.append((m.start(), m.end()))
 
     # Step 5B: OOV single-word & hyphenated scan (with 35k+ general English dictionary guard + memoized length-bucket lookup)
     tokens = re.findall(r"[A-Za-z0-9'/\-]+|\s+|[^\w\s]", out)
     rebuilt: List[str] = []
     prev_word = ""
     line_is_header = True
+    pos = 0
 
     for tidx, tok in enumerate(tokens):
+        tok_start = pos
+        pos += len(tok)
         if "\n" in tok:
             line_is_header = False
             rebuilt.append(tok)
@@ -479,6 +710,10 @@ def apply_lexicon_correction(
             continue
 
         tl = tok.lower()
+        if skip_intervals and any(s <= tok_start < e for s, e in skip_intervals):
+            prev_word = tl
+            rebuilt.append(tok)
+            continue
         if (
             tl in single_terms
             or tl in PROTECTED_CLINICAL_WORDS

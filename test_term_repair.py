@@ -182,3 +182,130 @@ def test_baa_ack_gate_and_fastapi_repair_terms_endpoint(monkeypatch):
     assert r_noop.status_code == 200
     assert r_noop.json()["status"] == "NO_FLAGGED_SPANS"
     assert r_noop.json()["sent_sentence_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("resolved_teno", "resolved_facet"),
+    [
+        ("tenovaginectomy", "subarticular medial facetectomy"),
+        ("tenosynovectomy", "subtotal medial facetectomy"),
+    ],
+)
+def test_repair_flagged_surgical_terms_single_and_multiword(tmp_path, monkeypatch, resolved_teno, resolved_facet):
+    audit = PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")
+    vault = PhiVault(audit_logger=audit)
+    captured_prompts = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        captured_prompts.append(usr_p)
+        return (
+            {
+                "repairs": [
+                    {
+                        "sentence_index": 2,
+                        "original": "tinnovectomy",
+                        "replacement": resolved_teno,
+                        "confidence": 0.93,
+                        "reason": "context_surgical_term",
+                    },
+                    {
+                        "sentence_index": 2,
+                        "original": "subacral medial facetectomy",
+                        "replacement": resolved_facet,
+                        "confidence": 0.92,
+                        "reason": "context_surgical_phrase",
+                    },
+                ]
+            },
+            {"input_tokens": 120, "output_tokens": 60, "latency_sec": 0.25, "estimated_cost_usd": 0.0001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+
+    transcript = (
+        "Patient Name: Jordan Avery. Record #: 554499.\n"
+        "Routine untouched sentence mentioning follow-up in 4 weeks.\n"
+        "Jordan Avery underwent tinnovectomy and subacral medial facetectomy at L4-5."
+    )
+    flags = [
+        {
+            "action": "flagged",
+            "original": "tinnovectomy",
+            "reason": "lexicon_low_confidence_candidate",
+            "details": {"candidates": ["tenosynovectomy", "tenovaginectomy", "synovectomy"]},
+        },
+        {
+            "action": "flagged",
+            "original": "subacral medial facetectomy",
+            "reason": "lexicon_low_confidence_candidate",
+            "details": {"candidates": ["subarticular medial facetectomy", "subtotal medial facetectomy"]},
+        },
+    ]
+
+    res = tr_mod.repair_flagged_medical_terms(
+        transcript,
+        asr_review_flags=flags,
+        patient_meta={"patient_name": "Jordan Avery", "record_number": "554499"},
+        phi_vault=vault,
+    )
+
+    assert len(captured_prompts) == 1
+    sent_payload = captured_prompts[0]
+    for raw_phi in ("Jordan Avery", "554499", "Routine untouched sentence"):
+        assert raw_phi not in sent_payload
+    assert resolved_teno in sent_payload or "tinnovectomy" in sent_payload
+    assert "subacral medial facetectomy" in sent_payload
+
+    assert res["status"] == "PASS"
+    assert res["rejected_repairs"] == []
+    assert [r["replacement"] for r in res["applied_repairs"]] == [resolved_teno, resolved_facet]
+    assert resolved_teno in res["repaired_text"]
+    assert resolved_facet in res["repaired_text"]
+    assert "Jordan Avery" in res["repaired_text"]
+    assert "L4-5" in res["repaired_text"]
+    assert len(vault._sessions) == 0
+
+
+def test_stage5_flags_integrate_cleanly_with_term_repair_multiword_and_single(tmp_path, monkeypatch):
+    from pipeline.runner import run_text_stages_2_to_5
+
+    stage5 = run_text_stages_2_to_5(
+        "Patient Name: Jordan Avery. Record #: 554499.\n"
+        "He underwent tinnovectomy and subacral medial perusectomy at L4-5."
+    )
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        return (
+            {
+                "repairs": [
+                    {
+                        "sentence_index": 1,
+                        "original": "tinnovectomy",
+                        "replacement": "tenovaginectomy",
+                        "confidence": 0.94,
+                        "reason": "context_surgical_term",
+                    },
+                    {
+                        "sentence_index": 1,
+                        "original": "subacral medial facetectomy",
+                        "replacement": "subarticular medial facetectomy",
+                        "confidence": 0.92,
+                        "reason": "context_surgical_phrase",
+                    },
+                ]
+            },
+            {"input_tokens": 90, "output_tokens": 50, "latency_sec": 0.2, "estimated_cost_usd": 0.0001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+
+    res = tr_mod.repair_flagged_medical_terms(
+        stage5["clean_text"],
+        asr_review_flags=stage5["review_flags"],
+        patient_meta={"patient_name": "Jordan Avery", "record_number": "554499"},
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["status"] == "PASS"
+    assert res["rejected_repairs"] == []
+    assert "tenovaginectomy" in res["repaired_text"]
+    assert "subarticular medial facetectomy" in res["repaired_text"]

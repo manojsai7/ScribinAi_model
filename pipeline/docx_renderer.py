@@ -864,27 +864,50 @@ def _render_clinical_note(doc: docx.Document, spec: TemplateSpec, structured: St
     rendered_imaging_in_slot = False
     rendered_assess_in_table = False
 
-    # 1. Populate Word Table column/cell slots dynamically (horizontal, stacked, inline)
+    # 1. Populate Word Table column/cell slots dynamically (horizontal, stacked, inline, and table salutations)
     for sl in slots:
-        if sl.slot_type == "table_cell" and sl.table_index is not None and sl.row_index is not None and sl.col_index is not None:
+        if sl.table_index is not None and sl.row_index is not None and sl.col_index is not None:
             if sl.table_index < len(doc.tables):
                 tbl = doc.tables[sl.table_index]
                 if sl.row_index < len(tbl.rows) and sl.col_index < len(tbl.rows[sl.row_index].cells):
                     cell = tbl.rows[sl.row_index].cells[sl.col_index]
                     adj_rpr = _first_non_none(_find_adjacent_header_rpr(tbl, sl.row_index, sl.col_index), doc_body_rpr)
-                    rendered_keys.add(sl.key)
-                    if sl.is_list:
-                        items = secs.get(sl.key) or []
-                        if not isinstance(items, list):
-                            items = [ln.strip() for ln in str(items).splitlines() if ln.strip()]
-                        _set_cell_value(cell, sl.label, "", is_list=True, items=items, fallback_rpr=adj_rpr)
-                        if sl.key == "diagnostic_assessment":
-                            rendered_assess_in_table = True
-                    else:
-                        val = flat_sec_map.get(sl.key, "")
-                        _set_cell_value(cell, sl.label, val, fallback_rpr=adj_rpr)
-                        if sl.key == "imaging" and val:
-                            rendered_imaging_in_slot = True
+                    if sl.slot_type == "salutation":
+                        rendered_keys.add(sl.key)
+                        sal_val = flat_sec_map.get(sl.key, "").strip()
+                        if sal_val:
+                            cell_rpr = _first_non_none(_extract_cell_rpr(cell), adj_rpr)
+                            if cell.paragraphs:
+                                for extra_p in list(cell.paragraphs[1:]):
+                                    _remove_para(extra_p)
+                                _set_plain_para_text(cell.paragraphs[0], sal_val, fallback_rpr=cell_rpr)
+                            else:
+                                p0 = cell.add_paragraph(sal_val)
+                                if p0.runs:
+                                    _apply_rpr_to_run(p0.runs[0], cell_rpr)
+                    elif sl.slot_type == "table_cell":
+                        rendered_keys.add(sl.key)
+                        if sl.is_list:
+                            items = secs.get(sl.key) or []
+                            if not isinstance(items, list):
+                                items = [ln.strip() for ln in str(items).splitlines() if ln.strip()]
+                            _set_cell_value(cell, sl.label, "", is_list=True, items=items, fallback_rpr=adj_rpr)
+                            if sl.key == "diagnostic_assessment":
+                                rendered_assess_in_table = True
+                        else:
+                            val = flat_sec_map.get(sl.key, "")
+                            if (
+                                sl.key == "salutation"
+                                and sl.placeholder
+                                and val
+                                and any("{{" in para_full_text(cp) or "[[" in para_full_text(cp) for cp in cell.paragraphs)
+                            ):
+                                for cp in cell.paragraphs:
+                                    _replace_placeholders_in_para(cp, flat_sec_map)
+                            else:
+                                _set_cell_value(cell, sl.label, val, fallback_rpr=adj_rpr)
+                            if sl.key == "imaging" and val:
+                                rendered_imaging_in_slot = True
 
     # Also update {{placeholder}} markers inside any table cell
     for tbl in doc.tables:

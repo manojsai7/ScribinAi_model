@@ -915,7 +915,7 @@ def _fallback_structure(
                 tok = parts[ci]
                 while ci + 1 < len(parts) and (
                     re.fullmatch(r"\d{1,2}\.", tok)
-                    or re.search(r"(?:^|\s)(?:Mr|Mrs|Ms|Mx|Dr|Prof|St|vs|approx|No)\.$", tok, re.I)
+                    or re.search(r"(?:^|\s)(?:Mr|Mrs|Ms|Mx|Dr|Prof|St|vs|approx|No|P\.\s*O)\.$", tok, re.I)
                     or re.search(r"(?:^|\s)(?:[A-Z]|M\.D|D\.O|Ph\.D|Jr|Sr)\.$", tok)
                 ):
                     ci += 1

@@ -62,7 +62,7 @@ def _split_sentences(text: str) -> List[str]:
             cur = parts[idx]
             while idx + 1 < len(parts) and (
                 re.fullmatch(r"\d{1,2}\.", cur)
-                or re.search(r"(?:^|\s)(?:Mr|Mrs|Ms|Mx|Dr|Prof|St|vs|approx|No)\.$", cur, re.I)
+                or re.search(r"(?:^|\s)(?:Mr|Mrs|Ms|Mx|Dr|Prof|St|vs|approx|No|P\.\s*O)\.$", cur, re.I)
                 or re.search(r"(?:^|\s)(?:[A-Z]|M\.D|D\.O|Ph\.D|Jr|Sr)\.$", cur)
             ):
                 idx += 1

@@ -201,3 +201,139 @@ def test_introspect_recognizes_to_whom_this_may_concern_cost_letter(tmp_path):
     spec = introspect_docx_template(tpl_path)
     assert spec.kind == "cost_letter"
     assert "salutation" in spec.sections
+
+
+def test_malformed_four_part_dob_and_doi_flagged_as_needs_review(tmp_path):
+    """4-part slash dates in Date of Birth / Date of Injury must be extracted and flagged as malformed_header_date."""
+    from pipeline.validator import validate_structured_document
+
+    tx = (
+        "Patient Name: Clara Sterling\n"
+        "Record #: 554433\n"
+        "Date: 11/20/2026\n"
+        "Date of Birth: 05/12/31/1980\n"
+        "Date of Injury: 08/01/19/2024\n"
+        "Subjective: Neck pain 6/10.\n"
+        "Treatment/Plan: Follow up in 4 weeks."
+    )
+    doc = structure_clinical_transcript(tx, "columna_followup", use_bedrock=False)
+    val = validate_structured_document(doc, tx)
+    assert val["status"] == "NEEDS_REVIEW"
+    flagged_fields = {i["field"] for i in val["issues"] if i["code"] == "malformed_header_date"}
+    assert "header.dob" in flagged_fields, val
+    assert "header.doi" in flagged_fields, val
+
+
+def test_phi_vault_multiword_clinician_and_dr_x_bare_x_rementions(tmp_path):
+    """Dr. X -> bare X re-mentions and 4-word names like 'Dr. Hendrik Van Der Berg' must NOT leak raw PHI."""
+    vault = PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "audit.jsonl"))
+    sid = vault.create_session()
+    tx = (
+        "Patient Name: Jordan Avery\n"
+        "Record #: 401122\n"
+        "Referred by Dr. Vance and Dr. Hendrik Van Der Berg.\n"
+        "Later Vance and Van Der Berg reviewed the MRI."
+    )
+    redacted, _, _ = vault.redact_text(sid, tx)
+    for raw_name in ("Vance", "Hendrik", "Van Der Berg", "Berg"):
+        assert raw_name not in redacted, f"Raw name {raw_name!r} leaked: {redacted!r}"
+    assert vault.rehydrate(sid, redacted) == tx
+
+
+def test_auto_repair_po_box_never_leaks_box_number_after_sentence_split(tmp_path, monkeypatch):
+    """Pass 2 auto_repair must NOT split 'P.O. Box 11223' and leak raw box number '11223' to Bedrock."""
+    vault = PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "audit.jsonl"))
+    tx = (
+        "Patient Name: Mateo De La Cruz\n"
+        "Record #: 884422\n"
+        "Date: 11/20/2026\n"
+        "Subjective: Neck pain 6/10. Patient receives mail at P.O. Box 11223, Dade County.\n"
+        "Treatment/Plan: Follow up in 4 weeks."
+    )
+
+    outbound_payloads: list[str] = []
+    call_idx = 0
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            nonlocal call_idx
+            call_idx += 1
+            outbound_payloads.append(json.dumps(kwargs, default=str))
+            if call_idx == 1:
+                return {
+                    "output": {
+                        "message": {
+                            "content": [
+                                {
+                                    "toolUse": {
+                                        "input": {
+                                            "header_fields": {"visit_date": "[VISIT_DATE]"},
+                                            "sections": {
+                                                "subjective": "Neck pain 6/10.",
+                                                "diagnostic_assessment": [],
+                                                "treatment_plan": "Follow up in 4 weeks.",
+                                            },
+                                            "extra_sections": [],
+                                            "ros_overrides": {},
+                                            "ros_keep_defaults": True,
+                                            "contextual_repairs": [],
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "usage": {"inputTokens": 100, "outputTokens": 50},
+                    "stopReason": "tool_use",
+                }
+            return {
+                "output": {
+                    "message": {
+                        "content": [
+                            {
+                                "toolUse": {
+                                    "input": {
+                                        "header_fields": {"visit_date": "[VISIT_DATE]"},
+                                        "sections": {
+                                            "subjective": "Neck pain 6/10. Patient receives mail at [ADDRESS_1], [LOC_1].",
+                                            "diagnostic_assessment": [],
+                                            "treatment_plan": "Follow up in 4 weeks.",
+                                        },
+                                        "extra_sections": [],
+                                        "ros_overrides": {},
+                                        "ros_keep_defaults": True,
+                                        "contextual_repairs": [],
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                "usage": {"inputTokens": 120, "outputTokens": 60},
+                "stopReason": "tool_use",
+            }
+
+    class FakeSession:
+        def __init__(self, **kw):
+            pass
+
+        def client(self, *a, **kw):
+            return FakeClient()
+
+    fake_boto3 = types.ModuleType("boto3")
+    fake_boto3.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+
+    structure_clinical_transcript(
+        tx,
+        "columna_followup",
+        doctor_id="DC-22089",
+        use_bedrock=True,
+        auto_repair=True,
+        phi_vault=vault,
+    )
+
+    assert len(outbound_payloads) >= 2
+    blob = "\n".join(outbound_payloads)
+    assert "11223" not in blob, "Raw PO Box number '11223' leaked to outbound Bedrock payload"
+

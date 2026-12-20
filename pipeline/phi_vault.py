@@ -258,7 +258,7 @@ _CLINICAL_ALLOWLIST_LOWER: Set[str] = {
     "impression", "diagnosis", "diagnoses", "treatment", "plan", "subjective",
     "objective", "medications", "allergies", "physical", "examination",
     "imaging", "radiology", "dear", "whom", "concern", "sincerely", "dictated",
-    "proofread", "patient", "record", "date", "birth", "injury", "status",
+    "proofread", "patient", "record", "date", "birth", "injury", "status", "pain",
     "workers", "compensation", "modified", "duty", "columna", "carolina",
     "connecticut", "new", "york", "final", "summary", "history", "office",
     "estimated", "future", "medical", "surgical", "telephone", "note",
@@ -324,10 +324,16 @@ _HEADER_EXTRACTION_RE: Dict[str, Tuple[re.Pattern[str], ...]] = {
         ),
     ),
     "dob": (
-        re.compile(r"\b(?:Date\s+of\s+Birth|DOB)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
+        re.compile(
+            r"\b(?:Date\s+of\s+Birth|DOB)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])",
+            re.I,
+        ),
     ),
     "doi": (
-        re.compile(r"\b(?:Date\s+of\s+Injury|DOI)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
+        re.compile(
+            r"\b(?:Date\s+of\s+Injury|DOI)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])",
+            re.I,
+        ),
     ),
     "referred_by": (
         re.compile(
@@ -471,21 +477,26 @@ _PAT_PHOTO_ID = re.compile(
 )
 
 # Person Names (#1): credentials, titles, and context-anchored names (horizontal whitespace only)
+_PERSON_NON_NAME_CAPS = (
+    r"MRI|CT|MRA|CTA|EMG|NCV|PRP|CPT|Hospital|Clinic|Center|Medical|Surgical|Surgery|"
+    r"Spine|Surgeon|Subjective|Objective|Assessment|Impression|Plan|Treatment|"
+    r"Medications|Allergies|Physical|Imaging|Radiology"
+)
 _PAT_PERSON_CRED = re.compile(
-    r"\b(?:Dr\.?[ \t]+)?[A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+[A-Z][A-Za-z'\-]+){1,2},[ \t]*"
+    r"\b(?:Dr\.?[ \t]+)?[A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){1,4},[ \t]*"
     r"(?:M\.?D\.?|D\.?O\.?|Ph\.?D\.?|PA-C|P\.A\.-C|NP|A\.?R\.?N\.?P\.?|D\.?P\.?M\.?|D\.?C\.?|FACS|F\.A\.C\.S\.?)\b"
 )
 _PAT_PERSON_DR = re.compile(
-    r"\bDr\.?[ \t]+[A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+[A-Z][A-Za-z'\-]+){0,2}\b"
+    rf"\bDr\.?[ \t]+[A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{0,4}}\b"
 )
 _PAT_PERSON_HONORIFIC = re.compile(
-    r"\b(?:Mr|Mrs|Ms|Mx|Miss)\.?[ \t]+([A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z][A-Za-z'\-]+){0,2})\b"
+    rf"\b(?:Mr|Mrs|Ms|Mx|Miss)\.?[ \t]+((?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{0,4}})\b"
 )
 _PAT_PERSON_CONTEXT = re.compile(
     r"\b(?:Referred(?:[ \t]+(?:by|to))?|Ref\.?[ \t]+by|PCP|Primary[ \t]+Care(?:[ \t]+(?:Physician|Provider))?|"
     r"Attorney|Adjuster|Case[ \t]+Manager|Spouse|Wife|Husband|Mother|Father|Daughter|Son|Caregiver|"
     r"Emergency[ \t]+Contact|Witness|Interpreter)[ \t]*(?::|\bis\b|\bwas\b)?[ \t]*"
-    r"([A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+[A-Z][A-Za-z'\-]+){1,2})\b"
+    rf"([A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{1,4}})\b"
 )
 
 _ID_NON_VALUE_WORDS: Set[str] = {
@@ -605,7 +616,7 @@ def _token_ranges(text: str) -> List[Tuple[int, int]]:
 
 
 def _extract_bare_person_cores(surface_name: str) -> List[str]:
-    """Extract bare 'First [M.] Last' cores from honorific/credentialed names for cross-call redaction."""
+    """Extract bare 'First [M.] Last' and surname cores from honorific/credentialed names."""
     s = " ".join((surface_name or "").split()).strip()
     if not s:
         return []
@@ -617,13 +628,28 @@ def _extract_bare_person_cores(surface_name: str) -> List[str]:
         flags=re.I,
     ).strip(" ,.")
     parts = [p for p in s.split() if p]
-    if len(parts) < 2 or _is_clinical_allowlisted(s):
+    if not parts:
         return []
-    cores = [s]
+    if len(parts) == 1:
+        tok = parts[0].strip(".,;")
+        if len(tok) >= 3 and not _is_clinical_allowlisted(tok):
+            return [tok]
+        return []
+    cores: List[str] = []
+    seen_low: Set[str] = set()
+
+    def _push(val: str) -> None:
+        v = val.strip(" ,.")
+        if len(v) >= 3 and v.lower() not in seen_low and not _is_clinical_allowlisted(v):
+            seen_low.add(v.lower())
+            cores.append(v)
+
+    _push(s)
     if len(parts) == 3 and len(parts[1].rstrip(".")) == 1:
-        no_mid = f"{parts[0]} {parts[2]}"
-        if not _is_clinical_allowlisted(no_mid):
-            cores.append(no_mid)
+        _push(f"{parts[0]} {parts[2]}")
+    sur = _extract_surname(s)
+    if sur:
+        _push(sur)
     return cores
 
 
@@ -714,7 +740,7 @@ def _collect_safe_harbor_spans(
     # Deferred bare person names registered from prior honorific/credentialed mentions in this session
     if deferred_person_names:
         for dn in sorted(deferred_person_names, key=len, reverse=True):
-            if len(dn) < 4 or _is_clinical_allowlisted(dn):
+            if len(dn) < 3 or _is_clinical_allowlisted(dn):
                 continue
             for m in re.finditer(rf"\b{re.escape(dn)}\b", t, flags=re.IGNORECASE):
                 if _overlaps_any(m.start(), m.end(), preserved_ranges):
@@ -868,14 +894,14 @@ def _collect_safe_harbor_spans(
         if not _is_clinical_allowlisted(name_part):
             _add(m.start(1), m.end(1), "PERSON", "PERSON", None, priority=79)
 
-    # Same-call bare person core propagation (e.g. "Dr. Marcus Vance" -> later bare "Marcus Vance")
+    # Same-call bare person core propagation (e.g. "Dr. Marcus Vance" -> later bare "Marcus Vance", "Dr. Vance" -> "Vance")
     seen_cores: Set[str] = {dn.lower() for dn in (deferred_person_names or ())}
     same_call_cores: List[str] = []
     for c in candidates[step10_start:]:
         if c.category != "PERSON":
             continue
         for core in _extract_bare_person_cores(c.raw_value):
-            if len(core) >= 4 and core.lower() not in seen_cores and not _is_clinical_allowlisted(core):
+            if len(core) >= 3 and core.lower() not in seen_cores and not _is_clinical_allowlisted(core):
                 seen_cores.add(core.lower())
                 same_call_cores.append(core)
     for core in sorted(same_call_cores, key=len, reverse=True):

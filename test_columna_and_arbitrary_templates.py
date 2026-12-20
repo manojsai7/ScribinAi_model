@@ -23,6 +23,7 @@ import re
 import sys
 import types
 import zipfile
+from dataclasses import replace as dc_replace
 from pathlib import Path
 
 import docx
@@ -36,7 +37,7 @@ import pipeline.structurer as st_mod
 from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
 from pipeline.structurer import structure_clinical_transcript
-from pipeline.templates_registry import TEMPLATES_DIR, discover_templates, para_full_text, scrub_docx_template_bytes
+from pipeline.templates_registry import TEMPLATES_DIR, discover_templates, get_template, para_full_text, scrub_docx_template_bytes
 from pipeline.validator import validate_structured_document
 
 
@@ -636,3 +637,104 @@ def test_app_sanitized_http_exception_and_session_audit_cleanup(tmp_path, monkey
     audit_txt = audit_path.read_text(encoding="utf-8")
     for raw_phi in ("Mateo Vargas", "991122", "123-45-6789", "407-555-0199", "mvargas@example.org"):
         assert raw_phi not in audit_txt
+
+
+def test_table_cell_salutation_end_to_end_and_placeholder_and_empty_salutation(tmp_path):
+    tpl_dir = tmp_path / "tbl_sal_tpls"
+    tpl_dir.mkdir()
+
+    # 1. Arbitrary letter template with "Dear Mr." salutation inside a formatted table cell (plus extra cell paragraph)
+    d = docx.Document()
+    tbl = d.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Patient Name:"
+    tbl.cell(0, 1).text = "____"
+    sal_cell = tbl.cell(1, 0)
+    r_sal = sal_cell.paragraphs[0].add_run("Dear Mr.")
+    r_sal.font.name = "Georgia"
+    r_sal.font.size = Pt(11)
+    r_sal.italic = True
+    sal_cell.add_paragraph("extra spacer line inside cell")
+    tbl.cell(1, 1).text = "Date:"
+
+    _add_liberation_para(d, "Below is your summary of your history in my office:", bold=True)
+    _add_liberation_para(d, "")
+    _add_liberation_para(d, "Final Diagnoses:", bold=True)
+    _add_liberation_para(d, "")
+    _add_liberation_para(d, "Thomas F. Roush, M.D.", bold=False)
+    d.save(str(tpl_dir / "Table_Salutation_Letter.docx"))
+
+    spec = get_template("table_salutation_letter", templates_dir=tpl_dir)
+    sal_slot = spec.slot_map()["salutation"]
+    assert sal_slot.slot_type == "salutation"
+    assert sal_slot.table_index == 0
+    assert sal_slot.row_index == 1
+    assert sal_slot.col_index == 0
+
+    tx = (
+        "Patient Name: Mateo Vargas. Date: 11/18/2026. "
+        "Dear Mr. Vargas: "
+        "Below is your summary of your history in my office: "
+        "Patient continues to improve following cervical epidural injection. "
+        "Final Diagnoses: "
+        "1. Cervical disc displacement at C5-C6."
+    )
+    structured = structure_clinical_transcript(
+        tx,
+        "table_salutation_letter",
+        doctor_id="DC-22089",
+        use_bedrock=False,
+        templates_dir=tpl_dir,
+    )
+    assert structured.sections["salutation"] == "Dear Mr. Vargas:"
+
+    val = validate_structured_document(structured, tx, templates_dir=tpl_dir)
+    assert val["status"] == "PASS", val
+
+    out_bytes = render_docx_bytes(structured, doctor_id="DC-22089", templates_dir=tpl_dir)
+    out_doc = docx.Document(io.BytesIO(out_bytes))
+    out_cell = out_doc.tables[0].rows[1].cells[0]
+    assert out_cell.text.strip() == "Dear Mr. Vargas:"
+    assert "Dear Mr.:" not in out_cell.text
+    assert "Salutation:" not in out_cell.text
+    assert len(out_cell.paragraphs) == 1
+    assert out_cell.paragraphs[0].runs[0].font.name == "Georgia"
+    assert out_cell.paragraphs[0].runs[0].font.size == Pt(11)
+    assert out_cell.paragraphs[0].runs[0].italic is True
+    assert "11/18/2026" in out_doc.tables[0].rows[1].cells[1].text
+
+    # Empty salutation leaves plain "Dear Mr." table cell text untouched gracefully
+    empty_sal_doc = dc_replace(structured, sections={**structured.sections, "salutation": ""})
+    empty_out = docx.Document(io.BytesIO(render_docx_bytes(empty_sal_doc, doctor_id="DC-22089", templates_dir=tpl_dir)))
+    assert empty_out.tables[0].rows[1].cells[0].paragraphs[0].text.strip() == "Dear Mr."
+
+    # 2. {{salutation}} placeholder inside a table cell preserves formatting cleanly
+    d_ph = docx.Document()
+    tbl_ph = d_ph.add_table(rows=1, cols=2)
+    r_ph = tbl_ph.cell(0, 0).paragraphs[0].add_run("{{salutation}}")
+    r_ph.font.name = "Georgia"
+    r_ph.font.size = Pt(11)
+    r_ph.bold = True
+    tbl_ph.cell(0, 1).text = "Patient Name:"
+    _add_liberation_para(d_ph, "Below is your summary of your history in my office:", bold=True)
+    _add_liberation_para(d_ph, "")
+    d_ph.save(str(tpl_dir / "Table_Placeholder_Salutation.docx"))
+
+    ph_structured = structure_clinical_transcript(
+        "Patient Name: Mateo Vargas. Dear Mr. Vargas: Below is your summary of your history in my office: Doing well.",
+        "table_placeholder_salutation",
+        doctor_id="DC-22089",
+        use_bedrock=False,
+        templates_dir=tpl_dir,
+    )
+    ph_val = validate_structured_document(
+        ph_structured,
+        "Patient Name: Mateo Vargas. Dear Mr. Vargas: Below is your summary of your history in my office: Doing well.",
+        templates_dir=tpl_dir,
+    )
+    assert ph_val["status"] == "PASS", ph_val
+    ph_out = docx.Document(io.BytesIO(render_docx_bytes(ph_structured, doctor_id="DC-22089", templates_dir=tpl_dir)))
+    ph_cell = ph_out.tables[0].rows[0].cells[0]
+    assert ph_cell.text.strip() == "Dear Mr. Vargas:"
+    assert ph_cell.paragraphs[0].runs[0].font.name == "Georgia"
+    assert ph_cell.paragraphs[0].runs[0].font.size == Pt(11)
+    assert ph_cell.paragraphs[0].runs[0].bold is True

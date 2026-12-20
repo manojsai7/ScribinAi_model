@@ -449,3 +449,48 @@ def test_phi_vault_multiword_surname_tokenization_and_rehydration(tmp_path):
     assert vault.rehydrate(sid4, red4) == t4
 
 
+def test_phi_vault_four_part_dob_and_doi_header_extraction(tmp_path):
+    vault = PhiVault(log_path=tmp_path / "audit.jsonl")
+    sid = vault.create_session()
+    txt = (
+        "Patient Name: Clara Sterling\n"
+        "Record #: 554433\n"
+        "Date: 11/20/2026\n"
+        "Date of Birth: 05/12/31/1980\n"
+        "Date of Injury: 08-01-19-2024\n"
+        "Subjective: Neck pain 6/10."
+    )
+    red, meta, _ = vault.redact_text(sid, txt)
+    assert meta["dob"] == "05/12/31/1980"
+    assert meta["doi"] == "08-01-19-2024"
+    assert "[DOB]" in red
+    assert "[DOI]" in red
+    assert "05/12/31/1980" not in red
+    assert "08-01-19-2024" not in red
+    assert vault.rehydrate(sid, red) == txt
+
+
+def test_phi_vault_single_and_multiword_clinician_bare_rementions_and_allowlist(tmp_path):
+    vault = PhiVault(log_path=tmp_path / "audit.jsonl")
+    sid = vault.create_session()
+    txt = (
+        "Patient Name: Jordan Avery\n"
+        "Referred by Dr. Vance and Dr. Hendrik Van Der Berg.\n"
+        "Later Vance and Van Der Berg reviewed the MRI.\n"
+        "Physical Exam: Spurling, Hoffmann, Normal, General, Spine, Pain 6/10."
+    )
+    red, _, _ = vault.redact_text(sid, txt)
+    for raw in ("Vance", "Hendrik", "Van Der Berg", "Berg"):
+        assert raw not in red, f"Leaked {raw!r}: {red}"
+    for preserved in ("MRI", "Spurling", "Hoffmann", "Normal", "General", "Spine", "Pain", "6/10"):
+        assert preserved in red, f"Allowlisted term {preserved!r} redacted: {red}"
+    assert vault.rehydrate(sid, red) == txt
+
+    # Subsequent redact_value (e.g. low_conf_spans) also scrubs bare 'Vance' and 'Van Der Berg'
+    red_spans = vault.redact_value(sid, [{"word": "Vance"}, {"word": "Van Der Berg"}])
+    assert red_spans[0]["word"] != "Vance"
+    assert red_spans[1]["word"] != "Van Der Berg"
+    assert vault.rehydrate(sid, red_spans) == [{"word": "Vance"}, {"word": "Van Der Berg"}]
+
+
+

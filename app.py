@@ -227,6 +227,7 @@ async def transcribe_endpoint(
     apply_lexicon: bool = Form(True),
     initial_prompt: str = Form(""),
     allow_base_fallback: bool = Form(False),
+    decode_mode: str = Form("balanced"),
 ):
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
     if suffix not in ALLOWED_EXTS:
@@ -245,6 +246,14 @@ async def transcribe_endpoint(
             tmp.write(data)
             tmp_path = tmp.name
 
+        mode = (decode_mode or "balanced").strip().lower()
+        if mode == "fast":
+            beam_size, use_wt = 1, False
+        elif mode == "accurate":
+            beam_size, use_wt = 5, True
+        else:
+            beam_size, use_wt = 2, True
+
         result = engine.transcribe_file(
             tmp_path,
             doctor_id=doctor_id.strip() or "DC-22248",
@@ -254,6 +263,8 @@ async def transcribe_endpoint(
             normalize_dates=normalize_dates,
             apply_lexicon=apply_lexicon,
             allow_base_fallback=allow_base_fallback,
+            beam_size=beam_size,
+            word_timestamps=use_wt,
         )
         result["filename"] = file.filename or f"mic_recording{suffix}"
         result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))

@@ -347,3 +347,43 @@ def test_bursectomy_not_corrupted_by_medial_perusectomy_rule():
     assert out == txt
     assert "facetectomy" not in out
     assert not [a for a in audit if a.action == "replaced"]
+
+
+def test_isolated_nexline_command_converts_and_flags():
+    out, audit = convert_commands("Cervical spine MRI reviewed. Nexline Lumbar spine MRI reviewed.")
+    assert "Nexline" not in out
+    assert "\n" in out
+    flagged = [a for a in audit if a.reason == "asr_nexline_command"]
+    assert len(flagged) == 1
+    assert flagged[0].action == "flagged"
+    assert flagged[0].original.lower() == "nexline"
+
+
+def test_medical_lexicon_contains_canonical_terms_and_no_hallucination_rules():
+    import json
+    from pathlib import Path
+
+    data = json.loads(Path("lexicon/medical_lexicon.json").read_text(encoding="utf-8"))
+    single = {t.lower() for t in data.get("single_terms", [])}
+    phrases = {p.lower() for p in data.get("multi_phrases", [])}
+    cmap = {k.lower(): v.lower() for k, v in data.get("confusion_map", {}).items()}
+
+    assert "corticosteroid" in single
+    for expected in (
+        "lumbar epidural steroid injection",
+        "intraarticular corticosteroid injection",
+        "quadratus lumborum",
+        "supraspinatus tendon insertion",
+        "impingement sign",
+        "cross arm adduction test",
+        "maximal discectomy",
+        "labral repair",
+        "capsular structures",
+        "lumbar lordosis",
+        "normocephalic and atraumatic",
+        "minimal to moderate relief",
+    ):
+        assert expected in phrases, f"Missing canonical phrase: {expected}"
+
+    for garbage in ("beating orcs", "rectal steroid", "velococin"):
+        assert all(garbage not in k for k in cmap), f"Unexpected hallucination rule: {garbage}"

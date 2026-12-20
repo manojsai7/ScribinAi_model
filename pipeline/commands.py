@@ -101,6 +101,20 @@ def convert_commands(
                 return rendered
             out = pat.sub(_log_multi, out)
 
+    # Convert isolated ASR 'Nexline' between sentences/clauses (never inside medication names)
+    nexline_rx = re.compile(r"(?:^|(?<=[.,;:!?])\s+|\s+)\bNexline\b[.,]?\s*", re.IGNORECASE)
+    if nexline_rx.search(out):
+        def _log_nex(m: re.Match[str]) -> str:
+            audit.append(AuditEntry(
+                stage="commands",
+                action="flagged",
+                reason="asr_nexline_command",
+                original=m.group(0).strip(),
+                replacement="\\n",
+            ))
+            return "\n"
+        out = nexline_rx.sub(_log_nex, out)
+
     # Process line-by-line preserving monotonic word timeline cursor across lines
     new_lines: List[str] = []
     word_cursor = 0

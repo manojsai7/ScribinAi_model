@@ -398,6 +398,79 @@ def validate_structured_document(
             "message": f"Structured output missing template keys: {missing_keys}",
         })
 
+    # Clinical safety anomaly guards (flag NEEDS_REVIEW; never guess/silently rewrite)
+    all_placed_joined = "\n".join(t for _, t in placed_texts)
+    # 1. Repeated / malformed spine level chains (e.g., C3-C4-C4-C5, C6-C6, L4-5/4)
+    for m_sp in re.finditer(r"\b([CTLS]\d+)-\1\b|\b[CTLS]\d+-\d+/\d+\b", all_placed_joined, re.I):
+        issues.append({
+            "code": "malformed_spine_chain",
+            "field": "spine_levels",
+            "value": m_sp.group(0),
+            "message": f"Malformed or repeated spine level '{m_sp.group(0)}' requires clinician review.",
+        })
+    # 2. Impossible motor strength fractions (e.g., 1/2/5)
+    for m_st in re.finditer(r"\b[0-5]/[0-5]/5\b", all_placed_joined):
+        issues.append({
+            "code": "invalid_strength_fraction",
+            "field": "physical_exam",
+            "value": m_st.group(0),
+            "message": f"Invalid strength grading '{m_st.group(0)}' requires clinician review.",
+        })
+    # 3. Allergy negation flip / unnamed drug allergy guard (NKDA flipped to 'drug allergies' or garbled 'endocrine allergy')
+    alg_val = str(doc.sections.get("allergies") or "").strip()
+    if alg_val and doc.provenance.get("allergies") not in ("TEMPLATE_DEFAULT", "TEMPLATE_EMPTY_POLICY", "NOT_DICTATED"):
+        alg_low = alg_val.lower()
+        has_neg = bool(re.search(r"\b(?:no|none|denies|negative|nkda|nka)\b", alg_low))
+        if (not has_neg and re.fullmatch(r"(?:the\s+patient\s+has\s+)?(?:known\s+)?drug\s+allerg(?:y|ies)\.?|drug\s+allerg(?:y|ies)\.?", alg_low)) or re.search(
+            r"\b(?:endocrine\s+allerg|drug\s+addicts?)\b", alg_low
+        ):
+            issues.append({
+                "code": "allergy_negation_review",
+                "field": "allergies",
+                "value": alg_val[:80],
+                "message": "Allergies line appears to contain a negation flip or garbled allergen; verify against audio.",
+            })
+    # 4. Known high-risk ASR garble/dictation artifacts
+    for m_art in re.finditer(
+        r"\b(?:rectal\s+steroid|nexline|via\s+systems\s+macro|initiative\s+of\s+systems|beating\s+orcs|take\s+over\s+to\s+us\s+today|post-?coop\s+steroid|prostate\s+cervical|persorality)\b",
+        all_placed_joined,
+        re.I,
+    ):
+        issues.append({
+            "code": "asr_artifact_review",
+            "field": "transcript_quality",
+            "value": m_art.group(0),
+            "message": f"Suspicious ASR artifact '{m_art.group(0)}' detected; verify against audio.",
+        })
+    # 5. Empty Final Diagnoses / Diagnostic Assessment when transcript clearly contains diagnoses
+    if "diagnostic_assessment" in expected_keys:
+        diag_val = doc.sections.get("diagnostic_assessment")
+        diag_empty = not diag_val or (isinstance(diag_val, list) and not any(str(x).strip() for x in diag_val))
+        if diag_empty and re.search(
+            r"\b(?:final\s+diagnos(?:es|is)|diagnostic\s+(?:assessment|impression)|disc\s+disruption|radiculopathy|herniation|spondylolisthesis)\b",
+            cleaned_transcript or "",
+            re.I,
+        ):
+            issues.append({
+                "code": "missing_final_diagnoses",
+                "field": "diagnostic_assessment",
+                "value": "",
+                "message": "Diagnoses appear in transcript but Diagnostic Assessment / Final Diagnoses is empty.",
+            })
+    # 6. Salutation gender contradiction check
+    sal_val = str(doc.sections.get("salutation") or "").strip()
+    if sal_val:
+        tx_low = (cleaned_transcript or "").lower()
+        is_fem_tx = bool(re.search(r"\byear[- ]old\b.{0,25}\bfemale\b|\b(?:female|woman)\s+patient\b", tx_low))
+        is_male_tx = bool(re.search(r"\byear[- ]old\b.{0,25}\bmale\b|\b(?:male|gentleman)\s+patient\b", tx_low))
+        if (is_fem_tx and re.match(r"^Dear\s+Mr\.?\b", sal_val, re.I)) or (is_male_tx and re.match(r"^Dear\s+(?:Ms|Mrs)\.?\b", sal_val, re.I)):
+            issues.append({
+                "code": "salutation_gender_conflict",
+                "field": "salutation",
+                "value": sal_val,
+                "message": f"Salutation '{sal_val}' conflicts with stated patient sex in transcript.",
+            })
+
     has_unresolved_flags = any(
         f.get("action") == "flagged"
         and str(f.get("original") or "").strip().lower() not in approved_repair_origs

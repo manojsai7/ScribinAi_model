@@ -466,7 +466,8 @@ def _build_prompts(
         "- Do NOT copy opening '[PATIENT_NAME]' / 'Record [RECORD_ID]' / 'Medicare [RECORD_ID]' headers into Subjective or Chief Complaint.\n"
         "- For 'header_fields': return '' for any header field NOT explicitly stated in CLEANED TRANSCRIPT; NEVER write '<UNKNOWN>', 'N/A', 'None', or repeat the field label.\n"
         "- Place EVERY clinical sentence from CLEANED TRANSCRIPT into its matching template field (mapping semantic heading variants directly into the matching slot, and using 'extra_sections' only if absent from template), honoring spoken section commands.\n"
-        "- Preserve multi-paragraph narrative breaks ('\\n\\n') on narrative prose fields rather than forcing bullets.\n"
+        "- Preserve multi-paragraph narrative breaks ('\\n\\n') on narrative prose fields rather than forcing bullets or merging all sections into 1-2 dense blocks.\n"
+        "- Match salutation honorific ('Mr.' vs 'Ms.') to the patient's stated sex/pronouns in CLEANED TRANSCRIPT (e.g. '46-year-old female' -> 'Dear Ms. [PATIENT_SURNAME]:').\n"
         "- For Review of Systems: put ONLY explicitly dictated/modified subsystems in 'ros_overrides'. Leave untouched subsystems out."
     )
     return system_prompt, user_prompt
@@ -714,10 +715,30 @@ def _complete_salutation_value(
     if tpl_lbl.lower().startswith(("to whom it may concern", "to whom this may concern")) and not re.match(r"^Dear\b", s, re.I):
         return tpl_lbl if tpl_lbl.endswith(":") else f"{tpl_lbl}:"
 
-    # Check if already complete (Dear <Title> <Surname>)
+    # Determine honorific title: explicit 'Dr.'/'Mx.' kept; otherwise transcript gender cues override generic template 'Mr.'
+    t_low = f" {transcript_text or ''} ".lower()
+    fem_hits = len(re.findall(r"\b(?:female|woman|she|her|hers|ms\.?|mrs\.?)\b", t_low))
+    male_hits = len(re.findall(r"\b(?:male|man|gentleman|he|him|his|mr\.?)\b", t_low))
+    explicit_female = bool(re.search(r"\byear[- ]old\b.{0,25}\bfemale\b|\b(?:female|woman)\s+patient\b", t_low))
+    explicit_male = bool(re.search(r"\byear[- ]old\b.{0,25}\bmale\b|\b(?:male|gentleman)\s+patient\b", t_low))
+    inferred_title = ""
+    if explicit_female or (fem_hits >= 2 and fem_hits > 2 * male_hits) or (fem_hits > 0 and male_hits == 0):
+        inferred_title = "Mrs." if re.search(r"\bmrs\.?\b", t_low) else "Ms."
+    elif explicit_male or (male_hits >= 2 and male_hits > 2 * fem_hits) or (male_hits > 0 and fem_hits == 0):
+        inferred_title = "Mr."
+
+    # If already complete (Dear <Title> <Surname>), correct Mr./Ms. gender contradictions when transcript is unambiguous
     if s and not re.fullmatch(r"Dear\s*(?:(?:Mr|Ms|Mrs|Mx|Dr)\.?)?\s*:?", s, re.I):
-        if re.match(r"^Dear\s+(?:Mr|Ms|Mrs|Mx|Dr)\.?\s+\S+", s, re.I) and not s.endswith((":", ",")):
-            return s.rstrip(".") + ":"
+        m_full = re.match(r"^(Dear\s+)(Mr|Ms|Mrs|Mx|Dr)(\.?\s+.+)$", s, re.I)
+        if m_full:
+            cur_t = m_full.group(2).capitalize()
+            rest = m_full.group(3).rstrip()
+            if not rest.endswith((":", ",")):
+                rest = rest.rstrip(".") + ":"
+            if cur_t in ("Mr", "Ms", "Mrs") and inferred_title:
+                if (cur_t == "Mr" and inferred_title in ("Ms.", "Mrs.")) or (cur_t in ("Ms", "Mrs") and inferred_title == "Mr."):
+                    return f"Dear {inferred_title} {rest.lstrip('. ')}"
+            return f"{m_full.group(1)}{cur_t}{rest}"
         return s
 
     # Extract surname (including multi-word particles like 'De La Cruz', 'Van Der Berg', 'St. Clair')
@@ -736,25 +757,21 @@ def _complete_salutation_value(
     elif len(tokens) == 1:
         surname = tokens[0].rstrip(".")
 
-    # Determine honorific title: explicit dictated prefix -> transcript gender cues -> template placeholder
     title = ""
     tm_cur = re.match(r"^Dear\s+(Mr|Ms|Mrs|Mx|Dr)\.?", s, re.I)
     if tm_cur:
-        title_raw = tm_cur.group(1).capitalize()
-        title = f"{title_raw}."
-    else:
-        t_low = f" {transcript_text or ''} ".lower()
-        fem_hits = len(re.findall(r"\b(?:female|woman|she|her|hers|ms\.?|mrs\.?)\b", t_low))
-        male_hits = len(re.findall(r"\b(?:male|man|gentleman|he|him|his|mr\.?)\b", t_low))
-        if re.search(r"\bmrs\.?\b", t_low) and fem_hits > male_hits:
-            title = "Mrs."
-        elif fem_hits > male_hits:
-            title = "Ms."
-        elif male_hits > fem_hits:
-            title = "Mr."
+        cur_t = tm_cur.group(1).capitalize()
+        if cur_t in ("Mx", "Dr"):
+            title = f"{cur_t}."
+        elif inferred_title:
+            title = inferred_title
         else:
-            tm_tpl = re.search(r"\b(Mrs|Ms|Mr|Mx|Dr)\.?", tpl_lbl, re.I)
-            title = f"{tm_tpl.group(1).capitalize()}." if tm_tpl else "Mr."
+            title = f"{cur_t}."
+    elif inferred_title:
+        title = inferred_title
+    else:
+        tm_tpl = re.search(r"\b(Mrs|Ms|Mr|Mx|Dr)\.?", tpl_lbl, re.I)
+        title = f"{tm_tpl.group(1).capitalize()}." if tm_tpl else "Mr."
 
     if surname:
         return f"Dear {title} {surname}:"

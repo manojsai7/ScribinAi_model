@@ -3513,7 +3513,19 @@
     "subtotal medial facetectomy": "subtotal medial facetectomy",
     "thecal sac": "thecal sac",
     "total disc arthroplasty": "total disc arthroplasty",
-    "transforaminal epidural steroid injection": "transforaminal epidural steroid injection"
+    "transforaminal epidural steroid injection": "transforaminal epidural steroid injection",
+    "lumbar epidural steroid injection": "lumbar epidural steroid injection",
+    "intraarticular corticosteroid injection": "intraarticular corticosteroid injection",
+    "quadratus lumborum": "quadratus lumborum",
+    "supraspinatus tendon insertion": "supraspinatus tendon insertion",
+    "impingement sign": "impingement sign",
+    "cross arm adduction test": "cross arm adduction test",
+    "maximal discectomy": "maximal discectomy",
+    "labral repair": "labral repair",
+    "capsular structures": "capsular structures",
+    "lumbar lordosis": "lumbar lordosis",
+    "normocephalic and atraumatic": "normocephalic and atraumatic",
+    "minimal to moderate relief": "minimal to moderate relief"
   },
   "confusion_map": {
     "rosa vastatin": "rosuvastatin",

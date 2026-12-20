@@ -461,3 +461,63 @@ def test_invoke_bedrock_omits_or_retries_deprecated_temperature(monkeypatch):
     st_mod._invoke_bedrock("future.claude-next", "sys", "usr", {"tools": []})
     assert "temperature" in seen_cfgs[1]
     assert "temperature" not in seen_cfgs[2]
+
+
+def test_salutation_gender_contradiction_fixed_for_female_patient():
+    from pipeline.structurer import _complete_salutation_value
+    from pipeline.templates_registry import TemplateFieldSlot, TemplateSpec
+
+    spec = TemplateSpec(
+        template_id="synthetic_eval_letter",
+        display_name="New Patient Evaluation",
+        filename="synthetic_eval_letter.docx",
+        title="New Patient Evaluation",
+        kind="clinical_note",
+        sections=["salutation", "subjective", "plan"],
+        field_slots=[TemplateFieldSlot(key="salutation", label="Dear Mr.:")],
+    )
+    transcript = "46-year-old female evaluated today for neck and low back pain. She reports pain radiates down her left arm."
+    # Already-populated wrong salutation
+    assert _complete_salutation_value(spec, "Dear Mr. Gonzalez:", {"patient_name": "Sandra Gonzalez"}, transcript) == "Dear Ms. Gonzalez:"
+    # Empty salutation using patient_name + gender cues
+    assert _complete_salutation_value(spec, "", {"patient_name": "Sandra Gonzalez"}, transcript) == "Dear Ms. Gonzalez:"
+    # Ambiguous transcript preserves template/surname extraction without crashing
+    assert _complete_salutation_value(spec, "", {"patient_name": "Jordan De La Cruz"}, "Followup visit today.") == "Dear Mr. De La Cruz:"
+
+
+def test_validator_flags_clinical_safety_anomalies_and_missing_diagnoses():
+    from pipeline.structurer import StructuredDocument
+
+    transcript = (
+        "46-year-old female evaluated for neck pain. She denies headaches. "
+        "Allergies: The patient has drug allergies. "
+        "Strength is 1/2/5 throughout. "
+        "MRI shows disc bulge at C3-C4-C4-C5-C6-C6-C7 and L4-5/4. "
+        "Plan includes rectal steroid injections. "
+        "Final Diagnoses: cervical disc displacement and lumbar radiculopathy."
+    )
+    doc = StructuredDocument(
+        template_id="columna_new_patient",
+        title="New Patient Evaluation",
+        header={"patient_name": "Sandra Gonzalez"},
+        sections={
+            "salutation": "Dear Mr. Gonzalez:",
+            "subjective": "46-year-old female evaluated for neck pain. She denies headaches.",
+            "allergies": "The patient has drug allergies.",
+            "physical_exam": "Strength is 1/2/5 throughout. MRI shows disc bulge at C3-C4-C4-C5-C6-C6-C7 and L4-5/4.",
+            "plan": "Plan includes rectal steroid injections.",
+            "diagnostic_assessment": [],
+        },
+        ros={},
+        provenance={},
+        ros_provenance={},
+    )
+    res = validate_structured_document(doc, transcript)
+    assert res["status"] == "NEEDS_REVIEW"
+    codes = {i["code"] for i in res["issues"]}
+    assert "malformed_spine_chain" in codes
+    assert "invalid_strength_fraction" in codes
+    assert "allergy_negation_review" in codes
+    assert "asr_artifact_review" in codes
+    assert "missing_final_diagnoses" in codes
+    assert "salutation_gender_conflict" in codes

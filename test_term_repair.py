@@ -98,6 +98,8 @@ def test_min_necessary_scrubs_phi_and_excludes_untouched_sentences(tmp_path, mon
         low_conf_spans=[{"word": "left", "confidence": 0.30}, {"word": "300 mg", "confidence": 0.30}, {"word": "C4-5", "confidence": 0.30}],
         patient_meta={"patient_name": "Jordan Avery", "record_number": "554499"},
         phi_vault=vault,
+        mode="auto_conservative",
+        context_window=0,
     )
 
     assert res["sent_sentence_count"] == 1
@@ -247,6 +249,8 @@ def test_repair_flagged_surgical_terms_single_and_multiword(tmp_path, monkeypatc
         asr_review_flags=flags,
         patient_meta={"patient_name": "Jordan Avery", "record_number": "554499"},
         phi_vault=vault,
+        mode="auto_conservative",
+        context_window=0,
     )
 
     assert len(captured_prompts) == 1
@@ -304,8 +308,117 @@ def test_stage5_flags_integrate_cleanly_with_term_repair_multiword_and_single(tm
         asr_review_flags=stage5["review_flags"],
         patient_meta={"patient_name": "Jordan Avery", "record_number": "554499"},
         phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+        mode="auto_conservative",
+        context_window=0,
     )
     assert res["status"] == "PASS"
     assert res["rejected_repairs"] == []
     assert "tenovaginectomy" in res["repaired_text"]
     assert "subarticular medial facetectomy" in res["repaired_text"]
+
+
+def test_default_suggest_mode_context_window_and_abstentions(tmp_path, monkeypatch):
+    captured = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        captured.append(usr_p)
+        return (
+            {
+                "repairs": [
+                    {
+                        "sentence_index": 1,
+                        "original": "brachialis",
+                        "proposed_term": "brachioradialis",
+                        "disposition": "propose_change",
+                        "rationale": "Listed among upper extremity deep tendon reflexes.",
+                        "confidence": 0.91,
+                    },
+                    {
+                        "sentence_index": 1,
+                        "original": "unclearproc",
+                        "proposed_term": "",
+                        "disposition": "uncertain",
+                        "rationale": "Could refer to two distinct procedures.",
+                        "confidence": 0.45,
+                    },
+                ]
+            },
+            {"input_tokens": 80, "output_tokens": 40, "latency_sec": 0.2, "estimated_cost_usd": 0.0001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+
+    transcript = (
+        "Upper extremity deep tendon reflexes were evaluated today.\n"
+        "Biceps 2+, brachialis 2+, and unclearproc noted.\n"
+        "Patient will return in four weeks for follow-up.\n"
+        "Completely unrelated faraway sentence."
+    )
+    res = tr_mod.repair_flagged_medical_terms(
+        transcript,
+        asr_review_flags=[{"action": "flagged", "original": "unclearproc"}],
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["mode"] == "suggest"
+    # Default suggest mode NEVER mutates original_transcript or repaired_text
+    assert res["repaired_text"] == transcript
+    assert res["original_transcript"] == transcript
+    assert res["applied_repairs"] == []
+    assert len(res["suggestions"]) == 1
+    assert res["suggestions"][0]["original"] == "brachialis"
+    assert res["suggestions"][0]["proposed_term"] == "brachioradialis"
+    assert len(res["abstained_reviews"]) == 1
+    assert res["abstained_reviews"][0]["disposition"] == "uncertain"
+    assert res["status"] == "NEEDS_REVIEW"
+
+    # Context window=1 includes previous & next sentence, excludes unrelated faraway sentence
+    payload = captured[0]
+    assert "deep tendon reflexes" in payload
+    assert "four weeks" in payload
+    assert "Completely unrelated faraway sentence" not in payload
+
+
+def test_fail_closed_blocks_bedrock_on_residual_phi(tmp_path, monkeypatch):
+    called = []
+
+    def fail_if_called(*args, **kwargs):
+        called.append(True)
+        raise AssertionError("Bedrock must NOT be called when residual PHI is detected")
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fail_if_called)
+    monkeypatch.setattr(tr_mod, "detect_residual_phi", lambda _txt: ["PHONE"])
+
+    res = tr_mod.repair_flagged_medical_terms(
+        "Patient underwent tinnovectomy today.",
+        asr_review_flags=[{"action": "flagged", "original": "tinnovectomy"}],
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert not called
+    assert res["status"] == "NEEDS_REVIEW"
+    assert res["model_id"] == "blocked_residual_phi"
+    assert res["phi_residual_categories"] == ["PHONE"]
+
+
+def test_eval_term_repair_scoring():
+    from eval_term_repair import aggregate_scores, score_case
+
+    case = {
+        "id": "syn_001",
+        "expected_labels": [
+            {"original": "brachialis", "acceptable_corrections": ["brachioradialis"], "action": "correct"},
+            {"original": "ambig", "acceptable_corrections": [], "action": "abstain"},
+        ],
+        "protected_tokens": ["left", "500 mg"],
+    }
+    res = {
+        "repaired_text": "left biceps 2+, brachialis 2+, 500 mg naproxen.",
+        "suggestions": [{"original": "brachialis", "proposed_term": "brachioradialis", "confidence": 0.92}],
+        "applied_repairs": [],
+        "abstained_reviews": [{"original": "ambig", "disposition": "uncertain", "confidence": 0.40}],
+    }
+    agg = aggregate_scores([score_case(case, res)])
+    assert agg["proposal_precision_pct"] == 100.0
+    assert agg["false_correction_rate_pct"] == 0.0
+    assert agg["error_recall_pct"] == 100.0
+    assert agg["abstain_accuracy_pct"] == 100.0
+    assert agg["protected_token_preservation_pct"] == 100.0

@@ -374,8 +374,20 @@ _PAT_FAX = re.compile(
     re.I,
 )
 _PAT_PHONE = re.compile(
-    r"(?<!\d)(?:\+?1[-. \t]?)?(?:\(\d{3}\)[ \t]*|\d{3}[-. \t])\d{3}[-. \t]\d{4}(?:[ \t]*(?:ext\.?|x)[ \t]*\d{1,6})?(?!\d)",
+    r"(?<!\d)(?:\+\d{1,3}[-. /\t]?)?(?:\(\d{3}\)[-. /\t]*|\d{3}[-. /\t])\d{3}[-. /\t]\d{4}(?:[ \t]*(?:ext\.?|x)[ \t]*\d{1,6})?(?!\d)",
     re.I,
+)
+_PAT_PHONE_LABELED_RAW = re.compile(
+    r"\b(?:phone|ph|tel|telephone|cell|mobile|callback|call(?:\s+(?:back|at|me|him|her|the\s+office))?|reach(?:\s+(?:at|me|him|her))?|contact(?:\s+at)?)"
+    r"[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b|\bat\b)?[ \t]*"
+    r"(\+?\d{10,13}|\d{3}[-. /\t]\d{4})(?!\d)",
+    re.I,
+)
+_PAT_RESIDUAL_PHI = (
+    ("EMAIL", _PAT_EMAIL),
+    ("SSN", _PAT_SSN),
+    ("PHONE", _PAT_PHONE),
+    ("PHONE_LABELED", _PAT_PHONE_LABELED_RAW),
 )
 
 # Dates: 4-part malformed dates, consistent-separator numeric dates, ISO dates, month-name dates, month+year
@@ -498,6 +510,58 @@ _PAT_PERSON_CONTEXT = re.compile(
     r"Emergency[ \t]+Contact|Witness|Interpreter)[ \t]*(?::|\bis\b|\bwas\b)?[ \t]*"
     rf"([A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{1,4}})\b"
 )
+# Conservative bare-name detection after conversational verbs (Title-Case 2-3 word names) & strong lowercase labels
+_PAT_PERSON_CONV_TITLE = re.compile(
+    r"\b(?i:saw|spoke[ \t]+with|talked[ \t]+with|met[ \t]+with|accompanied[ \t]+by|referred[ \t]+to|called|emailed|texted)[ \t]+"
+    rf"((?!(?:{_PERSON_NON_NAME_CAPS})\b)[A-Z][a-z'\-]+(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)[A-Z][a-z'\-]+){{1,2}})\b"
+)
+_PAT_PERSON_LABEL_LOWER = re.compile(
+    r"\b(?:patient(?:'s)?[ \t]+name[ \t]+is|name[ \t]+is|spoke[ \t]+with|accompanied[ \t]+by)[ \t]+"
+    rf"([a-z][a-z'\-]{{2,}}[ \t]+[a-z][a-z'\-]{{2,}})\b"
+)
+
+_PRESIDIO_ANALYZER = None
+_PRESIDIO_INIT_DONE = False
+
+
+def _find_presidio_person_phone_spans(text: str) -> List[Tuple[int, int, str]]:
+    """Optional local-only Presidio NER hook (enabled ONLY when SCRIBIN_PHI_USE_PRESIDIO=true)."""
+    global _PRESIDIO_ANALYZER, _PRESIDIO_INIT_DONE
+    if os.environ.get("SCRIBIN_PHI_USE_PRESIDIO", "").strip().lower() not in ("1", "true", "yes"):
+        return []
+    if not _PRESIDIO_INIT_DONE:
+        _PRESIDIO_INIT_DONE = True
+        try:
+            from presidio_analyzer import AnalyzerEngine  # type: ignore[import-not-found]
+            _PRESIDIO_ANALYZER = AnalyzerEngine()
+        except Exception:
+            _PRESIDIO_ANALYZER = None
+    if _PRESIDIO_ANALYZER is None:
+        return []
+    try:
+        res = _PRESIDIO_ANALYZER.analyze(
+            text=text,
+            language="en",
+            entities=["PERSON", "PHONE_NUMBER", "EMAIL_ADDRESS", "US_SSN"],
+        )
+        return [(r.start, r.end, str(r.entity_type)) for r in res if getattr(r, "score", 0.0) >= 0.65]
+    except Exception:
+        return []
+
+
+def detect_residual_phi(text: str) -> List[str]:
+    """Fail-closed check returning residual PHI category names if obvious unredacted identifiers remain."""
+    if not text:
+        return []
+    hits: List[str] = []
+    for cat, pat in _PAT_RESIDUAL_PHI:
+        for m in pat.finditer(text):
+            val = m.group(0)
+            if VAULT_TOKEN_RE.fullmatch(val.strip()):
+                continue
+            hits.append(cat)
+            break
+    return hits
 
 _ID_NON_VALUE_WORDS: Set[str] = {
     "number", "num", "code", "id", "none", "unknown", "pending", "missing", "active", "verified",
@@ -798,6 +862,8 @@ def _collect_safe_harbor_spans(
         _add(m.start(1), m.end(1), "FAX", "FAX", None, priority=91)
     for m in _PAT_PHONE.finditer(t):
         _add(m.start(), m.end(), "PHONE", "PHONE", None, priority=87)
+    for m in _PAT_PHONE_LABELED_RAW.finditer(t):
+        _add(m.start(1), m.end(1), "PHONE", "PHONE", None, priority=88)
 
     # 7. Dates (#3) & Ages >= 90
     for m in _PAT_DATE_4PART.finditer(t):
@@ -893,6 +959,23 @@ def _collect_safe_harbor_spans(
         name_part = m.group(1).strip()
         if not _is_clinical_allowlisted(name_part):
             _add(m.start(1), m.end(1), "PERSON", "PERSON", None, priority=79)
+    for m in _PAT_PERSON_CONV_TITLE.finditer(t):
+        # Enforce actual Title-Case tokens in matched slice (regex uses IGNORECASE for verb only)
+        raw_np = m.group(1).strip()
+        toks = raw_np.split()
+        if len(toks) >= 2 and all(tok[0].isupper() and tok[1:].islower() for tok in toks if len(tok) >= 2):
+            if not _is_clinical_allowlisted(raw_np):
+                _add(m.start(1), m.end(1), "PERSON", "PERSON", None, priority=77)
+    for m in _PAT_PERSON_LABEL_LOWER.finditer(t):
+        raw_np = m.group(1).strip()
+        if not _is_clinical_allowlisted(raw_np):
+            _add(m.start(1), m.end(1), "PERSON", "PERSON", None, priority=77)
+    for p_start, p_end, p_ent in _find_presidio_person_phone_spans(t):
+        raw_p = t[p_start:p_end].strip()
+        if p_ent == "PERSON" and _is_clinical_allowlisted(raw_p):
+            continue
+        pref = "PHONE" if "PHONE" in p_ent else ("EMAIL" if "EMAIL" in p_ent else ("SSN" if "SSN" in p_ent else "PERSON"))
+        _add(p_start, p_end, pref, pref, None, priority=76)
 
     # Same-call bare person core propagation (e.g. "Dr. Marcus Vance" -> later bare "Marcus Vance", "Dr. Vance" -> "Vance")
     seen_cores: Set[str] = {dn.lower() for dn in (deferred_person_names or ())}

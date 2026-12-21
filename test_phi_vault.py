@@ -493,4 +493,26 @@ def test_phi_vault_single_and_multiword_clinician_bare_rementions_and_allowlist(
     assert vault.rehydrate(sid, red_spans) == [{"word": "Vance"}, {"word": "Van Der Berg"}]
 
 
+def test_phi_vault_hardened_phones_bare_names_and_residual_check(tmp_path):
+    from pipeline.phi_vault import detect_residual_phi
+
+    vault = PhiVault(log_path=tmp_path / "audit.jsonl")
+    sid = vault.create_session()
+    txt = (
+        "Patient saw John Miller last week and spoke with maria garcia today. "
+        "Phone: 555/123-4567, mobile 5551234567, call 555-9876, intl +44 207-946-0958. "
+        "Physical Exam: Spurling positive, Hoffmann negative, Babinski downgoing."
+    )
+    red, _, _ = vault.redact_text(sid, txt)
+    for leaked in ("John Miller", "maria garcia", "555/123-4567", "5551234567", "555-9876"):
+        assert leaked not in red, f"PHI leaked {leaked!r}: {red}"
+    for clinical in ("Spurling", "Hoffmann", "Babinski"):
+        assert clinical in red, f"Clinical eponym wrongly masked: {clinical}"
+    assert detect_residual_phi(red) == []
+    assert detect_residual_phi("Call me at 555-234-5678") != []
+    assert detect_residual_phi("Email foo@example.com") == ["EMAIL"]
+    assert detect_residual_phi("SSN 123-45-6789") == ["SSN"]
+
+
+
 

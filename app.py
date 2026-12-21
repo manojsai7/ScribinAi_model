@@ -182,6 +182,8 @@ class RepairTermsRequest(BaseModel):
     bedrock_model_id: str = DEFAULT_BEDROCK_MODEL
     min_confidence: float = 0.85
     require_baa_ack: bool = False
+    mode: str = "suggest"
+    context_window: int = 1
 
 
 def _get_lan_ip() -> str:
@@ -444,7 +446,11 @@ def repair_terms_endpoint(req: RepairTermsRequest):
             profile_name=os.environ.get("AWS_PROFILE") or None,
             min_confidence=req.min_confidence,
             require_baa_ack=req.require_baa_ack,
+            mode=req.mode,
+            context_window=req.context_window,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=phi_vault.sanitize_error(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=403, detail=phi_vault.sanitize_error(exc)) from exc
     except Exception as exc:

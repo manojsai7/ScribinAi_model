@@ -342,7 +342,7 @@ def test_pricing_table_contextual_repairs_and_extra_sections_validation(monkeypa
             },
             "extra_sections": [{"heading": "Return Precautions", "content": "Seek urgent care for progressive weakness."}],
             "contextual_repairs": [
-                {"original": "neck painting", "replacement": "neck pain", "reason": "low_conf_asr"}
+                {"original": "neck painting", "replacement": "neck pain", "span_reason": "low_conf_asr"}
             ],
             "ros_overrides": {},
             "ros_keep_defaults": False,

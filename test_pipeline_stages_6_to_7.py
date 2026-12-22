@@ -1,4 +1,5 @@
 """Tests for Stages 6-7: PriorDocStore, PHI redaction, Bedrock/fallback structurer, faithfulness validator, and .docx rendering."""
+import copy
 import io
 from pathlib import Path
 
@@ -341,7 +342,7 @@ def test_pricing_table_contextual_repairs_and_extra_sections_validation(monkeypa
             },
             "extra_sections": [{"heading": "Return Precautions", "content": "Seek urgent care for progressive weakness."}],
             "contextual_repairs": [
-                {"original": "neck painting", "repaired": "neck pain", "reason": "low_conf_asr"}
+                {"original": "neck painting", "replacement": "neck pain", "span_reason": "low_conf_asr"}
             ],
             "ros_overrides": {},
             "ros_keep_defaults": False,
@@ -366,7 +367,32 @@ def test_pricing_table_contextual_repairs_and_extra_sections_validation(monkeypa
     )
     val_ok = validate_structured_document(doc_ok, transcript, low_conf_spans=flagged_spans)
     assert val_ok["status"] == "PASS", val_ok
+    assert val_ok["issues"] == [], val_ok
     assert "progressive weakness" in render_txt(doc_ok, doctor_id="DC-22089")
+
+    # Verify unresolved bedrock_fallback_used flag forces NEEDS_REVIEW with explicit issue (never empty issues)
+    doc_flagged = copy.deepcopy(doc_ok)
+    doc_flagged.flags.append({
+        "stage": "structurer",
+        "action": "flagged",
+        "reason": "bedrock_fallback_used",
+        "original": "schema validation fallback",
+    })
+    val_flagged = validate_structured_document(doc_flagged, transcript, low_conf_spans=flagged_spans)
+    assert val_flagged["status"] == "NEEDS_REVIEW"
+    assert any(i["code"] == "bedrock_fallback_used" for i in val_flagged["issues"]), val_flagged
+
+    # Verify garbled spine level token (e.g., L4-F1) is flagged as NEEDS_REVIEW, while L4-S1 is clean
+    doc_spine_bad = copy.deepcopy(doc_ok)
+    doc_spine_bad.sections["subjective"] = "Bilateral lumbar pain radiating to L4-F1."
+    val_spine_bad = validate_structured_document(doc_spine_bad, "Bilateral lumbar pain radiating to L4-F1.")
+    assert val_spine_bad["status"] == "NEEDS_REVIEW"
+    assert any(i["code"] == "malformed_spine_chain" and i["value"] == "L4-F1" for i in val_spine_bad["issues"]), val_spine_bad
+
+    doc_spine_ok = copy.deepcopy(doc_ok)
+    doc_spine_ok.sections["subjective"] = "Bilateral lumbar pain radiating to L4-S1."
+    val_spine_ok = validate_structured_document(doc_spine_ok, "Bilateral lumbar pain radiating to L4-S1.")
+    assert not any(i["code"] == "malformed_spine_chain" for i in val_spine_ok["issues"]), val_spine_ok
 
     # Now verify unflagged contextual repair (no upstream flags and no low_conf_spans) -> NEEDS_REVIEW!
     doc_unflagged = structure_clinical_transcript(

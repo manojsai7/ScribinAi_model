@@ -1093,6 +1093,7 @@ def _invoke_bedrock(
     profile_name: Optional[str] = None,
     max_tokens: int = 3072,
     endpoint_url: Optional[str] = None,
+    additional_model_request_fields: Optional[Dict[str, Any]] = None,
 ) -> Tuple[dict, dict]:
     import boto3
     from botocore.config import Config as BotocoreConfig
@@ -1124,26 +1125,35 @@ def _invoke_bedrock(
     if "haiku-5" not in model_id.lower() and "claude-5" not in model_id.lower():
         inf_cfg["temperature"] = 0.0
 
+    converse_kw: Dict[str, Any] = {
+        "modelId": model_id,
+        "system": [{"text": system_prompt}],
+        "messages": [{"role": "user", "content": [{"text": user_prompt}]}],
+        "toolConfig": tool_cfg,
+        "inferenceConfig": inf_cfg,
+    }
+    if additional_model_request_fields:
+        converse_kw["additionalModelRequestFields"] = dict(additional_model_request_fields)
+
     t0 = time.time()
-    try:
-        resp = client.converse(
-            modelId=model_id,
-            system=[{"text": system_prompt}],
-            messages=[{"role": "user", "content": [{"text": user_prompt}]}],
-            toolConfig=tool_cfg,
-            inferenceConfig=inf_cfg,
-        )
-    except Exception as exc:
-        if "temperature" in inf_cfg and "temperature" in str(exc).lower():
-            inf_cfg.pop("temperature", None)
-            resp = client.converse(
-                modelId=model_id,
-                system=[{"text": system_prompt}],
-                messages=[{"role": "user", "content": [{"text": user_prompt}]}],
-                toolConfig=tool_cfg,
-                inferenceConfig=inf_cfg,
-            )
-        else:
+    for _attempt in range(3):
+        try:
+            resp = client.converse(**converse_kw)
+            break
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if "temperature" in inf_cfg and "temperature" in err_low:
+                inf_cfg.pop("temperature", None)
+                continue
+            if "additionalModelRequestFields" in converse_kw and (
+                "output_config" in err_low
+                or "effort" in err_low
+                or "additionalmodelrequestfields" in err_low
+                or "validationexception" in err_low
+                or "unsupported" in err_low
+            ):
+                converse_kw.pop("additionalModelRequestFields", None)
+                continue
             raise
     latency_sec = round(time.time() - t0, 3)
 

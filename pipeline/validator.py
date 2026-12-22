@@ -400,8 +400,12 @@ def validate_structured_document(
 
     # Clinical safety anomaly guards (flag NEEDS_REVIEW; never guess/silently rewrite)
     all_placed_joined = "\n".join(t for _, t in placed_texts)
-    # 1. Repeated / malformed spine level chains (e.g., C3-C4-C4-C5, C6-C6, L4-5/4)
-    for m_sp in re.finditer(r"\b([CTLS]\d+)-\1\b|\b[CTLS]\d+-\d+/\d+\b", all_placed_joined, re.I):
+    # 1. Repeated / malformed spine level chains (e.g., C3-C4-C4-C5, C6-C6, L4-5/4, L4-F1)
+    for m_sp in re.finditer(
+        r"\b([CTLS]\d+)-\1\b|\b[CTLS]\d+-\d+/\d+\b|\b[CTLS][1-9]-[ABDEFGHJKMNPQRUVWXYZ][1-9]\b",
+        all_placed_joined,
+        re.I,
+    ):
         issues.append({
             "code": "malformed_spine_chain",
             "field": "spine_levels",
@@ -471,11 +475,20 @@ def validate_structured_document(
                 "message": f"Salutation '{sal_val}' conflicts with stated patient sex in transcript.",
             })
 
-    has_unresolved_flags = any(
-        f.get("action") == "flagged"
+    unresolved_flags = [
+        f for f in doc.flags
+        if f.get("action") == "flagged"
         and str(f.get("original") or "").strip().lower() not in approved_repair_origs
-        for f in doc.flags
-    )
+    ]
+    for uf in unresolved_flags:
+        if uf.get("reason") == "bedrock_fallback_used":
+            issues.append({
+                "code": "bedrock_fallback_used",
+                "field": "structurer",
+                "value": str(uf.get("original") or "")[:120],
+                "message": "Bedrock structured output fell back to rule-based extraction; verify document against transcript.",
+            })
+    has_unresolved_flags = bool(unresolved_flags)
     status = "NEEDS_REVIEW" if (issues or has_unresolved_flags) else "PASS"
 
     return {

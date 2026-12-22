@@ -26,11 +26,70 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from pipeline.lexicon import (
     DEFAULT_LEXICON_PATH,
     PROTECTED_CLINICAL_WORDS,
+    _PROTECTED_CONTEXT_PRE,
     _in_same_antonym_group,
+    _lookup_oov_token,
+    load_english_vocab,
     load_medical_lexicon,
+    strip_key,
 )
 from pipeline.phi_vault import PhiAuditLogger, PhiVault, VAULT_TOKEN_RE, detect_residual_phi
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, _invoke_bedrock
+
+SYSTEM_PROMPT = """You are a clinical transcription term-repair assistant.
+Your ONLY job is to fix clear ASR spelling/phonetic errors in the flagged medical spans using the provided 1-sentence context and candidate list from a verified US medical lexicon.
+
+Rules:
+1. Only evaluate the exact spans listed in "flagged_items".
+2. Prefer an exact match from "candidates" whenever one clearly fits the clinical context.
+3. Never invent new drug names, dosages, or diagnoses.
+4. Never alter numbers, units, or negations (e.g., "denies", "no").
+5. If a span is already correct or you are uncertain, set "corrected" to null.
+6. Return ONLY valid JSON matching the required schema—no markdown, no explanations outside JSON.
+"""
+
+NEGATION_WORDS: Set[str] = {
+    "no", "not", "none", "denies", "denied", "negative", "without", "never", "absent",
+}
+
+_CLINICAL_AFTER_TRIGGER_RE = re.compile(
+    r"\b(?:prescribed|started\s+on|diagnosed\s+with|currently\s+on|medications?\s+include|taking|takes|take)\s+"
+    r"([A-Za-z][A-Za-z\-]{2,}(?:\s+[A-Za-z]{2,})?)",
+    re.IGNORECASE,
+)
+_CLINICAL_BEFORE_DOSE_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z\-]{3,})\s+\d+(?:\.\d+)?\s*(?:mg|mcg|ml|cc|units?)(?:\s+daily)?\b",
+    re.IGNORECASE,
+)
+_TECHNICAL_MEDICAL_SUFFIX_RE = re.compile(
+    r"^[a-z]{5,}(?:statin|prazole|sartan|olol|cillin|mycin|cycline|profen|codone|morphone|"
+    r"pril|dipine|xaban|triptan|mab|nib|ectomy|otomy|plasty|scopy|pathy|algia|itis|osis|desis|listhesis)$",
+    re.IGNORECASE,
+)
+
+
+def get_term_repair_model(override: Optional[str] = None) -> str:
+    """Resolve the Stage 3 Bedrock model ID at call time so env overrides work predictably."""
+    if override and override.strip():
+        return override.strip()
+    env_model = os.environ.get("SCRIBIN_TERM_REPAIR_MODEL", "").strip()
+    return env_model or DEFAULT_BEDROCK_MODEL
+
+
+def build_user_payload(flagged_items: List[Dict[str, Any]]) -> str:
+    """Build strict minimum-necessary JSON payload for Stage 3 constrained Bedrock term repair."""
+    schema = {
+        "corrections": [
+            {
+                "id": "int (matching input)",
+                "original": "str",
+                "corrected": "str | null",
+                "confidence": "float (0.0 to 1.0)",
+                "reason": "str (short tag)",
+            }
+        ]
+    }
+    return json.dumps({"flagged_items": flagged_items, "output_schema": schema}, ensure_ascii=False)
 
 _PROTECTED_CLINICAL_VALUE_RE = re.compile(
     r"(?:\b\d+(?:-\d+)?/10\b|\b[0-5][+-]?/5\b|\$[\d,]+(?:\.\d{2})?|"
@@ -90,12 +149,86 @@ def _detect_context_trigger_candidates(text: str) -> List[dict]:
     return out
 
 
+def _detect_clinical_context_oov_spans(
+    text: str,
+    *,
+    lex_vocab_low: Set[str],
+    english_vocab: Set[str],
+    lex_path_stat: Optional[Tuple[str, int, int]] = None,
+) -> List[dict]:
+    """Detect OOV spans adjacent to clinical context triggers or mid-sentence OOV technical/capitalized words."""
+    out: List[dict] = []
+    seen: Set[str] = set()
+    if not text:
+        return out
+
+    def _emit(span: str, reason: str, candidates: Optional[List[str]] = None) -> None:
+        s = span.strip(".,;:!? ")
+        sl = s.lower()
+        if not s or len(s) < 4 or sl in seen:
+            return
+        if sl in lex_vocab_low or sl in english_vocab or sl in PROTECTED_CLINICAL_WORDS or sl in NEGATION_WORDS:
+            return
+        if _PROTECTED_CLINICAL_VALUE_RE.search(s):
+            return
+        seen.add(sl)
+        out.append({"term": s, "reason": reason, "candidates": list(candidates or [])[:5]})
+
+    for m in _CLINICAL_AFTER_TRIGGER_RE.finditer(text):
+        phrase = m.group(1).strip()
+        words = phrase.split()
+        # Prefer first token when second token is a known common English/dosage word
+        if len(words) == 2:
+            w1l, w2l = words[0].lower(), words[1].lower()
+            if w2l in english_vocab or w2l in {"daily", "twice", "once", "every", "for", "with", "and", "or", "the"}:
+                _emit(words[0], "clinical_context_trigger")
+            elif w1l not in lex_vocab_low or w2l not in lex_vocab_low:
+                _emit(phrase, "clinical_context_trigger")
+        else:
+            _emit(phrase, "clinical_context_trigger")
+
+    for m in _CLINICAL_BEFORE_DOSE_RE.finditer(text):
+        _emit(m.group(1), "clinical_dosage_trigger")
+
+    # Mid-sentence OOV capitalized or technical medical-suffix words (respecting proper-name guard)
+    for sent in _split_sentences(text):
+        toks = re.findall(r"[A-Za-z][A-Za-z\-]*", sent)
+        for i, tok in enumerate(toks):
+            if i == 0:
+                continue  # skip sentence-initial capitalization
+            prev_l = toks[i - 1].lower()
+            if prev_l in _PROTECTED_CONTEXT_PRE or f"{prev_l}." in _PROTECTED_CONTEXT_PRE:
+                continue
+            next_tok = toks[i + 1] if i + 1 < len(toks) else ""
+            if tok[:1].isupper() and next_tok[:1].isupper():
+                continue  # likely proper-name pair
+            tl = tok.lower()
+            if tl in lex_vocab_low or tl in english_vocab or tl in PROTECTED_CLINICAL_WORDS or tl in NEGATION_WORDS:
+                continue
+            if _TECHNICAL_MEDICAL_SUFFIX_RE.match(tl):
+                _emit(tok, "oov_technical_term")
+            elif (
+                tok[:1].isupper()
+                and len(tok) >= 5
+                and prev_l not in {"name", "patient", "referred", "at", "in", "from"}
+                and lex_path_stat is not None
+            ):
+                lhit = _lookup_oov_token(lex_path_stat[0], lex_path_stat[1], lex_path_stat[2], tl, 86.0, 75.0, 5.0)
+                if lhit is not None:
+                    _emit(tok, "oov_capitalized_term", list(lhit[2]))
+
+    return out
+
+
 def _collect_flagged_terms(
     low_conf_spans: Optional[List[dict]],
     asr_review_flags: Optional[List[dict]],
     *,
     cleaned_transcript: str = "",
     enable_context_triggers: bool = True,
+    lex_vocab_low: Optional[Set[str]] = None,
+    english_vocab: Optional[Set[str]] = None,
+    lex_path_stat: Optional[Tuple[str, int, int]] = None,
 ) -> Tuple[List[dict], Set[str]]:
     """Normalize flagged spans/terms from Whisper word confidence, Stage 5 lexicon flags, & context triggers."""
     items: List[dict] = []
@@ -140,6 +273,14 @@ def _collect_flagged_terms(
     if enable_context_triggers and cleaned_transcript:
         for trig in _detect_context_trigger_candidates(cleaned_transcript):
             _add_item(trig["term"], trig["reason"], trig["candidates"])
+        if lex_vocab_low is not None and english_vocab is not None:
+            for ctx_item in _detect_clinical_context_oov_spans(
+                cleaned_transcript,
+                lex_vocab_low=lex_vocab_low,
+                english_vocab=english_vocab,
+                lex_path_stat=lex_path_stat,
+            ):
+                _add_item(ctx_item["term"], ctx_item["reason"], ctx_item["candidates"])
 
     return items, allowed_tokens_low
 
@@ -177,33 +318,27 @@ def _build_repair_tool_config() -> dict:
             {
                 "toolSpec": {
                     "name": "emit_term_repairs",
-                    "description": "Review explicitly flagged medical-term candidates in context. Valid dispositions: propose_change, no_change, uncertain.",
+                    "description": "Return strict JSON medical-term corrections for explicitly flagged spans. Set corrected to null when already valid or uncertain.",
                     "inputSchema": {
                         "json": {
                             "type": "object",
                             "properties": {
-                                "repairs": {
+                                "corrections": {
                                     "type": "array",
                                     "items": {
                                         "type": "object",
                                         "properties": {
-                                            "sentence_index": {"type": "integer"},
+                                            "id": {"type": "integer"},
                                             "original": {"type": "string"},
-                                            "proposed_term": {"type": "string"},
-                                            "replacement": {"type": "string"},
-                                            "disposition": {
-                                                "type": "string",
-                                                "enum": list(VALID_DISPOSITIONS),
-                                            },
-                                            "rationale": {"type": "string"},
+                                            "corrected": {"type": ["string", "null"]},
                                             "confidence": {"type": "number"},
                                             "reason": {"type": "string"},
                                         },
-                                        "required": ["sentence_index", "original", "proposed_term", "disposition", "rationale", "confidence"],
+                                        "required": ["id", "original", "corrected", "confidence", "reason"],
                                     },
                                 }
                             },
-                            "required": ["repairs"],
+                            "required": ["corrections"],
                         }
                     },
                 }
@@ -222,6 +357,7 @@ def _reject_reason_for_edit(
     *,
     require_in_lexicon: bool = False,
     lex_vocab_low: Optional[Set[str]] = None,
+    lex_stripped_low: Optional[Set[str]] = None,
 ) -> Optional[str]:
     if not orig or not rep:
         return "empty_edit"
@@ -233,6 +369,12 @@ def _reject_reason_for_edit(
         return "touches_protected_clinical_value"
     orig_words = re.findall(r"[a-z]+", orig.lower())
     rep_words = re.findall(r"[a-z]+", rep.lower())
+    if any(ow in NEGATION_WORDS for ow in orig_words) or (
+        len(orig_words) == 1 and orig_words[0] in NEGATION_WORDS
+    ):
+        return "touches_negation"
+    if any(rw in NEGATION_WORDS for rw in rep_words) and not any(ow in NEGATION_WORDS for ow in orig_words):
+        return "touches_negation"
     if len(orig_words) == 1 and orig_words[0] in PROTECTED_CLINICAL_WORDS:
         return "touches_protected_clinical_value"
     if len(orig_words) > 1:
@@ -248,7 +390,10 @@ def _reject_reason_for_edit(
     if orig_clean not in allowed_tokens_low and not (orig_toks and orig_toks.issubset(allowed_tokens_low)):
         return "unflagged_token_rejected"
     if require_in_lexicon and lex_vocab_low is not None:
-        if rep.lower().strip(".,;:!?") not in lex_vocab_low:
+        rep_clean = rep.lower().strip(".,;:!?")
+        in_exact = rep_clean in lex_vocab_low
+        in_stripped = bool(lex_stripped_low and strip_key(rep_clean) in lex_stripped_low)
+        if not in_exact and not in_stripped:
             return "proposed_term_not_in_lexicon"
     if confidence < min_confidence:
         return "below_confidence_threshold"
@@ -262,7 +407,7 @@ def repair_flagged_medical_terms(
     asr_review_flags: Optional[List[dict]] = None,
     patient_meta: Optional[Dict[str, str]] = None,
     phi_vault: Optional[PhiVault] = None,
-    bedrock_model_id: str = DEFAULT_BEDROCK_MODEL,
+    bedrock_model_id: Optional[str] = None,
     region_name: str = "us-east-1",
     profile_name: Optional[str] = None,
     endpoint_url: Optional[str] = None,
@@ -281,11 +426,28 @@ def repair_flagged_medical_terms(
             "AWS BAA confirmation required: set SCRIBIN_AWS_BAA_CONFIRMED=true before calling external Bedrock APIs."
         )
 
+    eff_model_id = get_term_repair_model(bedrock_model_id)
+    lex_path = Path(lexicon_path)
+    lex_data = load_medical_lexicon(str(lex_path))
+    lex_single_raw = lex_data.get("single_terms", {})
+    lex_phrases_raw = lex_data.get("multi_phrases", {})
+    lex_terms_low: Set[str] = {str(k).lower() for k in lex_single_raw}
+    lex_vocab_low: Set[str] = set(lex_terms_low) | {str(p).lower() for p in lex_phrases_raw}
+    lex_stripped_low: Set[str] = {sk for k in lex_vocab_low if len(sk := strip_key(k)) >= 5}
+    english_vocab = load_english_vocab()
+
+    lex_stat = lex_path.stat() if lex_path.is_file() else None
+    lex_resolved_str = str(lex_path.resolve()) if lex_stat is not None else ""
+    lex_path_stat = (lex_resolved_str, lex_stat.st_mtime_ns, lex_stat.st_size) if lex_stat is not None else None
+
     flagged_terms, allowed_tokens_low = _collect_flagged_terms(
         low_conf_spans,
         asr_review_flags,
         cleaned_transcript=cleaned_transcript or "",
         enable_context_triggers=enable_context_triggers,
+        lex_vocab_low=lex_vocab_low,
+        english_vocab=english_vocab,
+        lex_path_stat=lex_path_stat,
     )
     all_sents, flagged_sents = _extract_flagged_sentences(
         cleaned_transcript,
@@ -314,14 +476,13 @@ def repair_flagged_medical_terms(
         # Warm PhiVault session on full transcript + patient_meta so cross-sentence names are tracked
         vault.redact_text(sid, cleaned_transcript or "", patient_meta=patient_meta)
 
-        lex_data = load_medical_lexicon(str(lexicon_path))
-        lex_single_raw = lex_data.get("single_terms", {})
-        lex_phrases_raw = lex_data.get("multi_phrases", {})
-        lex_terms_low: Set[str] = {str(k).lower() for k in lex_single_raw}
-        lex_vocab_low: Set[str] = set(lex_terms_low) | {str(p).lower() for p in lex_phrases_raw}
+        lex_stat = lex_path.stat() if lex_path.is_file() else None
+        lex_resolved_str = str(lex_path.resolve()) if lex_stat is not None else ""
 
-        redacted_payload_items: List[dict] = []
+        flagged_items: List[Dict[str, Any]] = []
+        item_sent_map: Dict[int, int] = {}
         residual_phi: Set[str] = set()
+        next_id = 1
         for sent_idx, prev_txt, target_txt, next_txt, hits in flagged_sents:
             red_prev, _, _ = vault.redact_text(sid, prev_txt) if prev_txt else ("", {}, {})
             red_target, _, _ = vault.redact_text(sid, target_txt)
@@ -329,21 +490,36 @@ def repair_flagged_medical_terms(
             for chunk in (red_prev, red_target, red_next):
                 residual_phi.update(detect_residual_phi(chunk))
 
-            hit_payload = []
+            ctx_parts = [c for c in (red_prev, red_target, red_next) if c]
+            context_str = " ".join(ctx_parts)
+
             for h in hits:
-                cands = [c for c in h.get("candidates", ()) if c.lower() in lex_vocab_low or len(c) >= 4]
-                hit_payload.append({
-                    "term": vault.redact_value(sid, h["term"]),
+                cands = [
+                    c for c in h.get("candidates", ())
+                    if c.lower() in lex_vocab_low or strip_key(c) in lex_stripped_low or len(c) >= 4
+                ]
+                if not cands and lex_stat is not None and " " not in h["term"]:
+                    lhit = _lookup_oov_token(
+                        lex_resolved_str,
+                        lex_stat.st_mtime_ns,
+                        lex_stat.st_size,
+                        h["term"].lower(),
+                        86.0,
+                        75.0,
+                        5.0,
+                    )
+                    if lhit is not None:
+                        cands = list(lhit[2])
+                item_id = next_id
+                next_id += 1
+                item_sent_map[item_id] = sent_idx
+                flagged_items.append({
+                    "id": item_id,
+                    "span": vault.redact_value(sid, h["term"]),
+                    "context": context_str,
+                    "candidates": cands[:5],
                     "reason": h["reason"],
-                    "lexicon_candidates": cands[:5],
                 })
-            redacted_payload_items.append({
-                "sentence_index": sent_idx,
-                "previous_context": red_prev,
-                "redacted_sentence": red_target,
-                "next_context": red_next,
-                "flagged_terms": hit_payload,
-            })
 
         # Fail-closed guard: never call Bedrock if obvious residual PHI remains
         if residual_phi:
@@ -368,48 +544,65 @@ def repair_flagged_medical_terms(
                 "status": "NEEDS_REVIEW",
             }
 
-        sys_prompt = (
-            "You are a US clinical medical-terminology reviewer.\n"
-            "STRICT RULES:\n"
-            "1. Review ONLY tokens listed inside each item's 'flagged_terms', using 'previous_context', 'redacted_sentence', and 'next_context' solely for disambiguation.\n"
-            "2. NEVER edit unflagged words, numbers, doses, pain/strength scores, dates, spine levels (C3-4, L4-S1), laterality (left/right/bilateral), or [PHI] tokens.\n"
-            "3. 'no_change' and 'uncertain' are valid, encouraged outcomes when a term is already valid or clinically ambiguous (e.g., two plausible surgical procedures). Do NOT guess.\n"
-            "4. For every reviewed term, provide a brief context-grounded 'rationale' referencing only cues in the provided text.\n"
-            "5. Always call emit_term_repairs."
-        )
-        user_prompt = (
-            "Review ONLY these de-identified flagged sentences and surrounding context windows:\n"
-            + json.dumps(redacted_payload_items, indent=2, ensure_ascii=False)
-        )
+        user_prompt = build_user_payload(flagged_items)
+        req_fields: Optional[Dict[str, Any]] = None
+        if "haiku-5" in eff_model_id.lower() or "claude-5" in eff_model_id.lower():
+            req_fields = {"output_config": {"effort": "low"}}
 
         vault.audit_logger.log_event(
             "BEDROCK_REQUEST",
             sid,
             meta={
-                "model_id": bedrock_model_id,
+                "model_id": eff_model_id,
                 "region": region_name,
                 "template_id": "term_repair_min_necessary",
                 "mode": mode,
-                "token_count": len(redacted_payload_items),
+                "token_count": len(flagged_items),
             },
         )
-        raw_out, usage = _invoke_bedrock(
-            bedrock_model_id,
-            sys_prompt,
-            user_prompt,
-            _build_repair_tool_config(),
-            region_name=region_name,
-            profile_name=profile_name,
-            max_tokens=1024,
-            endpoint_url=endpoint_url,
-        )
+        invoke_kw: Dict[str, Any] = {
+            "region_name": region_name,
+            "profile_name": profile_name,
+            "max_tokens": 1024,
+            "endpoint_url": endpoint_url,
+        }
+        if req_fields is not None:
+            invoke_kw["additional_model_request_fields"] = req_fields
+        try:
+            raw_out, usage = _invoke_bedrock(
+                eff_model_id,
+                SYSTEM_PROMPT,
+                user_prompt,
+                _build_repair_tool_config(),
+                **invoke_kw,
+            )
+        except TypeError as exc:
+            # Backward compatibility for monkeypatched fakes without additional_model_request_fields
+            if "additional_model_request_fields" in invoke_kw and "additional_model_request_fields" in str(exc):
+                invoke_kw.pop("additional_model_request_fields", None)
+                raw_out, usage = _invoke_bedrock(
+                    eff_model_id,
+                    SYSTEM_PROMPT,
+                    user_prompt,
+                    _build_repair_tool_config(),
+                    **invoke_kw,
+                )
+            else:
+                raise
 
         repaired_text = cleaned_transcript
         suggestions: List[dict] = []
         applied: List[dict] = []
         rejected: List[dict] = []
         abstained: List[dict] = []
-        proposals = raw_out.get("repairs") if isinstance(raw_out, dict) else []
+
+        # Accept both new strict schema ("corrections") and legacy schema ("repairs")
+        if isinstance(raw_out, dict) and isinstance(raw_out.get("corrections"), list):
+            proposals = raw_out["corrections"]
+            is_new_schema = True
+        else:
+            proposals = raw_out.get("repairs") if isinstance(raw_out, dict) else []
+            is_new_schema = False
         if not isinstance(proposals, list):
             proposals = []
 
@@ -417,19 +610,28 @@ def repair_flagged_medical_terms(
             if not isinstance(prop, dict):
                 continue
             orig = str(prop.get("original") or "").strip()
-            rep = str(prop.get("proposed_term") or prop.get("replacement") or "").strip()
-            disposition = str(prop.get("disposition") or "propose_change").strip().lower()
-            if disposition not in VALID_DISPOSITIONS:
-                disposition = "uncertain"
+            if is_new_schema:
+                raw_corr = prop.get("corrected")
+                rep = "" if raw_corr is None else str(raw_corr).strip()
+                item_id = prop.get("id")
+                sent_idx_val = item_sent_map.get(int(item_id), None) if isinstance(item_id, (int, float)) else prop.get("sentence_index")
+                disposition = "no_change" if raw_corr is None or not rep else "propose_change"
+                rationale = str(prop.get("reason") or "context_medical_term").strip()
+            else:
+                rep = str(prop.get("proposed_term") or prop.get("replacement") or "").strip()
+                sent_idx_val = prop.get("sentence_index")
+                disposition = str(prop.get("disposition") or "propose_change").strip().lower()
+                if disposition not in VALID_DISPOSITIONS:
+                    disposition = "uncertain"
+                rationale = str(prop.get("rationale") or prop.get("reason") or "context_medical_term").strip()
             conf = float(prop.get("confidence", 0.0) or 0.0)
-            rationale = str(prop.get("rationale") or prop.get("reason") or "context_medical_term").strip()
-            sent_idx_val = prop.get("sentence_index")
 
             if disposition in ("no_change", "uncertain"):
                 abstained.append({
                     "sentence_index": sent_idx_val,
                     "original": orig,
                     "proposed_term": rep,
+                    "corrected": None if is_new_schema and not rep else rep,
                     "disposition": disposition,
                     "confidence": conf,
                     "rationale": rationale,
@@ -444,6 +646,7 @@ def repair_flagged_medical_terms(
                 min_confidence,
                 require_in_lexicon=(mode == "auto_conservative"),
                 lex_vocab_low=lex_vocab_low,
+                lex_stripped_low=lex_stripped_low,
             )
             if rej:
                 rejected.append({
@@ -451,6 +654,7 @@ def repair_flagged_medical_terms(
                     "original": orig,
                     "replacement": rep,
                     "proposed_term": rep,
+                    "corrected": rep,
                     "disposition": disposition,
                     "confidence": conf,
                     "reason": rej,
@@ -463,6 +667,7 @@ def repair_flagged_medical_terms(
                 "original": orig,
                 "replacement": rep,
                 "proposed_term": rep,
+                "corrected": rep,
                 "disposition": disposition,
                 "confidence": conf,
                 "reason": rationale,
@@ -498,7 +703,7 @@ def repair_flagged_medical_terms(
             "sent_sentence_count": len(flagged_sents),
             "total_sentence_count": len(all_sents),
             "usage": usage,
-            "model_id": bedrock_model_id,
+            "model_id": eff_model_id,
             "status": status,
         }
     finally:

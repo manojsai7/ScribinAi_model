@@ -252,6 +252,32 @@ def _compiled_lexicon_index(path: str):
 _SURGICAL_SUFFIXES: Tuple[str, ...] = ("ectomy", "otomy", "plasty", "pathy", "scopy", "desis")
 
 
+def strip_key(text: str) -> str:
+    """Normalize a term for O(1) hyphen/space-stripped exact matching."""
+    return re.sub(r"[\s\-]+", "", (text or "").lower())
+
+
+@lru_cache(maxsize=4)
+def _stripped_terms_cached(path_str: str, mtime_ns: int, size: int) -> Dict[str, str]:
+    """Build an unambiguous O(1) dict mapping stripped lowercase terms (len >= 5) to canonical form."""
+    lex = _load_medical_lexicon_cached(path_str, mtime_ns, size)
+    raw_map: Dict[str, str] = {}
+    collisions: Set[str] = set()
+    for src in (lex.get("single_terms", {}), lex.get("multi_phrases", {})):
+        for k, canon in src.items():
+            sk = strip_key(k)
+            if len(sk) < 5 or sk in COMMON_ENGLISH_GUARD or sk in PROTECTED_CLINICAL_WORDS:
+                continue
+            prev = raw_map.get(sk)
+            if prev is not None and prev.lower() != str(canon).lower():
+                collisions.add(sk)
+            else:
+                raw_map[sk] = str(canon)
+    for ck in collisions:
+        raw_map.pop(ck, None)
+    return raw_map
+
+
 @lru_cache(maxsize=4)
 def _multi_phrase_words_cached(path_str: str, mtime_ns: int, size: int) -> frozenset[str]:
     _, _, _, _, _, _, _, _, multi_phrases = _compiled_lexicon_index_cached(path_str, mtime_ns, size)
@@ -342,7 +368,7 @@ def _lookup_oov_token(
         long_ok = (tlen >= 6 and best_score >= auto_cutoff)
         if (short_ok or edit1_oov_ok or long_ok) and (best_score - second_score) >= min_margin:
             tier = "auto_high" if best_score >= 92.0 else "auto"
-            return (best_term, best_score, tuple(t for _, t, _, _ in primary_scored[:3]), tier)
+            return (best_term, best_score, tuple(t for _, t, _, _ in primary_scored[:5]), tier)
     else:
         flag_discovered.sort(key=lambda x: (-x[0], x[2], x[1]))
         best_score = flag_discovered[0][0]
@@ -372,7 +398,7 @@ def _lookup_oov_token(
         return (-affinity_tier, -rank_sc, ed, term)
 
     all_flag.sort(key=_flag_rank_key)
-    top_cands = tuple(t for _, t, _, _ in all_flag[:3])
+    top_cands = tuple(t for _, t, _, _ in all_flag[:5])
     return (top_cands[0], best_score, top_cands, "flag")
 
 
@@ -381,8 +407,10 @@ def _apply_adjacent_split_join(
     single_terms: Dict[str, str],
     english_vocab: Set[str],
     audit: List[AuditEntry],
+    *,
+    stripped_terms: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Safely join adjacent word tokens when their concatenation hits a verified OOV medical term (len >= 7)."""
+    """Safely join adjacent word tokens when their concatenation hits a verified OOV medical term."""
     toks = re.findall(r"[A-Za-z0-9'/\-]+|\s+|[^\w\s]", text)
     word_positions = [i for i, t in enumerate(toks) if t.isalpha()]
     if len(word_positions) < 2:
@@ -423,6 +451,23 @@ def _apply_adjacent_split_join(
                 replacement=rep,
                 confidence=0.98,
             ))
+        elif stripped_terms and joined in stripped_terms:
+            canon = stripped_terms[joined]
+            rep = _match_case(w1, canon)
+            orig = f"{w1}{toks[i + 1]}{w2}"
+            if rep.lower() != orig.lower():
+                out_toks[i] = rep
+                out_toks[i + 1] = ""
+                out_toks[j] = ""
+                skip_until = j
+                audit.append(AuditEntry(
+                    stage="lexicon",
+                    action="replaced",
+                    reason="lexicon_stripped_exact_match",
+                    original=orig,
+                    replacement=rep,
+                    confidence=1.0,
+                ))
     return "".join(out_toks)
 
 
@@ -639,6 +684,7 @@ def apply_lexicon_correction(
     _, single_terms, _, _, _, conf_rx, conf_lookup, multi_by_len, multi_phrases = _compiled_lexicon_index_cached(
         lex_path_str, st.st_mtime_ns, st.st_size
     )
+    stripped_terms = _stripped_terms_cached(lex_path_str, st.st_mtime_ns, st.st_size)
     english_vocab = load_english_vocab()
 
     out = text
@@ -674,7 +720,13 @@ def apply_lexicon_correction(
         single_terms=single_terms,
         flagged_phrases_out=flagged_multi_phrases,
     )
-    out = _apply_adjacent_split_join(out, single_terms, english_vocab, audit)
+    out = _apply_adjacent_split_join(
+        out,
+        single_terms,
+        english_vocab,
+        audit,
+        stripped_terms=stripped_terms,
+    )
 
     skip_intervals: List[Tuple[int, int]] = []
     for fp in set(flagged_multi_phrases):
@@ -723,6 +775,24 @@ def apply_lexicon_correction(
         ):
             prev_word = tl
             rebuilt.append(tok)
+            continue
+
+        # O(1) hyphen/space-stripped exact match before running fuzzy search
+        sk = strip_key(tl)
+        if sk in stripped_terms and stripped_terms[sk].lower() != tl:
+            canon = stripped_terms[sk]
+            rep = _match_case(tok, canon)
+            if rep != tok:
+                audit.append(AuditEntry(
+                    stage="lexicon",
+                    action="replaced",
+                    reason="lexicon_stripped_exact_match",
+                    original=tok,
+                    replacement=rep,
+                    confidence=1.0,
+                ))
+            rebuilt.append(rep)
+            prev_word = tl
             continue
 
         # Check consecutive capitalized proper-name pair guard without crossing sentence punctuation/newlines

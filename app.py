@@ -17,12 +17,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from infer import TranscriberEngine, discover_doctors
+from pipeline.api_auth import (
+    ApiClient,
+    get_max_upload_bytes,
+    require_api_client,
+)
 from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
@@ -61,7 +66,7 @@ def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> 
         return 0
     cutoff = time.time() - (max_age_minutes * 60.0)
     removed = 0
-    for p in list(GENERATED_DIR.iterdir()):
+    for p in list(GENERATED_DIR.rglob("*")):
         if p.is_file():
             try:
                 if p.stat().st_mtime < cutoff:
@@ -69,12 +74,58 @@ def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> 
                     removed += 1
             except OSError:
                 pass
+    for d in sorted(GENERATED_DIR.iterdir(), reverse=True):
+        if d.is_dir():
+            try:
+                if not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
     return removed
+
+
+def _client_gen_dir(client: ApiClient) -> Path:
+    if client.is_local_dev:
+        return GENERATED_DIR
+    return GENERATED_DIR / client.tenant_slug
+
+
+def _get_prior_store(client: ApiClient) -> PriorDocStore:
+    if client.is_local_dev:
+        return prior_store
+    return PriorDocStore(prior_store.store_dir / "_clients" / client.tenant_slug)
+
+
+async def _read_upload_capped(file: UploadFile, max_bytes: int, label: str = "file") -> bytes:
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        limit_mb = round(max_bytes / (1024 * 1024), 2)
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded {label} exceeds maximum allowed size ({limit_mb} MB).",
+        )
+    return data
+
+
+def _log_api_event(client: ApiClient, endpoint: str, method: str = "POST", status: str = "ok") -> None:
+    try:
+        phi_vault.audit_logger.log_event(
+            "API_REQUEST",
+            client.client_id,
+            meta={"endpoint": endpoint, "method": method, "status": status},
+        )
+    except Exception:
+        pass
 
 
 def _cleanup_expired_session_artifacts() -> Dict[str, int]:
     gen_removed = _purge_expired_generated()
     prior_removed = prior_store.purge_expired(GENERATED_TTL_MINUTES)
+    clients_root = prior_store.store_dir / "_clients"
+    if clients_root.is_dir():
+        for sub in list(clients_root.iterdir()):
+            if sub.is_dir():
+                prior_removed += PriorDocStore(sub).purge_expired(GENERATED_TTL_MINUTES)
     phi_removed = phi_vault.purge_expired()
     if (gen_removed + prior_removed) > 0 and phi_removed == 0:
         phi_vault.audit_logger.log_event(
@@ -241,7 +292,10 @@ async def transcribe_endpoint(
     initial_prompt: str = Form(""),
     allow_base_fallback: bool = Form(False),
     decode_mode: str = Form("accurate"),
+    client: ApiClient = Depends(require_api_client),
 ):
+    eff_doctor = doctor_id.strip() or "DC-22248"
+    client.check_doctor_allowed(eff_doctor)
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
     if suffix not in ALLOWED_EXTS:
         raise HTTPException(
@@ -249,7 +303,8 @@ async def transcribe_endpoint(
             detail=f"Unsupported audio format '{suffix}'. Allowed: {sorted(ALLOWED_EXTS)}",
         )
 
-    data = await file.read()
+    max_audio_bytes = get_max_upload_bytes("SCRIBIN_MAX_AUDIO_UPLOAD_MB", 50.0)
+    data = await _read_upload_capped(file, max_audio_bytes, label="audio file")
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
@@ -269,7 +324,7 @@ async def transcribe_endpoint(
 
         result = engine.transcribe_file(
             tmp_path,
-            doctor_id=doctor_id.strip() or "DC-22248",
+            doctor_id=eff_doctor,
             initial_prompt=initial_prompt,
             apply_postprocess=apply_postprocess,
             rewrite_commands=rewrite_commands,
@@ -281,6 +336,7 @@ async def transcribe_endpoint(
         )
         result["filename"] = file.filename or f"mic_recording{suffix}"
         result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))
+        _log_api_event(client, "/api/transcribe", "POST", "ok")
         return result
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=phi_vault.sanitize_error(exc)) from exc
@@ -295,11 +351,15 @@ async def transcribe_endpoint(
 
 
 @app.post("/api/templates/upload")
-async def upload_template(file: UploadFile = File(...)):
+async def upload_template(
+    file: UploadFile = File(...),
+    client: ApiClient = Depends(require_api_client),
+):
     suffix = Path(file.filename or "").suffix.lower()
     if suffix != ".docx":
         raise HTTPException(status_code=400, detail="Custom templates must be uploaded as .docx files.")
-    data = await file.read()
+    max_doc_bytes = get_max_upload_bytes("SCRIBIN_MAX_DOC_UPLOAD_MB", 10.0)
+    data = await _read_upload_capped(file, max_doc_bytes, label="template file")
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded template file is empty.")
 
@@ -313,6 +373,7 @@ async def upload_template(file: UploadFile = File(...)):
     reg = discover_templates(TEMPLATES_DIR)
     target_id = _slugify_key(target.stem)
     matched = next((s for s in reg.values() if s.filename.lower() == safe_name.lower()), reg.get(target_id))
+    _log_api_event(client, "/api/templates/upload", "POST", "ok")
     return {
         "status": "uploaded",
         "template_id": matched.template_id if matched else target_id,
@@ -327,26 +388,30 @@ async def upload_template(file: UploadFile = File(...)):
 async def upload_prior_doc(
     file: UploadFile = File(...),
     doc_id: str = Form(""),
+    client: ApiClient = Depends(require_api_client),
 ):
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_PRIOR_EXTS:
         raise HTTPException(status_code=400, detail=f"Unsupported prior document format '{suffix}'. Use .docx or .txt.")
 
-    data = await file.read()
+    max_doc_bytes = get_max_upload_bytes("SCRIBIN_MAX_DOC_UPLOAD_MB", 10.0)
+    data = await _read_upload_capped(file, max_doc_bytes, label="prior document")
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded prior document is empty.")
 
     _cleanup_expired_session_artifacts()
-    prior_store.store_dir.mkdir(parents=True, exist_ok=True)
+    tenant_prior = _get_prior_store(client)
+    tenant_prior.store_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", Path(file.filename or f"prior{suffix}").name)
-    saved_path = prior_store.store_dir / safe_name
+    saved_path = tenant_prior.store_dir / safe_name
     saved_path.write_bytes(data)
 
-    parsed = prior_store.add_file(saved_path, doc_id=doc_id.strip() or None)
+    parsed = tenant_prior.add_file(saved_path, doc_id=doc_id.strip() or None)
+    _log_api_event(client, "/api/prior-docs/upload", "POST", "ok")
     return {
         "status": "indexed",
         "doc": parsed.to_dict(),
-        "total_prior_docs": len(prior_store.docs),
+        "total_prior_docs": len(tenant_prior.docs),
     }
 
 
@@ -356,22 +421,30 @@ def search_prior_docs(
     record_number: Optional[str] = Query(None),
     patient_name: Optional[str] = Query(None),
     visit_date: Optional[str] = Query(None),
+    client: ApiClient = Depends(require_api_client),
 ):
-    hits = prior_store.search(
+    tenant_prior = _get_prior_store(client)
+    hits = tenant_prior.search(
         doc_id=doc_id,
         record_number=record_number,
         patient_name=patient_name,
         visit_date=visit_date,
     )
+    _log_api_event(client, "/api/prior-docs/search", "GET", "ok")
     return {"count": len(hits), "documents": [h.to_dict() for h in hits]}
 
 
 @app.post("/api/generate-document")
-def generate_document(req: GenerateDocumentRequest):
+def generate_document(
+    req: GenerateDocumentRequest,
+    client: ApiClient = Depends(require_api_client),
+):
+    client.check_doctor_allowed(req.doctor_id)
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
 
     _cleanup_expired_session_artifacts()
+    tenant_prior = _get_prior_store(client)
     phi_sid = phi_vault.create_session()
     try:
         # Pre-seed patient_meta values into vault so even early-stage errors scrub them
@@ -381,7 +454,7 @@ def generate_document(req: GenerateDocumentRequest):
             req.transcript,
             req.template_id,
             patient_meta=req.patient_meta,
-            prior_store=prior_store,
+            prior_store=tenant_prior,
             explicit_prior_doc_id=req.explicit_prior_doc_id,
             apply_template_defaults=req.apply_template_defaults,
             bedrock_model_id=req.bedrock_model_id,
@@ -413,9 +486,11 @@ def generate_document(req: GenerateDocumentRequest):
         phi_vault.purge_session(phi_sid)
 
     doc_id = f"doc_{uuid.uuid4().hex[:12]}"
-    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
-    (GENERATED_DIR / f"{doc_id}.docx").write_bytes(docx_bytes)
-    (GENERATED_DIR / f"{doc_id}.txt").write_text(txt_str, encoding="utf-8")
+    out_dir = _client_gen_dir(client)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{doc_id}.docx").write_bytes(docx_bytes)
+    (out_dir / f"{doc_id}.txt").write_text(txt_str, encoding="utf-8")
+    _log_api_event(client, "/api/generate-document", "POST", "ok")
 
     bedrock_err = getattr(structured, "bedrock_error", "") or ""
     return {
@@ -431,12 +506,15 @@ def generate_document(req: GenerateDocumentRequest):
 
 
 @app.post("/api/repair-terms")
-def repair_terms_endpoint(req: RepairTermsRequest):
+def repair_terms_endpoint(
+    req: RepairTermsRequest,
+    client: ApiClient = Depends(require_api_client),
+):
     """HIPAA Minimum-Necessary repair: sends ONLY de-identified flagged sentences to AWS Bedrock."""
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
     try:
-        return repair_flagged_medical_terms(
+        res = repair_flagged_medical_terms(
             req.transcript,
             low_conf_spans=req.low_conf_spans,
             asr_review_flags=req.asr_review_flags,
@@ -449,6 +527,8 @@ def repair_terms_endpoint(req: RepairTermsRequest):
             mode=req.mode,
             context_window=req.context_window,
         )
+        _log_api_event(client, "/api/repair-terms", "POST", "ok")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=phi_vault.sanitize_error(exc)) from exc
     except RuntimeError as exc:
@@ -458,22 +538,23 @@ def repair_terms_endpoint(req: RepairTermsRequest):
 
 
 @app.delete("/api/session-artifacts")
-def clear_session_artifacts():
-    """Immediately delete all generated draft documents, indexed prior notes, and PHI vault sessions."""
+def clear_session_artifacts(client: ApiClient = Depends(require_api_client)):
+    """Delete calling client's generated draft documents and indexed prior notes (plus PHI vault sessions in local_dev)."""
     gen_deleted = 0
-    if GENERATED_DIR.is_dir():
-        for p in list(GENERATED_DIR.iterdir()):
+    target_gen_dir = _client_gen_dir(client)
+    if target_gen_dir.is_dir():
+        for p in list(target_gen_dir.iterdir()):
             if p.is_file():
                 try:
                     p.unlink()
                     gen_deleted += 1
                 except OSError:
                     pass
-    prior_deleted = prior_store.clear_all()
-    phi_cleared = phi_vault.clear_all()
+    prior_deleted = _get_prior_store(client).clear_all()
+    phi_cleared = phi_vault.clear_all() if client.is_local_dev else 0
     phi_vault.audit_logger.log_event(
         "PURGE_EXPLICIT",
-        "SESSION_ARTIFACTS",
+        client.client_id,
         purged_count=gen_deleted + prior_deleted + phi_cleared,
         meta={"source": "delete_session_artifacts", "status": "cleared"},
     )
@@ -487,15 +568,20 @@ def clear_session_artifacts():
 
 
 @app.get("/api/download/{doc_id}")
-def download_document(doc_id: str, fmt: str = Query("docx")):
+def download_document(
+    doc_id: str,
+    fmt: str = Query("docx"),
+    client: ApiClient = Depends(require_api_client),
+):
     if not SAFE_ID_RE.match(doc_id):
         raise HTTPException(status_code=400, detail="Invalid document ID.")
     fmt_l = fmt.lower().strip()
     if fmt_l not in ("docx", "txt"):
         raise HTTPException(status_code=400, detail="Format must be 'docx' or 'txt'.")
-    target = GENERATED_DIR / f"{doc_id}.{fmt_l}"
+    target = _client_gen_dir(client) / f"{doc_id}.{fmt_l}"
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Generated document not found.")
+    _log_api_event(client, "/api/download", "GET", "ok")
     media_type = (
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         if fmt_l == "docx"

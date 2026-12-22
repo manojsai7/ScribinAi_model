@@ -8,6 +8,7 @@ Thumbs.db
 new_py_test/
 .env
 .env.*
+api_keys*.json
 
 # PHI, Audio, Transcripts & Manifests (keep strictly local / encrypted AWS S3)
 *.m4a

@@ -67,6 +67,21 @@ _PRIORITY_SURGICAL_HOTWORDS = (
     "facetectomy",
     "medial facetectomy",
 )
+_PRIORITY_CLINICAL_HOTWORDS = (
+    "Jardiance",
+    "Janumet",
+    "Mobic",
+    "rosuvastatin",
+    "brachioradialis",
+    "supraspinatus",
+    "Hoffmann",
+    "impingement",
+    "pinprick",
+    "Spurling",
+    "sacroiliac",
+    "normocephalic",
+    "atraumatic",
+)
 
 
 @lru_cache(maxsize=4)
@@ -78,12 +93,15 @@ def _build_clinical_hotwords_cached(path_str: str, mtime_ns: int, size: int, max
         multi_phrases = data.get("multi_phrases") or {}
         chosen: List[str] = []
         seen: Set[str] = set()
-        for term in _PRIORITY_SURGICAL_HOTWORDS:
+        for term in (*_PRIORITY_SURGICAL_HOTWORDS, *_PRIORITY_CLINICAL_HOTWORDS):
             if len(chosen) >= max_terms:
                 break
             tl = term.lower()
             if tl not in seen:
-                chosen.append(singles.get(tl) or multi_phrases.get(tl) or term)
+                # Preserve curated TitleCase if lexicon entry is lowercase (e.g. "jardiance" -> "Jardiance")
+                lex_val = singles.get(tl) or multi_phrases.get(tl)
+                display = term if (term[:1].isupper() and lex_val and lex_val.islower()) else (lex_val or term)
+                chosen.append(display)
                 seen.add(tl)
         for t in top_freq:
             if len(chosen) >= max_terms // 2:

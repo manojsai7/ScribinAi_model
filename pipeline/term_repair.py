@@ -53,7 +53,8 @@ NEGATION_WORDS: Set[str] = {
 }
 
 _CLINICAL_AFTER_TRIGGER_RE = re.compile(
-    r"\b(?:prescribed|started\s+on|diagnosed\s+with)\s+([A-Za-z][A-Za-z\-]{2,}(?:\s+[A-Za-z]{2,})?)",
+    r"\b(?:prescribed|started\s+on|diagnosed\s+with|currently\s+on|medications?\s+include|taking|takes|take)\s+"
+    r"([A-Za-z][A-Za-z\-]{2,}(?:\s+[A-Za-z]{2,})?)",
     re.IGNORECASE,
 )
 _CLINICAL_BEFORE_DOSE_RE = re.compile(

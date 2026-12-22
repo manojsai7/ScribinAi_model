@@ -400,8 +400,12 @@ def validate_structured_document(
 
     # Clinical safety anomaly guards (flag NEEDS_REVIEW; never guess/silently rewrite)
     all_placed_joined = "\n".join(t for _, t in placed_texts)
-    # 1. Repeated / malformed spine level chains (e.g., C3-C4-C4-C5, C6-C6, L4-5/4)
-    for m_sp in re.finditer(r"\b([CTLS]\d+)-\1\b|\b[CTLS]\d+-\d+/\d+\b", all_placed_joined, re.I):
+    # 1. Repeated / malformed spine level chains (e.g., C3-C4-C4-C5, C6-C6, L4-5/4, L4-F1)
+    for m_sp in re.finditer(
+        r"\b([CTLS]\d+)-\1\b|\b[CTLS]\d+-\d+/\d+\b|\b[CTLS][1-9]-[ABDEFGHJKMNPQRUVWXYZ][1-9]\b",
+        all_placed_joined,
+        re.I,
+    ):
         issues.append({
             "code": "malformed_spine_chain",
             "field": "spine_levels",

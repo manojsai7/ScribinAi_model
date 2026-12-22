@@ -669,3 +669,45 @@ def test_oov_capitalized_term_skips_unrelated_proper_nouns_but_flags_fuzzy_drug(
     assert res["sent_sentence_count"] == 1
     assert captured[0]["flagged_items"][0]["span"] == "Gabapentn"
     assert "gabapentin" in captured[0]["flagged_items"][0]["candidates"]
+
+
+def test_taking_trigger_catches_distant_drug_garbles_like_niproxib_and_niproxam(tmp_path, monkeypatch):
+    temp_lex = tmp_path / "medical_lexicon.json"
+    temp_lex.write_text(
+        json.dumps({"single_terms": {"naproxen": "naproxen", "robaxin": "Robaxin"}, "multi_phrases": {}, "confusion_map": {}}),
+        encoding="utf-8",
+    )
+
+    for garble in ("Niproxib", "Niproxam"):
+        captured = []
+
+        def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+            captured.append(json.loads(usr_p))
+            return (
+                {"corrections": [{"id": 1, "original": garble, "corrected": "naproxen", "confidence": 0.91, "reason": "drug_garble"}]},
+                {"input_tokens": 55, "output_tokens": 20, "latency_sec": 0.1, "estimated_cost_usd": 0.00002},
+            )
+
+        monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+        tx = f"Patient has been taking {garble} which has helped."
+        res = tr_mod.repair_flagged_medical_terms(
+            tx,
+            lexicon_path=temp_lex,
+            phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+            mode="suggest",
+        )
+        assert res["sent_sentence_count"] == 1, garble
+        assert captured[0]["flagged_items"][0]["span"] == garble
+        assert res["repaired_text"] == tx
+        assert res["suggestions"][0]["corrected"] == "naproxen"
+
+    # Valid known drug or ordinary English word after "taking" must NOT call Bedrock
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Bedrock must NOT be called for known drug or English word after 'taking'")
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fail_if_called)
+    noop = tr_mod.repair_flagged_medical_terms(
+        "Patient has been taking naproxen and taking breaks daily.",
+        lexicon_path=temp_lex,
+    )
+    assert noop["status"] == "NO_FLAGGED_SPANS"

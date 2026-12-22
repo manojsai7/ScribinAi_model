@@ -179,7 +179,7 @@ class RepairTermsRequest(BaseModel):
     low_conf_spans: List[Dict[str, Any]] = Field(default_factory=list)
     asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
-    bedrock_model_id: str = DEFAULT_BEDROCK_MODEL
+    bedrock_model_id: Optional[str] = None
     min_confidence: float = 0.85
     require_baa_ack: bool = False
     mode: str = "suggest"

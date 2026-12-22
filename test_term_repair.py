@@ -422,3 +422,250 @@ def test_eval_term_repair_scoring():
     assert agg["error_recall_pct"] == 100.0
     assert agg["abstain_accuracy_pct"] == 100.0
     assert agg["protected_token_preservation_pct"] == 100.0
+
+
+def test_system_prompt_payload_schema_null_abstention_and_low_effort(tmp_path, monkeypatch):
+    seen_calls = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        seen_calls.append({"model_id": model_id, "sys": sys_p, "usr": usr_p, "kw": kw})
+        return (
+            {
+                "corrections": [
+                    {
+                        "id": 1,
+                        "original": "proctofoam hc",
+                        "corrected": "proctofoam-hc",
+                        "confidence": 0.94,
+                        "reason": "hyphen_variant",
+                    },
+                    {
+                        "id": 2,
+                        "original": "ambigdrug",
+                        "corrected": None,
+                        "confidence": 0.40,
+                        "reason": "uncertain",
+                    },
+                ]
+            },
+            {"input_tokens": 90, "output_tokens": 35, "latency_sec": 0.15, "estimated_cost_usd": 0.00005},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    temp_lex = tmp_path / "medical_lexicon.json"
+    temp_lex.write_text(
+        json.dumps({"single_terms": {"proctofoam-hc": "proctofoam-hc", "proctocort": "proctocort"}, "multi_phrases": {}, "confusion_map": {}}),
+        encoding="utf-8",
+    )
+
+    payload_str = tr_mod.build_user_payload([
+        {"id": 1, "span": "proctofoam hc", "context": "Started on proctofoam hc twice daily.", "candidates": ["proctofoam-hc", "proctocort"]},
+    ])
+    parsed = json.loads(payload_str)
+    assert "flagged_items" in parsed and "output_schema" in parsed
+    assert parsed["flagged_items"][0]["id"] == 1
+    assert parsed["flagged_items"][0]["span"] == "proctofoam hc"
+
+    res = tr_mod.repair_flagged_medical_terms(
+        "Patient was started on proctofoam hc twice daily. Also mentions ambigdrug.",
+        asr_review_flags=[
+            {"action": "flagged", "original": "proctofoam hc", "details": {"candidates": ["proctofoam-hc", "proctocort"]}},
+            {"action": "flagged", "original": "ambigdrug", "details": {"candidates": []}},
+        ],
+        lexicon_path=temp_lex,
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+        mode="suggest",
+    )
+    assert seen_calls[0]["sys"] == tr_mod.SYSTEM_PROMPT
+    assert seen_calls[0]["kw"]["additional_model_request_fields"] == {"output_config": {"effort": "low"}}
+    assert res["repaired_text"] == "Patient was started on proctofoam hc twice daily. Also mentions ambigdrug."
+    assert len(res["suggestions"]) == 1
+    assert res["suggestions"][0]["corrected"] == "proctofoam-hc"
+    assert len(res["abstained_reviews"]) == 1
+    assert res["abstained_reviews"][0]["original"] == "ambigdrug"
+    assert res["abstained_reviews"][0]["corrected"] is None
+    assert res["status"] == "NEEDS_REVIEW"
+
+
+def test_get_term_repair_model_reads_env_at_call_time(monkeypatch):
+    monkeypatch.delenv("SCRIBIN_TERM_REPAIR_MODEL", raising=False)
+    assert tr_mod.get_term_repair_model() == st_mod.DEFAULT_BEDROCK_MODEL
+
+    monkeypatch.setenv("SCRIBIN_TERM_REPAIR_MODEL", "us.amazon.nova-lite-v1:0")
+    assert tr_mod.get_term_repair_model() == "us.amazon.nova-lite-v1:0"
+    assert tr_mod.get_term_repair_model("us.anthropic.claude-haiku-5-5") == "us.anthropic.claude-haiku-5-5"
+
+
+def test_invoke_bedrock_retries_without_output_config_on_validation_error(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            calls.append(dict(kwargs))
+            if "additionalModelRequestFields" in kwargs:
+                raise RuntimeError("ValidationException: output_config.effort is not supported on this endpoint")
+            return {
+                "output": {"message": {"content": [{"toolUse": {"input": {"corrections": []}}}]}},
+                "usage": {"inputTokens": 12, "outputTokens": 4},
+                "stopReason": "tool_use",
+            }
+
+    class FakeSession:
+        def __init__(self, **kw):
+            pass
+
+        def client(self, service, **kw):
+            return FakeClient()
+
+    fake_boto3 = types.ModuleType("boto3")
+    fake_boto3.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+
+    out, _ = st_mod._invoke_bedrock(
+        "us.anthropic.claude-haiku-5-5",
+        "sys",
+        "usr",
+        {"tools": []},
+        additional_model_request_fields={"output_config": {"effort": "low"}},
+    )
+    assert out == {"corrections": []}
+    assert len(calls) == 2
+    assert "additionalModelRequestFields" in calls[0]
+    assert "additionalModelRequestFields" not in calls[1]
+
+
+def test_stripped_terms_o1_resolves_locally_without_bedrock(tmp_path, monkeypatch):
+    from pipeline.lexicon import apply_lexicon_correction
+
+    temp_lex = tmp_path / "medical_lexicon.json"
+    temp_lex.write_text(
+        json.dumps({"single_terms": {"proctofoam-hc": "proctofoam-hc"}, "multi_phrases": {}, "confusion_map": {}}),
+        encoding="utf-8",
+    )
+
+    out, audit = apply_lexicon_correction("Started on proctofoam hc twice daily.", lexicon_path=temp_lex)
+    assert "proctofoam-hc" in out
+    assert any(a.action == "replaced" and a.reason == "lexicon_stripped_exact_match" for a in audit)
+
+    out2, audit2 = apply_lexicon_correction("Started on proctofoamhc twice daily.", lexicon_path=temp_lex)
+    assert "proctofoam-hc" in out2
+    assert any(a.action == "replaced" and a.reason == "lexicon_stripped_exact_match" for a in audit2)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Bedrock must NOT be called when Stage 1 resolves stripped_terms locally")
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fail_if_called)
+    res = tr_mod.repair_flagged_medical_terms(out, lexicon_path=temp_lex)
+    assert res["status"] == "NO_FLAGGED_SPANS"
+    assert res["sent_sentence_count"] == 0
+
+
+def test_out_of_lexicon_hallucination_blocked_in_auto_conservative(tmp_path, monkeypatch):
+    temp_lex = tmp_path / "medical_lexicon.json"
+    temp_lex.write_text(
+        json.dumps({"single_terms": {"gabapentin": "gabapentin", "pregabalin": "pregabalin"}, "multi_phrases": {}, "confusion_map": {}}),
+        encoding="utf-8",
+    )
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        return (
+            {
+                "corrections": [
+                    {
+                        "id": 1,
+                        "original": "glapentin",
+                        "corrected": "zonapentine",  # plausible-sounding hallucination NOT in temp lexicon
+                        "confidence": 0.99,
+                        "reason": "hallucinated_drug",
+                    }
+                ]
+            },
+            {"input_tokens": 60, "output_tokens": 20, "latency_sec": 0.1, "estimated_cost_usd": 0.00002},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    transcript = "Patient was prescribed glapentin daily."
+    res = tr_mod.repair_flagged_medical_terms(
+        transcript,
+        asr_review_flags=[{"action": "flagged", "original": "glapentin", "details": {"candidates": ["gabapentin"]}}],
+        lexicon_path=temp_lex,
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+        mode="auto_conservative",
+    )
+    assert "zonapentine" not in res["repaired_text"]
+    assert "glapentin" in res["repaired_text"]
+    assert res["applied_repairs"] == []
+    assert len(res["rejected_repairs"]) == 1
+    assert res["rejected_repairs"][0]["reason"] == "proposed_term_not_in_lexicon"
+    assert res["status"] == "NEEDS_REVIEW"
+
+
+def test_prednisone_prednisolone_collision_flagged_not_auto_replaced(tmp_path):
+    from pipeline.lexicon import apply_lexicon_correction
+
+    temp_lex = tmp_path / "medical_lexicon.json"
+    temp_lex.write_text(
+        json.dumps({"single_terms": {"prednisone": "prednisone", "prednisolone": "prednisolone"}, "multi_phrases": {}, "confusion_map": {}}),
+        encoding="utf-8",
+    )
+    out, audit = apply_lexicon_correction(
+        "Started on prednislone daily.",
+        lexicon_path=temp_lex,
+        auto_cutoff=86.0,
+        flag_cutoff=75.0,
+        min_margin=5.0,
+    )
+    assert "prednislone" in out
+    flagged = [a for a in audit if a.action == "flagged" and a.original.lower() == "prednislone"]
+    assert len(flagged) == 1
+    cands = flagged[0].details.get("candidates", [])
+    assert "prednisone" in cands and "prednisolone" in cands
+
+
+def test_negation_edit_rejected():
+    rej = tr_mod._reject_reason_for_edit(
+        "denies",
+        "reports",
+        {"denies"},
+        0.99,
+        0.85,
+    )
+    assert rej == "touches_negation"
+
+
+def test_oov_capitalized_term_skips_unrelated_proper_nouns_but_flags_fuzzy_drug(tmp_path, monkeypatch):
+    temp_lex = tmp_path / "medical_lexicon.json"
+    temp_lex.write_text(
+        json.dumps({"single_terms": {"gabapentin": "gabapentin", "rosuvastatin": "rosuvastatin"}, "multi_phrases": {}, "confusion_map": {}}),
+        encoding="utf-8",
+    )
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Bedrock must NOT be called for unrelated proper nouns")
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fail_if_called)
+    noop = tr_mod.repair_flagged_medical_terms(
+        "Patient was evaluated at Hartford. Follow-up with Avery next week.",
+        lexicon_path=temp_lex,
+    )
+    assert noop["status"] == "NO_FLAGGED_SPANS"
+    assert noop["sent_sentence_count"] == 0
+
+    captured = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        captured.append(json.loads(usr_p))
+        return (
+            {"corrections": [{"id": 1, "original": "Gabapentn", "corrected": "gabapentin", "confidence": 0.92, "reason": "drug_typo"}]},
+            {"input_tokens": 50, "output_tokens": 20, "latency_sec": 0.1, "estimated_cost_usd": 0.00002},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    res = tr_mod.repair_flagged_medical_terms(
+        "Patient continues Gabapentn daily.",
+        lexicon_path=temp_lex,
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["sent_sentence_count"] == 1
+    assert captured[0]["flagged_items"][0]["span"] == "Gabapentn"
+    assert "gabapentin" in captured[0]["flagged_items"][0]["candidates"]

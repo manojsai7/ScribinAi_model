@@ -55,3 +55,23 @@ def test_compare_web_endpoints_and_docx_extract():
     assert r_cmp.status_code == 200
     assert r_cmp.json()["metrics"]["wer_pct"] == 0.0
     assert r_cmp.json()["metrics"]["word_accuracy_pct"] == 100.0
+
+
+def test_content_only_mode_ignores_formatting_and_order():
+    ref = """## Medications
+• **naproxen** 500 mg daily
+| --- | --- |
+## Allergies
+- No known drug allergies"""
+    hyp = """Allergies: no known drug allergies.
+
+Medications: naproxen 500 mg daily."""
+    out = compare_web.compare_transcripts(ref, hyp, ignore_case=True, ignore_punct=True, ignore_formatting=True)
+    m = out["metrics"]
+    # Order differs (Allergies before Medications), formatting differs completely -> Content F1 must be 100%!
+    assert m["content_recall_pct"] == 100.0
+    assert m["content_precision_pct"] == 100.0
+    assert m["content_f1_pct"] == 100.0
+    assert out["missing_words"] == []
+    assert out["extra_words"] == []
+    assert m["numbers_acc_pct"] == 100.0

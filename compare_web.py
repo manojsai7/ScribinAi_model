@@ -71,13 +71,36 @@ def extract_text_from_upload(filename: str, content: bytes) -> str:
                 parts.append(p.text.strip())
         for tbl in d.tables:
             for row in tbl.rows:
-                row_txt = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
+                row_txt = " ".join(c.text.strip() for c in row.cells if c.text.strip())
                 if row_txt:
                     parts.append(row_txt)
         return "\n".join(parts)
     if ext in (".txt", ".md", ".csv", ""):
         return content.decode("utf-8", errors="replace")
     raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext}'. Use .txt, .docx, or .md.")
+
+
+def _clean_formatting(text: str) -> str:
+    """Strip layout/formatting noise so comparison focuses purely on clinical content."""
+    s = text or ""
+    # Normalize Unicode quotes, dashes, and invisible/non-breaking spaces
+    s = s.replace("\u00a0", " ").replace("\u200b", "").replace("\ufeff", "")
+    s = s.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    s = s.replace("–", "-").replace("—", "-").replace("−", "-")
+    # Strip markdown headings, table pipes, bullets, and horizontal rules
+    cleaned_lines: List[str] = []
+    for raw_ln in s.splitlines():
+        ln = raw_ln.strip()
+        if not ln or re.fullmatch(r"[\-=_*~|:\s]+", ln):
+            continue
+        ln = re.sub(r"^#{1,6}\s+", "", ln)
+        ln = re.sub(r"^(?:[•●▪◦▸►\*\-]+|\d{1,2}[.)]|[a-zA-Z][.)])\s+", "", ln)
+        ln = ln.replace("|", " ")
+        ln = ln.replace("**", "").replace("__", "").replace("`", "")
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if ln:
+            cleaned_lines.append(ln)
+    return " ".join(cleaned_lines)
 
 
 def _tokenize_words(text: str) -> List[str]:
@@ -126,12 +149,26 @@ def compare_transcripts(
     *,
     ignore_case: bool = True,
     ignore_punct: bool = True,
+    ignore_formatting: bool = True,
 ) -> Dict[str, Any]:
-    """Compute word-level alignment, clinical metrics, HTML diffs, and error rows."""
-    ref_raw = _tokenize_words(ref_text)
-    hyp_raw = _tokenize_words(hyp_text)
+    """Compute content-focused word alignment, order-independent content recall/F1, clinical metrics, and HTML diffs."""
+    from collections import Counter
+
+    ref_proc = _clean_formatting(ref_text) if ignore_formatting else (ref_text or "")
+    hyp_proc = _clean_formatting(hyp_text) if ignore_formatting else (hyp_text or "")
+
+    ref_raw = _tokenize_words(ref_proc)
+    hyp_raw = _tokenize_words(hyp_proc)
     ref_norm = [_norm_token(t, ignore_case=ignore_case, ignore_punct=ignore_punct) for t in ref_raw]
     hyp_norm = [_norm_token(t, ignore_case=ignore_case, ignore_punct=ignore_punct) for t in hyp_raw]
+    if ignore_formatting:
+        # Drop any tokens that became empty after stripping pure formatting symbols
+        ref_pairs = [(r, n) for r, n in zip(ref_raw, ref_norm) if n]
+        hyp_pairs = [(h, n) for h, n in zip(hyp_raw, hyp_norm) if n]
+        ref_raw = [p[0] for p in ref_pairs]
+        ref_norm = [p[1] for p in ref_pairs]
+        hyp_raw = [p[0] for p in hyp_pairs]
+        hyp_norm = [p[1] for p in hyp_pairs]
 
     sm = difflib.SequenceMatcher(None, ref_norm, hyp_norm, autojunk=False)
 
@@ -209,16 +246,32 @@ def compare_transcripts(
     total_ref = len(ref_raw)
     wer_pct = round(100.0 * (subs + dels + ins) / total_ref, 2) if total_ref else (0.0 if not hyp_raw else 100.0)
     exact_match_pct = round(100.0 * hits / total_ref, 2) if total_ref else (100.0 if not hyp_raw else 0.0)
-    cer_pct = _compute_cer(ref_text, hyp_text, ignore_case=ignore_case, ignore_punct=ignore_punct)
+    cer_pct = _compute_cer(ref_proc, hyp_proc, ignore_case=ignore_case, ignore_punct=ignore_punct)
+
+    # Order-independent Content Match (ignores section order & formatting completely)
+    ref_cnt = Counter(ref_norm)
+    hyp_cnt = Counter(hyp_norm)
+    shared = sum((ref_cnt & hyp_cnt).values())
+    ref_total_norm = sum(ref_cnt.values())
+    hyp_total_norm = sum(hyp_cnt.values())
+    content_recall_pct = round(100.0 * shared / ref_total_norm, 2) if ref_total_norm else (100.0 if not hyp_total_norm else 0.0)
+    content_precision_pct = round(100.0 * shared / hyp_total_norm, 2) if hyp_total_norm else (100.0 if not ref_total_norm else 0.0)
+    content_f1_pct = (
+        round(2.0 * content_recall_pct * content_precision_pct / (content_recall_pct + content_precision_pct), 2)
+        if (content_recall_pct + content_precision_pct) > 0
+        else 0.0
+    )
+    missing_words = [{"word": w, "count": c} for w, c in (ref_cnt - hyp_cnt).most_common(100)]
+    extra_words = [{"word": w, "count": c} for w, c in (hyp_cnt - ref_cnt).most_common(100)]
 
     # Clinical metrics: numbers & medical terms
-    ref_nums = _extract_non_date_numbers(ref_text)
-    hyp_nums = _extract_non_date_numbers(hyp_text)
+    ref_nums = _extract_non_date_numbers(ref_proc)
+    hyp_nums = _extract_non_date_numbers(hyp_proc)
     num_hit, num_tot = _multiset_recall(ref_nums, hyp_nums)
     num_acc_pct: Optional[float] = round(100.0 * num_hit / num_tot, 2) if num_tot else None
 
-    ref_med = _extract_clinical_tokens(ref_text, _CLINICAL_TERMS)
-    hyp_med = _extract_clinical_tokens(hyp_text, _CLINICAL_TERMS)
+    ref_med = _extract_clinical_tokens(ref_proc, _CLINICAL_TERMS)
+    hyp_med = _extract_clinical_tokens(hyp_proc, _CLINICAL_TERMS)
     med_hit, med_tot = _multiset_recall(ref_med, hyp_med)
     med_acc_pct: Optional[float] = round(100.0 * med_hit / med_tot, 2) if med_tot else None
 
@@ -233,6 +286,9 @@ def compare_transcripts(
             "wer_pct": wer_pct,
             "word_accuracy_pct": exact_match_pct,
             "cer_pct": cer_pct,
+            "content_recall_pct": content_recall_pct,
+            "content_precision_pct": content_precision_pct,
+            "content_f1_pct": content_f1_pct,
             "numbers_acc_pct": num_acc_pct,
             "numbers_hits": num_hit,
             "numbers_total": num_tot,
@@ -245,6 +301,8 @@ def compare_transcripts(
         "hyp_html": " ".join(hyp_html_parts),
         "unified_html": " ".join(uni_html_parts),
         "errors": errors,
+        "missing_words": missing_words,
+        "extra_words": extra_words,
     }
 
 
@@ -328,6 +386,7 @@ _INDEX_HTML = """<!DOCTYPE html>
     <button class="secondary" id="sampleBtn">Load Synthetic Example</button>
     <button class="secondary" id="clearBtn">Clear</button>
     <button class="secondary" id="exportCsvBtn" disabled>Export Error CSV</button>
+    <label class="chk"><input type="checkbox" id="ignoreFormatting" checked /> Content-Only (Ignore Formatting)</label>
     <label class="chk"><input type="checkbox" id="ignoreCase" checked /> Ignore Case</label>
     <label class="chk"><input type="checkbox" id="ignorePunct" checked /> Ignore Punctuation</label>
   </div>
@@ -342,12 +401,24 @@ _INDEX_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="tabs">
-      <button class="tab active" data-tab="side">Side-by-Side Diff</button>
+      <button class="tab active" data-tab="content">Content-Only Missing / Extra</button>
+      <button class="tab" data-tab="side">Side-by-Side Diff</button>
       <button class="tab" data-tab="unified">Unified Inline Diff</button>
       <button class="tab" data-tab="table">Error Table (<span id="errCount">0</span>)</button>
     </div>
 
-    <div id="tab-side" class="grid-2">
+    <div id="tab-content" class="grid-2">
+      <div class="card">
+        <label>Missing Content Words (in Actual, NOT in Model)</label>
+        <div class="diff-box" id="missingWordsBox"></div>
+      </div>
+      <div class="card">
+        <label>Extra Content Words (in Model, NOT in Actual)</label>
+        <div class="diff-box" id="extraWordsBox"></div>
+      </div>
+    </div>
+
+    <div id="tab-side" class="grid-2 hidden">
       <div class="card">
         <label>Actual / Reference</label>
         <div class="diff-box" id="refDiff"></div>
@@ -426,7 +497,7 @@ document.querySelectorAll('.tab').forEach(btn => {
     document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     const id = btn.dataset.tab;
-    ['side', 'unified', 'table'].forEach(t => {
+    ['content', 'side', 'unified', 'table'].forEach(t => {
       document.getElementById('tab-' + t).classList.toggle('hidden', t !== id);
     });
   });
@@ -454,6 +525,7 @@ document.getElementById('compareBtn').addEventListener('click', async () => {
   const fd = new FormData();
   fd.append('ref_text', ref);
   fd.append('hyp_text', hyp);
+  fd.append('ignore_formatting', document.getElementById('ignoreFormatting').checked ? 'true' : 'false');
   fd.append('ignore_case', document.getElementById('ignoreCase').checked ? 'true' : 'false');
   fd.append('ignore_punct', document.getElementById('ignorePunct').checked ? 'true' : 'false');
 
@@ -466,19 +538,25 @@ document.getElementById('compareBtn').addEventListener('click', async () => {
   lastData = data;
   const m = data.metrics;
   const cards = [
-    ['Word Accuracy', m.word_accuracy_pct + '%', m.word_accuracy_pct >= 90 ? '#86efac' : (m.word_accuracy_pct >= 75 ? '#fde68a' : '#fca5a5')],
+    ['Content F1 (Order-Free)', m.content_f1_pct + '%', m.content_f1_pct >= 90 ? '#86efac' : (m.content_f1_pct >= 75 ? '#fde68a' : '#fca5a5')],
+    ['Content Recall', m.content_recall_pct + '%', m.content_recall_pct >= 90 ? '#86efac' : (m.content_recall_pct >= 75 ? '#fde68a' : '#fca5a5')],
+    ['Word Accuracy (Ordered)', m.word_accuracy_pct + '%', m.word_accuracy_pct >= 90 ? '#86efac' : (m.word_accuracy_pct >= 75 ? '#fde68a' : '#fca5a5')],
     ['WER (Lower=Better)', m.wer_pct + '%', m.wer_pct <= 10 ? '#86efac' : (m.wer_pct <= 25 ? '#fde68a' : '#fca5a5')],
     ['CER', m.cer_pct + '%', '#e2e8f0'],
     ['Medical Term Acc', m.medical_acc_pct === null ? 'n/a' : `${m.medical_acc_pct}% (${m.medical_hits}/${m.medical_total})`, '#38bdf8'],
     ['Numbers Acc', m.numbers_acc_pct === null ? 'n/a' : `${m.numbers_acc_pct}% (${m.numbers_hits}/${m.numbers_total})`, '#38bdf8'],
-    ['Substitutions', m.substitutions, '#fde68a'],
-    ['Deletions', m.deletions, '#fca5a5'],
-    ['Insertions', m.insertions, '#86efac'],
     ['Ref / Model Words', `${m.ref_words} / ${m.model_words}`, '#e2e8f0'],
   ];
   document.getElementById('kpiGrid').innerHTML = cards.map(([l, v, c]) =>
     `<div class="kpi"><div class="lbl">${esc(l)}</div><div class="val" style="color:${c}">${esc(v)}</div></div>`
   ).join('');
+
+  document.getElementById('missingWordsBox').innerHTML = (data.missing_words || []).length
+    ? data.missing_words.map(x => `<mark class="diff-del">${esc(x.word)}${x.count > 1 ? ' ×' + x.count : ''}</mark>`).join(' ')
+    : '<span style="color:#86efac;">No missing words — 100% content recall!</span>';
+  document.getElementById('extraWordsBox').innerHTML = (data.extra_words || []).length
+    ? data.extra_words.map(x => `<mark class="diff-ins">${esc(x.word)}${x.count > 1 ? ' ×' + x.count : ''}</mark>`).join(' ')
+    : '<span style="color:#86efac;">No extra/hallucinated words!</span>';
 
   document.getElementById('refDiff').innerHTML = data.ref_html || '<span style="color:#94a3b8;">(empty)</span>';
   document.getElementById('hypDiff').innerHTML = data.hyp_html || '<span style="color:#94a3b8;">(empty)</span>';
@@ -526,10 +604,12 @@ def compare_endpoint(
     hyp_text: str = Form(""),
     ignore_case: str = Form("true"),
     ignore_punct: str = Form("true"),
+    ignore_formatting: str = Form("true"),
 ) -> Dict[str, Any]:
     ic = ignore_case.lower() in ("true", "1", "yes", "on")
     ip = ignore_punct.lower() in ("true", "1", "yes", "on")
-    return compare_transcripts(ref_text, hyp_text, ignore_case=ic, ignore_punct=ip)
+    im = ignore_formatting.lower() in ("true", "1", "yes", "on")
+    return compare_transcripts(ref_text, hyp_text, ignore_case=ic, ignore_punct=ip, ignore_formatting=im)
 
 
 def main() -> None:

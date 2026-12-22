@@ -54,18 +54,9 @@ DEFAULT_BEAM_SIZE = 5
 logger = logging.getLogger(__name__)
 CLINICAL_HOTWORDS = (
     "Cymbalta, duloxetine, rosuvastatin, Celebrex, meclizine, gabapentin, Xeomin, Dysport, "
-    "Jeuveau, Sculptra, ACDF, discectomy, rhizotomy, tenosynovectomy, tenovaginectomy, "
-    "subarticular, subtotal, facetectomy, medial facetectomy, afebrile, HEENT, PERRLA, EOMI, "
+    "Jeuveau, Sculptra, ACDF, discectomy, rhizotomy, afebrile, HEENT, PERRLA, EOMI, "
     "rhytides, glabella, trachea, nondistended, Spurling, brachioradialis, myelogram, "
     "facet, cervical, lumbar, radiculopathy, spondylolisthesis, osteophyte, foraminal, stenosis"
-)
-_PRIORITY_SURGICAL_HOTWORDS = (
-    "tenosynovectomy",
-    "tenovaginectomy",
-    "subarticular",
-    "subtotal",
-    "facetectomy",
-    "medial facetectomy",
 )
 
 
@@ -75,16 +66,8 @@ def _build_clinical_hotwords_cached(path_str: str, mtime_ns: int, size: int, max
         data = json.loads(Path(path_str).read_text(encoding="utf-8"))
         top_freq = list((data.get("top_corpus_terms") or {}).keys())
         singles = data.get("single_terms") or {}
-        multi_phrases = data.get("multi_phrases") or {}
         chosen: List[str] = []
         seen: Set[str] = set()
-        for term in _PRIORITY_SURGICAL_HOTWORDS:
-            if len(chosen) >= max_terms:
-                break
-            tl = term.lower()
-            if tl not in seen:
-                chosen.append(singles.get(tl) or multi_phrases.get(tl) or term)
-                seen.add(tl)
         for t in top_freq:
             if len(chosen) >= max_terms // 2:
                 break
@@ -432,7 +415,7 @@ class TranscriberEngine:
                 supports_wt = True
             compute_type = "float16" if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
-            suppress = [] if backend == "ct2" else get_ct2_suppress_tokens(source)
+            suppress = get_ct2_suppress_tokens(source)
             try:
                 sig_params = set(inspect.signature(fw_model.transcribe).parameters.keys())
             except Exception:
@@ -494,12 +477,10 @@ class TranscriberEngine:
                 "beam_size": max(1, int(beam_size)),
                 "vad_filter": False,
                 "no_repeat_ngram_size": 5,
-                "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
+                "suppress_tokens": loaded.suppress_tokens if loaded.suppress_tokens is not None else [],
                 "condition_on_previous_text": False,
                 "word_timestamps": use_wt,
             }
-            if "temperature" in loaded.transcribe_params:
-                kw["temperature"] = 0.0
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = 1.0
             if "repetition_penalty" in loaded.transcribe_params:

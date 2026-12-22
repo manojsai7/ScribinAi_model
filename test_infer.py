@@ -161,10 +161,10 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
     engine = infer.TranscriberEngine(models_root=tmp_path)
     clip = np.zeros(1600, dtype="float32")
 
-    # 1. Fine-tuned ct2 MUST skip get_ct2_suppress_tokens, pass suppress_tokens=[], temperature=0.0, and omit hotwords
+    # 1. Fine-tuned ct2 keeps US-English suppress_tokens, lets faster-whisper use its temperature fallback schedule, and omits hotwords
     loaded_ct2 = engine._load_backend("GENERAL", allow_base_fallback=False)
-    assert suppress_calls == []
-    assert loaded_ct2.suppress_tokens == []
+    assert len(suppress_calls) == 1
+    assert loaded_ct2.suppress_tokens == [100, 101, 102]
 
     # Spy directly on kwargs passed to loaded.model.transcribe
     seen_kwargs = []
@@ -176,8 +176,8 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
 
     monkeypatch.setattr(loaded_ct2.model, "transcribe", spy_transcribe)
     engine._transcribe_chunk_with_words(loaded_ct2, clip)
-    assert seen_kwargs[-1]["suppress_tokens"] == []
-    assert seen_kwargs[-1]["temperature"] == 0.0
+    assert seen_kwargs[-1]["suppress_tokens"] == [100, 101, 102]
+    assert "temperature" not in seen_kwargs[-1]
     assert "hotwords" not in seen_kwargs[-1]
 
     # When 'temperature' is absent from transcribe_params (minimal test double), do NOT pass temperature
@@ -203,7 +203,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
 
     # 2. ct2_base MUST call get_ct2_suppress_tokens and retain both suppress_tokens and hotwords
     loaded_base = engine._load_backend("MISSING_DOCTOR", allow_base_fallback=True)
-    assert len(suppress_calls) == 1
+    assert len(suppress_calls) == 2
     assert loaded_base.backend == "ct2_base"
     assert loaded_base.suppress_tokens == [100, 101, 102]
 
@@ -216,7 +216,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
     monkeypatch.setattr(loaded_base.model, "transcribe", spy_base_transcribe)
     engine._transcribe_chunk_with_words(loaded_base, clip)
     assert seen_kwargs[-1]["suppress_tokens"] == [100, 101, 102]
-    assert seen_kwargs[-1]["temperature"] == 0.0
+    assert "temperature" not in seen_kwargs[-1]
     assert isinstance(seen_kwargs[-1].get("hotwords"), str) and len(seen_kwargs[-1]["hotwords"]) > 0
 
 

@@ -667,8 +667,8 @@ def apply_lexicon_correction(
     text: str,
     *,
     lexicon_path: Path | str = DEFAULT_LEXICON_PATH,
-    auto_cutoff: float = 86.0,
-    flag_cutoff: float = 75.0,
+    auto_cutoff: float = 88.0,
+    flag_cutoff: float = 76.0,
     min_margin: float = 5.0,
 ) -> Tuple[str, List[AuditEntry]]:
     """Apply Stage 5 guarded medical lexicon repair, logging all replacements and flagging uncertain terms."""

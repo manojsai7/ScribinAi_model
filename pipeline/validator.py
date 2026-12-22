@@ -471,11 +471,20 @@ def validate_structured_document(
                 "message": f"Salutation '{sal_val}' conflicts with stated patient sex in transcript.",
             })
 
-    has_unresolved_flags = any(
-        f.get("action") == "flagged"
+    unresolved_flags = [
+        f for f in doc.flags
+        if f.get("action") == "flagged"
         and str(f.get("original") or "").strip().lower() not in approved_repair_origs
-        for f in doc.flags
-    )
+    ]
+    for uf in unresolved_flags:
+        if uf.get("reason") == "bedrock_fallback_used":
+            issues.append({
+                "code": "bedrock_fallback_used",
+                "field": "structurer",
+                "value": str(uf.get("original") or "")[:120],
+                "message": "Bedrock structured output fell back to rule-based extraction; verify document against transcript.",
+            })
+    has_unresolved_flags = bool(unresolved_flags)
     status = "NEEDS_REVIEW" if (issues or has_unresolved_flags) else "PASS"
 
     return {

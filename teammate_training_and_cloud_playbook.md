@@ -288,6 +288,18 @@ Only commit **source code, tests, docs (zero PHI), and the audited `lexicon/medi
 - **Stop idle GPU instances:** Always run `aws ec2 stop-instances` or stop from the AWS Console as soon as training/testing ends.
 - **Run tests locally before pushing code:** Use `.\.venv\Scripts\python.exe -m pytest -q` (currently **168 passed, 0 failed**).
 
+### C2. Production CT2 Decoding Baseline (`8b2022e` vs `c3796ce`)
+Measured on 40 held-out `DC-22089` test clips on EC2 (`models/ct2/GENERAL`, CUDA float16, `beam_size=5`):
+
+| Commit | Config | `WER_lex` | `WER_strict` | `CER` | Foreign Scripts | 40-Clip Time | Role |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`8b2022e`** | `suppress_tokens=[]`, `temperature=0.0` (fine-tuned `ct2`) | 27.32% | 29.28% | 20.34% | 0 | **9.8s** | **Live fast CT2 baseline** |
+| **`c3796ce`** | `suppress_tokens=EN (11,621)`, `temperature=default` | **26.64%** | **28.40%** | **19.59%** | 0 | 132.3s | **Accuracy ceiling** (13.5× slower in CT2) |
+
+- `temperature=0.0` vs default had **0.00%** difference on these 40 clips.
+- The 3-stage medical term repair commit (`91a29f3`) did **not** touch `infer.py` and stays active (`mode="suggest"` default, `O(1)` `stripped_terms`, Haiku 5.5 low-effort config, `Optional[str] = None` in `RepairTermsRequest`, negation guard, and out-of-lexicon block).
+- The 5 restored lexicon terms from `c3796ce` (`acyclovir`, `dislocation`, `fasciitis`, `lansoprazole`, `trazodone`) and `auto_cutoff=88.0` / `flag_cutoff=76.0` remain active.
+
 ### D. Full Copy-Paste Workspace Bootstrap Prompt for Any Teammate
 ```text
 You are working on ScribinAi_model (US-English clinical Whisper ASR + 7-stage safety pipeline + HIPAA PhiVault + AWS Bedrock .docx templating).

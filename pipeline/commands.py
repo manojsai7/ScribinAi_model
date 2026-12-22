@@ -29,6 +29,15 @@ from postprocess import (
     convert_paired_parentheses,
 )
 
+_NEXLINE_RX = re.compile(r"(?:^|(?<=[.,;:!?])\s+|\s+)\bNexline\b[.,]?\s*", re.IGNORECASE)
+_PUNCT_PRECEDENCE = {"?": 6, "!": 5, ".": 4, ":": 3, ";": 2, ",": 1}
+
+
+def _collapse_punct(m: re.Match[str]) -> str:
+    seq = m.group(0)
+    return max(seq, key=lambda ch: _PUNCT_PRECEDENCE.get(ch, 0))
+
+
 # Multi-word commands that should NOT match clinical phrases like "in colon cancer"
 _SECTION_COLON_EXTRA = _SECTION_COLON_HEADERS | {
     "concern", "subjective", "objective", "impression", "recommendations", "diagnosis",
@@ -102,8 +111,7 @@ def convert_commands(
             out = pat.sub(_log_multi, out)
 
     # Convert isolated ASR 'Nexline' between sentences/clauses (never inside medication names)
-    nexline_rx = re.compile(r"(?:^|(?<=[.,;:!?])\s+|\s+)\bNexline\b[.,]?\s*", re.IGNORECASE)
-    if nexline_rx.search(out):
+    if _NEXLINE_RX.search(out):
         def _log_nex(m: re.Match[str]) -> str:
             audit.append(AuditEntry(
                 stage="commands",
@@ -113,7 +121,7 @@ def convert_commands(
                 replacement="\\n",
             ))
             return "\n"
-        out = nexline_rx.sub(_log_nex, out)
+        out = _NEXLINE_RX.sub(_log_nex, out)
 
     # Process line-by-line preserving monotonic word timeline cursor across lines
     new_lines: List[str] = []
@@ -178,7 +186,7 @@ def convert_commands(
 
     joined = "\n".join(new_lines)
     joined = re.sub(r"[ \t]+([.,:;?!])", r"\1", joined)
-    joined = re.sub(r"([.,:;?!]){2,}", lambda m: m.group(1), joined)
+    joined = re.sub(r"([.,:;?!]){2,}", _collapse_punct, joined)
     joined = re.sub(r"[ \t]{2,}", " ", joined)
     joined = re.sub(r" *\n *", "\n", joined).strip()
     return joined, audit

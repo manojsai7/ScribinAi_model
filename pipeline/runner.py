@@ -9,6 +9,7 @@ Sequence:
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -18,6 +19,17 @@ from pipeline.filters import filter_segment
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, apply_lexicon_correction, load_medical_lexicon
 from pipeline.normalize import normalize_clinical_numbers
 from postprocess import clean_ws, collapse_body_spelled_acronyms, postprocess_prediction
+
+
+@lru_cache(maxsize=4)
+def _cached_acronyms(path_str: str, mtime_ns: int, size: int) -> Optional[frozenset[str]]:
+    lex_data = load_medical_lexicon(path_str)
+    acrs = frozenset(
+        v.upper()
+        for v in (lex_data.get("single_terms") or {}).values()
+        if isinstance(v, str) and v.isupper() and 2 <= len(v) <= 8
+    )
+    return acrs or None
 
 
 def process_asr_segments(
@@ -40,12 +52,10 @@ def process_asr_segments(
     effective_date_style = date_style if normalize_dates else "preserve"
     acronyms = None
     if apply_lexicon:
-        lex_data = load_medical_lexicon(str(lexicon_path))
-        acronyms = {
-            v.upper()
-            for v in (lex_data.get("single_terms") or {}).values()
-            if v.isupper() and 2 <= len(v) <= 8
-        } or None
+        lp = Path(lexicon_path)
+        if lp.is_file():
+            lst = lp.stat()
+            acronyms = _cached_acronyms(str(lp.resolve()), lst.st_mtime_ns, lst.st_size)
 
     header_done = False
 

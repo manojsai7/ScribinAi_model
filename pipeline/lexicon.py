@@ -488,6 +488,22 @@ def _protected_tokens_preserved(
     return True
 
 
+@lru_cache(maxsize=4)
+def _known_vocab_cached(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+    eng_path_str: str,
+    eng_mtime_ns: int,
+    eng_size: int,
+) -> frozenset[str]:
+    lex = _load_medical_lexicon_cached(path_str, mtime_ns, size)
+    english_vocab = load_english_vocab(eng_path_str)
+    kv = set(english_vocab) | set(PROTECTED_CLINICAL_WORDS)
+    kv.update((lex.get("single_terms") or {}).keys())
+    return frozenset(kv)
+
+
 def _apply_multi_phrases(
     text: str,
     multi_phrases: Dict[str, str],
@@ -496,15 +512,18 @@ def _apply_multi_phrases(
     audit: List[AuditEntry],
     *,
     single_terms: Optional[Dict[str, str]] = None,
+    known_vocab: Optional[frozenset[str]] = None,
     flagged_phrases_out: Optional[List[str]] = None,
 ) -> str:
     """Apply multi_phrases canonicalization when sliding n-gram windows match with high confidence."""
     if not multi_phrases or not by_len_cands:
         return text
 
-    known_vocab = set(english_vocab) | set(PROTECTED_CLINICAL_WORDS)
-    if single_terms:
-        known_vocab.update(single_terms.keys())
+    if known_vocab is None:
+        kv_mut = set(english_vocab) | set(PROTECTED_CLINICAL_WORDS)
+        if single_terms:
+            kv_mut.update(single_terms.keys())
+        known_vocab = frozenset(kv_mut)
 
     wc_desc = sorted(by_len_cands.keys(), reverse=True)
     rebuilt_segments: List[str] = []
@@ -710,6 +729,15 @@ def apply_lexicon_correction(
         return out, audit
 
     # Step 5A-2: Multi-word phrase & adjacent 2-token split-word join
+    eng_p = Path(ENGLISH_DICT_PATH)
+    if eng_p.is_file():
+        eng_st = eng_p.stat()
+        cached_known = _known_vocab_cached(
+            lex_path_str, st.st_mtime_ns, st.st_size,
+            str(eng_p.resolve()), eng_st.st_mtime_ns, eng_st.st_size,
+        )
+    else:
+        cached_known = None
     flagged_multi_phrases: List[str] = []
     out = _apply_multi_phrases(
         out,
@@ -718,6 +746,7 @@ def apply_lexicon_correction(
         english_vocab,
         audit,
         single_terms=single_terms,
+        known_vocab=cached_known,
         flagged_phrases_out=flagged_multi_phrases,
     )
     out = _apply_adjacent_split_join(

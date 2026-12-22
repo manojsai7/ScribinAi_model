@@ -511,10 +511,13 @@
   }
 
   function applyRepairToTranscript(original, replacement) {
+    if (!original || !replacement) return false;
     const cur = tabClean.textContent || "";
-    const rx = new RegExp(`(?<!\\w)${escapeRegex(original)}(?!\\w)`, "i");
+    const leftBound = /^\w/.test(original) ? "(?<!\\w)" : "";
+    const rightBound = /\w$/.test(original) ? "(?!\\w)" : "";
+    const rx = new RegExp(`${leftBound}${escapeRegex(original)}${rightBound}`, "i");
     if (!rx.test(cur)) return false;
-    const updated = cur.replace(rx, replacement);
+    const updated = cur.replace(rx, () => replacement);
     tabClean.classList.remove("empty-state");
     tabClean.textContent = updated;
     if (lastResult) lastResult.clean_text = updated;
@@ -524,7 +527,9 @@
   function renderRepairPanel(data) {
     pendingRepairs = Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : [];
     const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
-    const rejected = Array.isArray(data.rejected_edits) ? data.rejected_edits : [];
+    const rejected = Array.isArray(data.rejected_repairs)
+      ? data.rejected_repairs
+      : (Array.isArray(data.rejected_edits) ? data.rejected_edits : []);
     const modelLabel = data.model_id || bedrockSelect.value || "Haiku";
 
     repairList.innerHTML = "";
@@ -570,7 +575,7 @@
       btns.className = "repair-btns";
       const acceptBtn = document.createElement("button");
       acceptBtn.type = "button";
-      acceptBtn.className = "btn-ghost";
+      acceptBtn.className = "btn-ghost btn-repair-accept";
       acceptBtn.textContent = "Accept";
       acceptBtn.addEventListener("click", () => {
         if (s._done) return;
@@ -623,9 +628,8 @@
 
   if (repairApplyAllBtn) {
     repairApplyAllBtn.addEventListener("click", () => {
-      repairList.querySelectorAll(".repair-item:not(.applied)").forEach((row) => {
-        const btn = row.querySelector("button");
-        if (btn && !btn.disabled && btn.textContent === "Accept") btn.click();
+      repairList.querySelectorAll(".repair-item:not(.applied) .btn-repair-accept").forEach((btn) => {
+        if (!btn.disabled && btn.textContent === "Accept") btn.click();
       });
     });
   }
@@ -633,8 +637,11 @@
   tabClean.addEventListener("input", () => {
     const raw = tabClean.textContent.trim();
     const isPlaceholder = raw.startsWith("Record or upload an audio file");
-    if (raw.length > 0 && !isPlaceholder) tabClean.classList.remove("empty-state");
     const hasText = raw.length > 0 && !isPlaceholder;
+    if (hasText) {
+      tabClean.classList.remove("empty-state");
+      if (lastResult) lastResult.clean_text = tabClean.textContent;
+    }
     if (repairBtn) repairBtn.disabled = !hasText;
     genBtn.disabled = !hasText;
     copyBtn.disabled = !hasText;
@@ -682,7 +689,9 @@
         errBanner.textContent = err.message;
         errBanner.classList.remove("hidden");
       } finally {
-        repairBtn.disabled = false;
+        const raw = tabClean.textContent.trim();
+        const isPlaceholder = raw.startsWith("Record or upload an audio file");
+        repairBtn.disabled = !raw || isPlaceholder;
         repairBtn.textContent = oldLabel;
       }
     });

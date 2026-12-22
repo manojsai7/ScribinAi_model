@@ -47,6 +47,12 @@
   const tabAudit = document.getElementById("tab-audit");
   const tabRaw = document.getElementById("tab-raw");
   const tabSegs = document.getElementById("tab-segments");
+  const repairBtn = document.getElementById("repair-btn");
+  const repairPanel = document.getElementById("repair-panel");
+  const repairSummary = document.getElementById("repair-summary");
+  const repairList = document.getElementById("repair-list");
+  const repairApplyAllBtn = document.getElementById("repair-apply-all-btn");
+  const repairCloseBtn = document.getElementById("repair-close-btn");
   const copyBtn = document.getElementById("copy-btn");
   const downloadBtn = document.getElementById("download-btn");
   const downloadDocxBtn = document.getElementById("download-docx-btn");
@@ -62,6 +68,7 @@
   let selectedFilename = "recording.webm";
   let lastResult = null;
   let lastGenerated = null;
+  let pendingRepairs = [];
   let mediaRecorder = null;
   let audioChunks = [];
   let timerInterval = null;
@@ -407,6 +414,10 @@
       }
 
       renderAuditPanel(data, null);
+      if (repairPanel) repairPanel.classList.add("hidden");
+      if (repairList) repairList.innerHTML = "";
+      pendingRepairs = [];
+      if (repairBtn) repairBtn.disabled = false;
       copyBtn.disabled = false;
       downloadBtn.disabled = false;
       genBtn.disabled = false;
@@ -495,6 +506,188 @@
     }
   });
 
+  function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function applyRepairToTranscript(original, replacement) {
+    const cur = tabClean.textContent || "";
+    const rx = new RegExp(`(?<!\\w)${escapeRegex(original)}(?!\\w)`, "i");
+    if (!rx.test(cur)) return false;
+    const updated = cur.replace(rx, replacement);
+    tabClean.classList.remove("empty-state");
+    tabClean.textContent = updated;
+    if (lastResult) lastResult.clean_text = updated;
+    return true;
+  }
+
+  function renderRepairPanel(data) {
+    pendingRepairs = Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : [];
+    const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
+    const rejected = Array.isArray(data.rejected_edits) ? data.rejected_edits : [];
+    const modelLabel = data.model_id || bedrockSelect.value || "Haiku";
+
+    repairList.innerHTML = "";
+    repairSummary.textContent = `Term Review (${modelLabel}): ${pendingRepairs.length} suggestion(s) · ${abstained.length} abstained · ${rejected.length} blocked`;
+    repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.length < 2);
+
+    if (pendingRepairs.length === 0) {
+      const note = document.createElement("div");
+      note.className = "repair-note";
+      note.textContent = "No high-confidence substitutions proposed. All flagged terms were left unchanged for safety.";
+      repairList.appendChild(note);
+    }
+
+    pendingRepairs.forEach((s, idx) => {
+      const row = document.createElement("div");
+      row.className = "repair-item";
+      row.dataset.idx = String(idx);
+
+      const diff = document.createElement("div");
+      diff.className = "repair-diff";
+
+      const pair = document.createElement("div");
+      pair.className = "repair-pair";
+      const oldSpan = document.createElement("span");
+      oldSpan.className = "repair-old";
+      oldSpan.textContent = s.original;
+      const arrow = document.createTextNode(" → ");
+      const newSpan = document.createElement("span");
+      newSpan.className = "repair-new";
+      newSpan.textContent = s.replacement || s.proposed_term || s.corrected || "";
+      pair.appendChild(oldSpan);
+      pair.appendChild(arrow);
+      pair.appendChild(newSpan);
+
+      const meta = document.createElement("div");
+      meta.className = "repair-meta";
+      const pct = s.confidence != null ? `${Math.round(s.confidence * 100)}%` : "--";
+      meta.textContent = `conf ${pct} · ${s.rationale || s.reason || "context repair"}`;
+      diff.appendChild(pair);
+      diff.appendChild(meta);
+
+      const btns = document.createElement("div");
+      btns.className = "repair-btns";
+      const acceptBtn = document.createElement("button");
+      acceptBtn.type = "button";
+      acceptBtn.className = "btn-ghost";
+      acceptBtn.textContent = "Accept";
+      acceptBtn.addEventListener("click", () => {
+        if (s._done) return;
+        const ok = applyRepairToTranscript(s.original, s.replacement || s.proposed_term || s.corrected || "");
+        s._done = true;
+        row.classList.add("applied");
+        acceptBtn.textContent = ok ? "Applied" : "Not found";
+        acceptBtn.disabled = true;
+        dismissBtn.disabled = true;
+        repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.filter((x) => !x._done).length < 2);
+      });
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn-ghost";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", () => {
+        s._done = true;
+        row.remove();
+        repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.filter((x) => !x._done).length < 2);
+      });
+
+      btns.appendChild(acceptBtn);
+      btns.appendChild(dismissBtn);
+      row.appendChild(diff);
+      row.appendChild(btns);
+      repairList.appendChild(row);
+    });
+
+    if (abstained.length > 0) {
+      const note = document.createElement("div");
+      note.className = "repair-note";
+      note.textContent = `Abstained (kept as-is): ${abstained.map((a) => a.original).filter(Boolean).join(", ")}`;
+      repairList.appendChild(note);
+    }
+
+    if (rejected.length > 0) {
+      const note = document.createElement("div");
+      note.className = "repair-note";
+      note.textContent = `Blocked by safety gate: ${rejected.map((r) => `${r.original} (${r.reason})`).join(", ")}`;
+      repairList.appendChild(note);
+    }
+
+    repairPanel.classList.remove("hidden");
+  }
+
+  if (repairCloseBtn) {
+    repairCloseBtn.addEventListener("click", () => repairPanel.classList.add("hidden"));
+  }
+
+  if (repairApplyAllBtn) {
+    repairApplyAllBtn.addEventListener("click", () => {
+      repairList.querySelectorAll(".repair-item:not(.applied)").forEach((row) => {
+        const btn = row.querySelector("button");
+        if (btn && !btn.disabled && btn.textContent === "Accept") btn.click();
+      });
+    });
+  }
+
+  tabClean.addEventListener("input", () => {
+    const raw = tabClean.textContent.trim();
+    const isPlaceholder = raw.startsWith("Record or upload an audio file");
+    if (raw.length > 0 && !isPlaceholder) tabClean.classList.remove("empty-state");
+    const hasText = raw.length > 0 && !isPlaceholder;
+    if (repairBtn) repairBtn.disabled = !hasText;
+    genBtn.disabled = !hasText;
+    copyBtn.disabled = !hasText;
+  });
+
+  if (repairBtn) {
+    repairBtn.addEventListener("click", async () => {
+      const transcriptText = tabClean.textContent.trim();
+      if (!transcriptText || tabClean.classList.contains("empty-state")) return;
+      if (bedrockSelect.value === "offline_fallback") {
+        errBanner.textContent = "Select a Bedrock model (e.g., Claude Haiku 5.5) for AI term repair.";
+        errBanner.classList.remove("hidden");
+        return;
+      }
+      errBanner.classList.add("hidden");
+      const oldLabel = repairBtn.textContent;
+      repairBtn.disabled = true;
+      repairBtn.textContent = "Reviewing...";
+
+      const patientMeta = {};
+      if (metaName.value.trim()) patientMeta.patient_name = metaName.value.trim();
+      if (metaRecord.value.trim()) patientMeta.record_number = metaRecord.value.trim();
+      if (metaDob.value.trim()) patientMeta.dob = metaDob.value.trim();
+      if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
+
+      try {
+        const res = await fetch("/api/repair-terms", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: transcriptText,
+            low_conf_spans: lastResult?.low_conf_spans || [],
+            asr_review_flags: lastResult?.review_flags || [],
+            patient_meta: patientMeta,
+            bedrock_model_id: bedrockSelect.value,
+            mode: "suggest",
+            context_window: 1,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Term repair failed");
+        renderRepairPanel(data);
+        activateTab("clean");
+      } catch (err) {
+        errBanner.textContent = err.message;
+        errBanner.classList.remove("hidden");
+      } finally {
+        repairBtn.disabled = false;
+        repairBtn.textContent = oldLabel;
+      }
+    });
+  }
+
   copyBtn.addEventListener("click", async () => {
     const txt = (!tabStructured.classList.contains("hidden") && lastGenerated)
       ? lastGenerated.rendered_txt
@@ -545,6 +738,10 @@
         hdrTag.textContent = "--";
         telValidation.textContent = "Validation: --";
         telValidation.className = "pill pill-muted";
+        if (repairPanel) repairPanel.classList.add("hidden");
+        if (repairList) repairList.innerHTML = "";
+        pendingRepairs = [];
+        if (repairBtn) repairBtn.disabled = true;
         copyBtn.disabled = true;
         downloadBtn.disabled = true;
         downloadDocxBtn.disabled = true;

@@ -173,11 +173,23 @@
           <button class="tab" data-tab="segments" type="button">Timeline</button>
         </div>
         <div class="actions">
+          <button id="repair-btn" class="btn-ghost" type="button" disabled title="Run HIPAA-safe Stage 6 Bedrock term review on the clean transcript">Repair Terms (Haiku)</button>
           <button id="copy-btn" class="btn-ghost" type="button" disabled>Copy</button>
           <button id="download-btn" class="btn-ghost" type="button" disabled>Export .txt</button>
           <button id="download-docx-btn" class="btn-ghost" type="button" disabled>Export .docx</button>
           <button id="clear-phi-btn" class="btn-ghost" type="button" title="Delete generated drafts and indexed prior notes from server">Clear PHI</button>
         </div>
+      </div>
+
+      <div id="repair-panel" class="repair-panel hidden">
+        <div class="repair-head">
+          <span id="repair-summary" class="repair-summary">Term Review (Haiku)</span>
+          <div class="repair-head-actions">
+            <button id="repair-apply-all-btn" class="btn-ghost hidden" type="button">Accept All</button>
+            <button id="repair-close-btn" class="btn-ghost" type="button">Close</button>
+          </div>
+        </div>
+        <div id="repair-list" class="repair-list"></div>
       </div>
 
       <div id="tab-clean" class="note-box empty-state" contenteditable="true">

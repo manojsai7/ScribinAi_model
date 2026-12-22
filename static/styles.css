@@ -237,6 +237,28 @@ h2 { font-size: 1rem; font-weight: 600; }
 }
 .empty-state { color: var(--muted); display: flex; align-items: center; justify-content: center; text-align: center; }
 
+.repair-panel {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.repair-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.repair-summary { font-size: 0.82rem; font-weight: 600; color: #5eead4; }
+.repair-head-actions { display: flex; gap: 6px; }
+.repair-list { display: flex; flex-direction: column; gap: 6px; max-height: 210px; overflow-y: auto; }
+.repair-item {
+  background: #090f1d; border: 1px solid #18233d; border-radius: 8px;
+  padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  font-size: 0.84rem;
+}
+.repair-item.applied { border-color: rgba(45, 212, 191, 0.45); opacity: 0.72; }
+.repair-diff { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.repair-pair { color: #f8fafc; word-break: break-word; }
+.repair-old { color: #fca5a5; text-decoration: line-through; }
+.repair-new { color: #5eead4; font-weight: 600; }
+.repair-meta { font-size: 0.75rem; color: var(--muted); }
+.repair-btns { display: flex; gap: 6px; flex-shrink: 0; }
+.repair-note { font-size: 0.78rem; color: var(--muted); padding: 2px 4px; }
+
 .seg-row {
   padding: 10px 12px; border-bottom: 1px solid #18233d;
   display: grid; grid-template-columns: 105px 1fr; gap: 12px; font-size: 0.87rem;

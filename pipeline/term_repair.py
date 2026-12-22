@@ -105,6 +105,15 @@ _CONTEXT_TRIGGER_CANDIDATES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("label repair", ("shoulder", "labrum", "arthroscopy", "slap", "tear"), "labral repair"),
     ("rectal steroid", ("lumbar", "cervical", "epidural", "spine", "injection"), "lumbar epidural steroid"),
     ("prostate cervical", ("disc", "spine", "cervical", "mri", "radiculopathy"), "cervical disc disruption"),
+    ("from over", ("mg", "mcg", "prescription", "medication", "tablet", "daily"), "for Mobic"),
+    ("genuine", ("medication", "medications", "rosuvastatin", "jardiance", "jardian", "metformin", "diabetes"), "Janumet"),
+    ("pain break", ("sensation", "touch", "light touch", "intact", "sensory", "decreased", "extremity"), "pinprick"),
+    ("disc anthology", ("disc", "mri", "spine", "cervical", "lumbar", "pathology"), "disc pathology"),
+    ("rheumatoid joints", ("limited", "endpoints", "spine", "range", "motion", "cervical", "lumbar"), "range of motion"),
+    ("hand repair", ("surgical history", "psh", "hernia"), "hernia repair"),
+    ("crossroad", ("positive", "shoulder", "impingement", "adduction", "test"), "cross-arm adduction"),
+    ("lumbar toe", ("reflex", "reflexes", "brachioradialis", "brachialis", "patellar", "tendon"), "left patellar"),
+    ("lumbar brachialis", ("reflex", "reflexes", "brachioradialis", "patellar", "tendon"), "left brachioradialis"),
 )
 
 VALID_MODES = ("suggest", "auto_conservative")

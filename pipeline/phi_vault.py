@@ -71,6 +71,8 @@ _ALLOWED_META_KEYS: Set[str] = {
     "use_bedrock",
     "has_prior_docs",
     "session_active",
+    "endpoint",
+    "method",
 }
 
 _FORBIDDEN_META_KEYS: Set[str] = {
@@ -112,6 +114,7 @@ class PhiAuditLogger:
         "PURGE_EXPIRED",
         "PURGE_EXPLICIT",
         "CLEAR_ALL",
+        "API_REQUEST",
     }
 
     def __init__(

@@ -547,3 +547,28 @@ def test_validator_flags_clinical_safety_anomalies_and_missing_diagnoses():
     assert "asr_artifact_review" in codes
     assert "missing_final_diagnoses" in codes
     assert "salutation_gender_conflict" in codes
+
+
+def test_surgical_cost_letter_continuation_header_and_conditions():
+    tx_cost = (
+        "Patient Name: Alex Rivera. Record #: 554499. Date: 12/20/2026. "
+        "Date of Birth: 04/12/1982. Date of Injury: 09/15/2025. "
+        "To Whom It May Concern: The patient is under my care for lumbar disc disruption L4-L5 and cervical radiculopathy C5-C6. "
+        "I recommend L4-L5 microdiscectomy with decompression. The estimated surgical cost is $75,000.\n\n"
+        "Please contact our office for scheduling."
+    )
+    doc_s = structure_clinical_transcript(tx_cost, "connecticut_surgical_cost", use_bedrock=False, doctor_id="DC-22089")
+    out_docx = docx.Document(io.BytesIO(render_docx_bytes(doc_s, doctor_id="DC-22089")))
+
+    # Page-2+ running header auto-populated with dynamic Word PAGE field
+    hdr_lines = [p.text for p in out_docx.sections[0].header.paragraphs if p.text.strip()]
+    assert any("Patient Name:  Alex Rivera" in ln for ln in hdr_lines)
+    assert any("Record #:  554499" in ln for ln in hdr_lines)
+    assert any("Date:  12/20/2026" in ln for ln in hdr_lines)
+    assert "PAGE" in out_docx.sections[0].header._element.xml
+
+    # Conditions extracted cleanly & multi-paragraph recommendation preserved
+    body_lines = [p.text for p in out_docx.paragraphs if p.text.strip()]
+    assert any("lumbar disc disruption L4-L5" in ln for ln in body_lines)
+    assert any("$75,000" in ln for ln in body_lines)
+    assert any("Please contact our office for scheduling." == ln for ln in body_lines)

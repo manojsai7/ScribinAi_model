@@ -804,20 +804,44 @@ def _fallback_structure(
                     if ln_s and not ln_s.lower().startswith("diagnostic"):
                         conditions.append(ln_s)
         body_clean = _strip_trailing_signature_lines(body)
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", body_clean) if s.strip()]
+        # Strip leading salutation/letter-title prefixes without discarding clinical text on the same line
+        body_clean = re.sub(
+            r"(?:^|\n)\s*(?:SURGICAL\s+COST\s+LETTER\s*:?|To\s+Whom\s+(?:It|This)\s+May\s+Concern\s*[:,]?)\s*",
+            "\n",
+            body_clean,
+            flags=re.I,
+        ).strip()
+        raw_paras = [p.strip() for p in re.split(r"\n{2,}", body_clean) if p.strip()]
+        sents: List[str] = []
+        for rp in raw_paras:
+            sents.extend([s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", rp) if s.strip()])
         rec_parts = [
             s for s in sents
-            if not re.search(r"^(?:to\s+whom|surgical\s+cost|copy\s+(?:and\s+paste)?|if\s+you\s+have\s+any\s+questions)", s, re.I)
+            if not re.search(r"^(?:copy\s+(?:and\s+paste)?|if\s+you\s+have\s+any\s+(?:other\s+)?questions)", s, re.I)
         ]
         if not conditions:
-            conditions = [s for s in rec_parts if re.search(r"\b(?:disruption|radicular|radiculopathy|pain|impingement|spondylolisthesis|sprain|herniation)\b", s, re.I) and "$" not in s][:6]
-            rec_parts = [s for s in rec_parts if s not in conditions]
+            extracted_conds: List[str] = []
+            remaining_rec: List[str] = []
+            for s in rec_parts:
+                m_care = re.search(r"\bunder\s+my\s+care\s+for\s+(?:the\s+following\s+conditions?\s*:?\s*)?(.+)$", s, re.I)
+                if m_care and "$" not in s:
+                    cand_c = m_care.group(1).strip().rstrip(".")
+                    if cand_c:
+                        extracted_conds.append(cand_c)
+                    continue
+                if re.search(r"\b(?:disruption|radicular|radiculopathy|pain|impingement|spondylolisthesis|sprain|herniation)\b", s, re.I) and "$" not in s and not re.search(r"\brecommend\b", s, re.I):
+                    extracted_conds.append(s)
+                else:
+                    remaining_rec.append(s)
+            if extracted_conds:
+                conditions = extracted_conds[:6]
+                rec_parts = remaining_rec
         return {
             "header_fields": {},
             "salutation": "To Whom It May Concern:",
             "intro_line": "The above-referenced patient is under my care for the following condition:",
             "conditions": conditions,
-            "recommendation_and_cost": "  ".join(rec_parts),
+            "recommendation_and_cost": "\n\n".join(rec_parts) if len(raw_paras) > 1 else "  ".join(rec_parts),
             "closing_line": "If you have any other questions, please feel free to contact my office.",
             "extra_sections": [],
             "contextual_repairs": [],

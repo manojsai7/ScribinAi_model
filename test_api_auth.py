@@ -218,3 +218,102 @@ def test_local_dev_mode_and_create_api_key_helper(tmp_path, monkeypatch):
     monkeypatch.delenv("SCRIBIN_API_KEYS", raising=False)
     monkeypatch.setenv("SCRIBIN_API_KEYS_FILE", str(out_file))
     assert client.get("/api/prior-docs/search", headers={"X-API-Key": raw_key}).status_code == 200
+
+
+def test_pentest_hardening_headers_health_minimization_and_template_block(tmp_path, monkeypatch):
+    api_auth.rate_limiter.reset()
+    raw_k, rec_k = create_api_key.generate_key_pair("clinic_pentest", rate_limit_rpm=30)
+    monkeypatch.setenv("SCRIBIN_REQUIRE_API_KEY", "true")
+    monkeypatch.setenv("SCRIBIN_ENABLE_HSTS", "true")
+    monkeypatch.setenv("SCRIBIN_API_KEYS", _make_key_env([rec_k]))
+    monkeypatch.delenv("SCRIBIN_ALLOW_CLIENT_TEMPLATE_UPLOAD", raising=False)
+    monkeypatch.setattr(web_app, "GENERATED_DIR", tmp_path / "gen")
+    monkeypatch.setattr(web_app, "prior_store", web_app.PriorDocStore(tmp_path / "prior"))
+
+    client = TestClient(web_app.app)
+    # 1. Public /api/health returns minimal status only (no doctors, templates, prior_docs_count)
+    r_h = client.get("/api/health")
+    assert r_h.status_code == 200
+    assert r_h.json() == {"status": "ok"}
+    assert r_h.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r_h.headers.get("X-Frame-Options") == "DENY"
+    assert r_h.headers.get("Referrer-Policy") == "no-referrer"
+    assert r_h.headers.get("Cache-Control") == "no-store"
+    assert "max-age=31536000" in (r_h.headers.get("Strict-Transport-Security") or "")
+
+    # 2. Multi-tenant client CANNOT overwrite shared templates
+    r_tpl = client.post(
+        "/api/templates/upload",
+        files={"file": ("evil.docx", b"PK\x03\x04dummy", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        headers={"Authorization": f"Bearer {raw_k}"},
+    )
+    assert r_tpl.status_code == 403
+
+    # 3. Path traversal on /api/download rejected (400/404)
+    r_trav = client.get("/api/download/..%2F..%2Fapp?fmt=txt", headers={"Authorization": f"Bearer {raw_k}"})
+    assert r_trav.status_code in (400, 404)
+
+
+def test_structurer_blocks_global_bedrock_and_residual_phi(monkeypatch):
+    import pytest
+    import pipeline.structurer as st_mod
+
+    # 1. Cross-region 'global.*' inference profile blocked by default for US data residency
+    monkeypatch.delenv("SCRIBIN_ALLOW_GLOBAL_BEDROCK", raising=False)
+    with pytest.raises(ValueError, match="Cross-region Bedrock profile"):
+        st_mod._invoke_bedrock("global.anthropic.claude-haiku-5-5", "sys", "usr", {"tools": []})
+
+    # 2. Fail-closed residual PHI check inside structure_clinical_transcript aborts Bedrock call
+    called = []
+    monkeypatch.setattr(st_mod, "_invoke_bedrock", lambda *a, **kw: called.append(True))
+    monkeypatch.setattr(st_mod, "detect_residual_phi", lambda _txt: ["EMAIL"])
+    doc = st_mod.structure_clinical_transcript(
+        "Followup visit for neck pain.",
+        "connecticut_followup_tel",
+        use_bedrock=True,
+    )
+    assert not called
+    assert doc.model_id == "blocked_residual_phi"
+    assert "phi_residual_detected" in (doc.bedrock_error or "")
+    assert any(f.get("reason") == "phi_residual_detected" for f in doc.flags)
+
+
+def test_proofread_and_repair_terms_buttons_backend_suggest_only(monkeypatch):
+    import pipeline.term_repair as tr_mod
+
+    api_auth.rate_limiter.reset()
+    monkeypatch.setenv("SCRIBIN_REQUIRE_API_KEY", "false")
+    seen_calls = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        seen_calls.append({"model_id": model_id, "kw": kw})
+        return (
+            {
+                "repairs": [
+                    {
+                        "sentence_index": 0,
+                        "original": "brachialis",
+                        "proposed_term": "brachioradialis",
+                        "disposition": "propose_change",
+                        "rationale": "Listed with deep tendon reflexes.",
+                        "confidence": 0.92,
+                    }
+                ]
+            },
+            {"input_tokens": 50, "output_tokens": 30, "latency_sec": 0.15, "estimated_cost_usd": 0.0001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    client = TestClient(web_app.app)
+    txt = "Upper extremity reflexes: biceps 2+, brachialis 2+."
+    r_pr = client.post(
+        "/api/proofread-transcript",
+        json={"transcript": txt, "bedrock_model_id": "us.anthropic.claude-haiku-5-5"},
+    )
+    assert r_pr.status_code == 200
+    body = r_pr.json()
+    assert body["mode"] == "suggest"
+    assert body["repaired_text"] == txt
+    assert body["applied_repairs"] == []
+    assert seen_calls[0]["model_id"] == "us.anthropic.claude-haiku-5-5"
+

@@ -17,7 +17,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -26,6 +27,7 @@ from infer import TranscriberEngine, discover_doctors
 from pipeline.api_auth import (
     ApiClient,
     get_max_upload_bytes,
+    is_api_key_required,
     require_api_client,
 )
 from pipeline.docx_renderer import render_docx_bytes, render_txt
@@ -203,6 +205,35 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="ScribinAI Medical ASR Workstation", version="2.0.0", lifespan=_lifespan)
+
+# Explicit opt-in CORS only (disabled by default for server-to-server US client backends)
+_cors_raw = os.environ.get("SCRIBIN_CORS_ORIGINS", "").strip()
+if _cors_raw:
+    _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()]
+    if "*" in _cors_origins and is_api_key_required():
+        raise RuntimeError("Wildcard CORS '*' is forbidden when SCRIBIN_REQUIRE_API_KEY=true.")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "X-API-Key", "Content-Type"],
+    )
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+    if request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Pragma"] = "no-cache"
+    if os.environ.get("SCRIBIN_ENABLE_HSTS", "").strip().lower() in ("1", "true", "yes"):
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return resp
 engine = TranscriberEngine(models_root="models")
 prior_store = PriorDocStore()
 phi_audit_logger = PhiAuditLogger()
@@ -265,6 +296,9 @@ def index():
 
 @app.get("/api/health")
 def health():
+    if is_api_key_required():
+        return {"status": "ok"}
+
     import torch
 
     doctors = discover_doctors(engine.models_root)
@@ -365,6 +399,12 @@ async def upload_template(
     file: UploadFile = File(...),
     client: ApiClient = Depends(require_api_client),
 ):
+    allow_shared = os.environ.get("SCRIBIN_ALLOW_CLIENT_TEMPLATE_UPLOAD", "").strip().lower() in ("1", "true", "yes")
+    if not client.is_local_dev and not allow_shared:
+        raise HTTPException(
+            status_code=403,
+            detail="Shared template uploads are disabled for multi-tenant API clients to prevent cross-tenant overwrite.",
+        )
     suffix = Path(file.filename or "").suffix.lower()
     if suffix != ".docx":
         raise HTTPException(status_code=400, detail="Custom templates must be uploaded as .docx files.")
@@ -618,7 +658,10 @@ def download_document(
     fmt_l = fmt.lower().strip()
     if fmt_l not in ("docx", "txt"):
         raise HTTPException(status_code=400, detail="Format must be 'docx' or 'txt'.")
-    target = _client_gen_dir(client) / f"{doc_id}.{fmt_l}"
+    target_dir = _client_gen_dir(client).resolve()
+    target = (target_dir / f"{doc_id}.{fmt_l}").resolve()
+    if not target.is_relative_to(target_dir):
+        raise HTTPException(status_code=400, detail="Invalid document path.")
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Generated document not found.")
     _log_api_event(client, "/api/download", "GET", "ok")

@@ -613,10 +613,79 @@ def _match_header_label(txt: str, label_map: Dict[str, str]) -> Optional[Tuple[s
     return None
 
 
+def _append_word_page_field(para, *, rpr: Optional[OxmlElement] = None) -> None:
+    """Append a real dynamic Word PAGE field ('Page <PAGE>') into a header paragraph."""
+    from docx.shared import RGBColor
+
+    r_lbl = para.add_run("Page ")
+    _apply_rpr_to_run(r_lbl, rpr, bold=False)
+    r_lbl.font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)
+
+    r_begin = para.add_run()
+    fld_begin = OxmlElement("w:fldChar")
+    fld_begin.set(f"{{{_W_NS}}}fldCharType", "begin")
+    r_begin._r.append(fld_begin)
+
+    r_instr = para.add_run()
+    instr = OxmlElement("w:instrText")
+    instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    instr.text = " PAGE "
+    r_instr._r.append(instr)
+
+    r_sep = para.add_run()
+    fld_sep = OxmlElement("w:fldChar")
+    fld_sep.set(f"{{{_W_NS}}}fldCharType", "separate")
+    r_sep._r.append(fld_sep)
+
+    r_num = para.add_run("2")
+    _apply_rpr_to_run(r_num, rpr, bold=False)
+    r_num.font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)
+
+    r_end = para.add_run()
+    fld_end = OxmlElement("w:fldChar")
+    fld_end.set(f"{{{_W_NS}}}fldCharType", "end")
+    r_end._r.append(fld_end)
+
+
+def _ensure_continuation_header(sec, header: Dict[str, str], *, fallback_rpr: Optional[OxmlElement] = None) -> None:
+    """Populate missing Page-2+ continuation header (e.g. Surgical Cost Letter) with Patient Name / Record # / Date / Page."""
+    if not getattr(sec, "different_first_page_header_footer", False):
+        return
+    hdr = sec.header
+    has_text = any(para_full_text(p).strip() for p in hdr.paragraphs) or bool(hdr.tables)
+    if has_text:
+        return
+    from docx.shared import RGBColor
+
+    hdr.is_linked_to_previous = False
+    lines = (
+        ("Patient Name:", str(header.get("patient_name") or "").strip()),
+        ("Record #:", str(header.get("record_number") or "").strip()),
+        ("Date:", str(header.get("visit_date") or "").strip()),
+    )
+    first_p = hdr.paragraphs[0] if hdr.paragraphs else hdr.add_paragraph()
+    for i, (lbl, val) in enumerate(lines):
+        p = first_p if i == 0 else hdr.add_paragraph()
+        p.paragraph_format.space_before = 0
+        p.paragraph_format.space_after = 0
+        r_lbl = p.add_run(lbl)
+        _apply_rpr_to_run(r_lbl, fallback_rpr, bold=False)
+        r_lbl.font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)
+        if val:
+            r_val = p.add_run(f"  {val}")
+            _apply_rpr_to_run(r_val, fallback_rpr, bold=False)
+            r_val.font.color.rgb = RGBColor(0x7F, 0x7F, 0x7F)
+    p_pg = hdr.add_paragraph()
+    p_pg.paragraph_format.space_before = 0
+    p_pg.paragraph_format.space_after = 0
+    _append_word_page_field(p_pg, rpr=fallback_rpr)
+
+
 def _populate_headers(doc: docx.Document, spec: TemplateSpec, header: Dict[str, str]) -> None:
     """Populate ALL header/end-of-doc metadata fields, table cells (horizontal, stacked, inline), headers, and footers."""
     label_map = _build_header_label_map(spec, header)
     header_vals_by_key = {k: str(v or "").strip() for k, v in header.items()}
+    doc_body_rpr = _extract_doc_body_rpr(doc)
 
     def _process_para(p) -> None:
         t = para_full_text(p).strip()
@@ -630,6 +699,7 @@ def _populate_headers(doc: docx.Document, spec: TemplateSpec, header: Dict[str, 
             _set_label_value_para(p, raw_lbl, val)
 
     for sec in doc.sections:
+        _ensure_continuation_header(sec, header, fallback_rpr=doc_body_rpr)
         for hf_obj in (
             sec.first_page_header, sec.header, sec.even_page_header,
             sec.first_page_footer, sec.footer, sec.even_page_footer,
@@ -1150,7 +1220,8 @@ def _render_cost_letter(doc: docx.Document, structured: StructuredDocument) -> N
         for cond in conditions:
             _insert_para_before(anchor, None, cond, bold_label=False, body_rpr=doc_body_rpr)
         if rec:
-            _insert_para_before(anchor, None, rec, bold_label=False, body_rpr=doc_body_rpr)
+            for rec_p in [rp.strip() for rp in re.split(r"\n+", rec) if rp.strip()]:
+                _insert_para_before(anchor, None, rec_p, bold_label=False, body_rpr=doc_body_rpr)
         if closing:
             _insert_para_before(anchor, None, closing, bold_label=False, body_rpr=doc_body_rpr)
 

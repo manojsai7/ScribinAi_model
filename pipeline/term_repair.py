@@ -37,11 +37,11 @@ from pipeline.phi_vault import PhiAuditLogger, PhiVault, VAULT_TOKEN_RE, detect_
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, _invoke_bedrock
 
 SYSTEM_PROMPT = """You are a clinical transcription term-repair assistant.
-Your ONLY job is to fix clear ASR spelling/phonetic errors in the flagged medical spans using the provided 1-sentence context and candidate list from a verified US medical lexicon.
+Your ONLY job is to fix clear ASR spelling/phonetic errors in the flagged medical spans using the provided 1-sentence context, candidate list from a verified US medical lexicon, and optional acoustic N-best alternatives.
 
 Rules:
 1. Only evaluate the exact spans listed in "flagged_items".
-2. Prefer an exact match from "candidates" whenever one clearly fits the clinical context.
+2. Prefer an exact match from "candidates" or "acoustic_alternatives" whenever one clearly fits the clinical context.
 3. Never invent new drug names, dosages, or diagnoses.
 4. Never alter numbers, units, or negations (e.g., "denies", "no").
 5. If a span is already correct or you are uncertain, set "corrected" to null.
@@ -54,11 +54,12 @@ Your ONLY job is to suggest minimal, high-confidence fixes for clear ASR homopho
 Rules:
 1. Suggest ONLY clear errors (e.g., "Cheek Complaint" -> "Chief Complaint", "EMS was arrived" -> "EMS arrived", "discussed to him" -> "discussed with him", "has ran on call" -> "no alcohol").
 2. Keep every "original" span as the minimal differing phrase (1 to 6 words, e.g. "EMS was arrived" -> "EMS arrived", NOT the entire clause) and copy it EXACTLY verbatim from the transcript.
-3. Do NOT touch [PHI_*] placeholder tokens.
-4. Do NOT alter numbers, dosages, units, dates, pain/strength scores, spine levels, laterality (left/right/bilateral), drug names, diagnoses, or negations ("no", "not", "denies", "negative", "without").
-5. Do NOT rewrite already-correct prose for style or conciseness.
-6. If uncertain or the transcript is already clean, return an empty "corrections": [] list.
-7. Return ONLY valid JSON matching the required schema—no markdown, no explanations outside JSON.
+3. When "acoustic_alternatives" (N-best ASR beam hypotheses) are provided, prefer corrections supported by an alternative hypothesis over inventing unseen wording.
+4. Do NOT touch [PHI_*] placeholder tokens.
+5. Do NOT alter numbers, dosages, units, dates, pain/strength scores, spine levels, laterality (left/right/bilateral), drug names, diagnoses, or negations ("no", "not", "denies", "negative", "without").
+6. Do NOT rewrite already-correct prose for style or conciseness.
+7. If uncertain or the transcript is already clean, return an empty "corrections": [] list.
+8. Return ONLY valid JSON matching the required schema—no markdown, no explanations outside JSON.
 """
 
 NEGATION_WORDS: Set[str] = {
@@ -89,7 +90,10 @@ def get_term_repair_model(override: Optional[str] = None) -> str:
     return env_model or DEFAULT_BEDROCK_MODEL
 
 
-def build_user_payload(flagged_items: List[Dict[str, Any]]) -> str:
+def build_user_payload(
+    flagged_items: List[Dict[str, Any]],
+    acoustic_alternatives: Optional[List[str]] = None,
+) -> str:
     """Build strict minimum-necessary JSON payload for Stage 3 constrained Bedrock term repair."""
     schema = {
         "corrections": [
@@ -102,10 +106,16 @@ def build_user_payload(flagged_items: List[Dict[str, Any]]) -> str:
             }
         ]
     }
-    return json.dumps({"flagged_items": flagged_items, "output_schema": schema}, ensure_ascii=False)
+    body: Dict[str, Any] = {"flagged_items": flagged_items, "output_schema": schema}
+    if acoustic_alternatives:
+        body["acoustic_alternatives"] = acoustic_alternatives[:12]
+    return json.dumps(body, ensure_ascii=False)
 
 
-def build_proofread_payload(redacted_transcript: str) -> str:
+def build_proofread_payload(
+    redacted_transcript: str,
+    acoustic_alternatives: Optional[List[str]] = None,
+) -> str:
     """Build JSON payload for full-transcript PHI-redacted suggest-only proofreading."""
     schema = {
         "corrections": [
@@ -118,7 +128,46 @@ def build_proofread_payload(redacted_transcript: str) -> str:
             }
         ]
     }
-    return json.dumps({"transcript": redacted_transcript, "output_schema": schema}, ensure_ascii=False)
+    body: Dict[str, Any] = {"transcript": redacted_transcript, "output_schema": schema}
+    if acoustic_alternatives:
+        body["acoustic_alternatives"] = acoustic_alternatives[:12]
+    return json.dumps(body, ensure_ascii=False)
+
+
+def _redact_nbest_alternatives(
+    n_best_hypotheses: Optional[List[dict]],
+    vault: PhiVault,
+    sid: str,
+    residual_phi: Set[str],
+    *,
+    exclude_text: str = "",
+    limit: int = 12,
+) -> List[str]:
+    """Extract, PHI-redact, and deduplicate N-best alternative strings for Bedrock GER context."""
+    if not n_best_hypotheses:
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    if exclude_text:
+        seen.add(exclude_text.strip().lower())
+    for seg in n_best_hypotheses:
+        if not isinstance(seg, dict):
+            continue
+        alts = seg.get("alternatives") if isinstance(seg.get("alternatives"), list) else [seg]
+        for alt in alts:
+            raw_txt = alt.get("text") if isinstance(alt, dict) else (alt if isinstance(alt, str) else "")
+            raw_txt = (raw_txt or "").strip()
+            if not raw_txt:
+                continue
+            red_txt, _, _ = vault.redact_text(sid, raw_txt)
+            residual_phi.update(detect_residual_phi(red_txt))
+            rl = red_txt.lower()
+            if rl not in seen:
+                seen.add(rl)
+                out.append(red_txt)
+                if len(out) >= limit:
+                    return out
+    return out
 
 _PROTECTED_CLINICAL_VALUE_RE = re.compile(
     r"(?:\b\d+(?:-\d+)?/10\b|\b[0-5][+-]?/5\b|\$[\d,]+(?:\.\d{2})?|"
@@ -457,6 +506,7 @@ def repair_flagged_medical_terms(
     mode: str = "suggest",
     context_window: int = 1,
     enable_context_triggers: bool = True,
+    n_best_hypotheses: Optional[List[dict]] = None,
 ) -> Dict[str, Any]:
     """Run HIPAA Minimum-Necessary, context-aware medical-term review via AWS Bedrock."""
     if mode not in VALID_MODES:
@@ -561,6 +611,14 @@ def repair_flagged_medical_terms(
                     "reason": h["reason"],
                 })
 
+        acoustic_alts = _redact_nbest_alternatives(
+            n_best_hypotheses,
+            vault,
+            sid,
+            residual_phi,
+            exclude_text=cleaned_transcript or "",
+        )
+
         # Fail-closed guard: never call Bedrock if obvious residual PHI remains
         if residual_phi:
             vault.audit_logger.log_event(
@@ -584,7 +642,7 @@ def repair_flagged_medical_terms(
                 "status": "NEEDS_REVIEW",
             }
 
-        user_prompt = build_user_payload(flagged_items)
+        user_prompt = build_user_payload(flagged_items, acoustic_alternatives=acoustic_alts)
         req_fields: Optional[Dict[str, Any]] = None
         if "haiku-5" in eff_model_id.lower() or "claude-5" in eff_model_id.lower():
             req_fields = {"output_config": {"effort": "low"}}
@@ -772,6 +830,7 @@ def proofread_transcript(
     require_baa_ack: bool = False,
     mode: str = "suggest",
     max_span_words: int = 8,
+    n_best_hypotheses: Optional[List[dict]] = None,
 ) -> Dict[str, Any]:
     """Run opt-in, suggest-only, PHI-redacted full-transcript proofreading via AWS Bedrock."""
     if mode != "suggest":
@@ -803,7 +862,14 @@ def proofread_transcript(
     sid = vault.create_session()
     try:
         redacted_text, _, _ = vault.redact_text(sid, cleaned_transcript, patient_meta=patient_meta)
-        residual_phi = detect_residual_phi(redacted_text)
+        residual_phi = set(detect_residual_phi(redacted_text))
+        acoustic_alts = _redact_nbest_alternatives(
+            n_best_hypotheses,
+            vault,
+            sid,
+            residual_phi,
+            exclude_text=redacted_text,
+        )
         if residual_phi:
             vault.audit_logger.log_event(
                 "BEDROCK_BLOCKED_PHI",
@@ -826,7 +892,7 @@ def proofread_transcript(
                 "status": "NEEDS_REVIEW",
             }
 
-        user_prompt = build_proofread_payload(redacted_text)
+        user_prompt = build_proofread_payload(redacted_text, acoustic_alternatives=acoustic_alts)
         req_fields: Optional[Dict[str, Any]] = None
         if "haiku-5" in eff_model_id.lower() or "claude-5" in eff_model_id.lower():
             req_fields = {"output_config": {"effort": "low"}}

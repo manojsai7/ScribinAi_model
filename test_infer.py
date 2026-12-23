@@ -394,3 +394,23 @@ def test_build_clinical_hotwords_includes_surgical_terms(tmp_path):
             "medial facetectomy",
         ):
             assert term in real_hw, f"Expected {term!r} in real lexicon hotwords"
+
+
+def test_extract_ct2_nbest_skips_non_ct2_and_low_beam():
+    eng = infer.TranscriberEngine(models_root="models")
+    dummy_loaded = infer._LoadedBackend(
+        backend="hf_merged",
+        source="dummy",
+        device="cpu",
+        compute_type="float32",
+        model=None,
+    )
+    assert eng._extract_ct2_nbest(dummy_loaded, infer.np.zeros(1600, dtype=infer.np.float32)) == []
+    ct2_loaded = infer._LoadedBackend(
+        backend="ct2",
+        source="dummy",
+        device="cpu",
+        compute_type="float16",
+        model=None,
+    )
+    assert eng._extract_ct2_nbest(ct2_loaded, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=1) == []

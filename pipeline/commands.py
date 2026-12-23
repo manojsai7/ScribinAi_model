@@ -20,22 +20,16 @@ from postprocess import (
     _COLON_PRE_BLOCK,
     _MULTI_CMD_PATTERNS,
     _PERIOD_POST_BLOCK,
-    _PERIOD_PRE_BLOCK,
     _SECTION_COLON_HEADERS,
     _SECTION_PUT_RE,
     _TRAILING_DICTATION_CMD_RE,
+    _collapse_punct,
     _period_pre_blocked,
     clean_ws,
     convert_paired_parentheses,
 )
 
 _NEXLINE_RX = re.compile(r"(?:^|(?<=[.,;:!?])\s+|\s+)\bNexline\b[.,]?\s*", re.IGNORECASE)
-_PUNCT_PRECEDENCE = {"?": 6, "!": 5, ".": 4, ":": 3, ";": 2, ",": 1}
-
-
-def _collapse_punct(m: re.Match[str]) -> str:
-    seq = m.group(0)
-    return max(seq, key=lambda ch: _PUNCT_PRECEDENCE.get(ch, 0))
 
 
 # Multi-word commands that should NOT match clinical phrases like "in colon cancer"

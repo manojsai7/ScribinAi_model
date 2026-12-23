@@ -529,9 +529,7 @@
   function renderRepairPanel(data, titleLabel = "Term Review") {
     pendingRepairs = Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : [];
     const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
-    const rejected = Array.isArray(data.rejected_repairs)
-      ? data.rejected_repairs
-      : (Array.isArray(data.rejected_edits) ? data.rejected_edits : []);
+    const rejected = Array.isArray(data.rejected_repairs) ? data.rejected_repairs : [];
     const modelLabel = data.model_id || bedrockSelect.value || "Haiku";
 
     repairList.innerHTML = "";
@@ -707,6 +705,7 @@
           transcript: transcriptText,
           low_conf_spans: lastResult?.low_conf_spans || [],
           asr_review_flags: lastResult?.review_flags || [],
+          n_best_hypotheses: lastResult?.n_best_segments || [],
           patient_meta: collectPatientMeta(),
           bedrock_model_id: bedrockSelect.value,
           mode: "suggest",
@@ -726,6 +725,7 @@
         "/api/proofread-transcript",
         {
           transcript: transcriptText,
+          n_best_hypotheses: lastResult?.n_best_segments || [],
           patient_meta: collectPatientMeta(),
           bedrock_model_id: bedrockSelect.value,
         },

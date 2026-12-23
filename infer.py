@@ -22,9 +22,9 @@ import gc
 import inspect
 import json
 import logging
-import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +42,7 @@ from pipeline.english_guard import (
     get_ct2_suppress_tokens,
 )
 from pipeline.runner import process_asr_segments
-from postprocess import clean_ws, postprocess_prediction
+from postprocess import clean_ws
 
 SR = 16000
 MAX_DIRECT_SEC = 28.0
@@ -313,6 +313,7 @@ class _LoadedBackend:
     suppress_tokens: Optional[List[int]] = None
     supports_word_timestamps: bool = False
     transcribe_params: Set[str] = field(default_factory=set)
+    enc_local: Any = field(default_factory=threading.local)
 
 
 def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
@@ -460,6 +461,18 @@ class TranscriberEngine:
                 backend, source, device, compute_type, fw_model, None,
                 date_style, name_case, suppress, supports_wt, sig_params,
             )
+            if hasattr(fw_model, "encode"):
+                _orig_encode = fw_model.encode
+                _enc_local = loaded.enc_local
+
+                def _capturing_encode(features, _orig=_orig_encode, _loc=_enc_local):
+                    out = _orig(features)
+                    if getattr(_loc, "active", False):
+                        _loc.count = getattr(_loc, "count", 0) + 1
+                        _loc.last = out
+                    return out
+
+                fw_model.encode = _capturing_encode
         else:
             from transformers import WhisperForConditionalGeneration, WhisperProcessor
             dtype = torch.bfloat16 if (has_cuda and torch.cuda.is_bf16_supported()) else (
@@ -597,6 +610,75 @@ class TranscriberEngine:
         )
         return txt
 
+    def _extract_ct2_nbest(
+        self,
+        loaded: _LoadedBackend,
+        chunk_audio: np.ndarray,
+        initial_prompt: str = "",
+        beam_size: int = DEFAULT_BEAM_SIZE,
+        num_hypotheses: int = 3,
+        encoder_output: Any = None,
+    ) -> List[Dict[str, Any]]:
+        """Extract top-N beam hypotheses from CTranslate2 for low-confidence chunks (used by Stage 6 GER)."""
+        if loaded.backend not in ("ct2", "ct2_base") or beam_size < 2 or num_hypotheses < 2:
+            return []
+        try:
+            import ctranslate2
+
+            fw = loaded.model
+            tok = fw.hf_tokenizer
+            if encoder_output is not None:
+                enc_out = encoder_output
+            else:
+                n_samples = int(getattr(fw.feature_extractor, "n_samples", 30 * SR))
+                wav_pad = (
+                    np.pad(chunk_audio, (0, n_samples - len(chunk_audio)), mode="constant")
+                    if len(chunk_audio) < n_samples
+                    else chunk_audio[:n_samples]
+                )
+                feats = fw.feature_extractor(wav_pad)
+                n_frames = min(feats.shape[-1], 3000)
+                padded = np.full((1, feats.shape[0], 3000), -1.5, dtype=np.float32)
+                padded[0, :, :n_frames] = feats[:, :n_frames]
+                enc_out = fw.model.encode(ctranslate2.StorageView.from_array(padded))
+
+            prompt_ids = [
+                tok.token_to_id("<|startoftranscript|>"),
+                tok.token_to_id("<|en|>"),
+                tok.token_to_id("<|transcribe|>"),
+                tok.token_to_id("<|notimestamps|>"),
+            ]
+            if any(pid is None for pid in prompt_ids):
+                return []
+            if initial_prompt.strip():
+                sot_prev = tok.token_to_id("<|startofprev|>")
+                if sot_prev is not None:
+                    p_enc = tok.encode(f" {initial_prompt.strip()}", add_special_tokens=False).ids[-220:]
+                    prompt_ids = [sot_prev, *p_enc, *prompt_ids]
+
+            res = fw.model.generate(
+                enc_out,
+                [prompt_ids],
+                beam_size=max(int(beam_size), int(num_hypotheses)),
+                num_hypotheses=int(num_hypotheses),
+                return_scores=True,
+                max_length=256,
+                no_repeat_ngram_size=5,
+                repetition_penalty=1.05,
+            )
+            alts: List[Dict[str, Any]] = []
+            seen: Set[str] = set()
+            for seq, sc in zip(res[0].sequences_ids, res[0].scores):
+                txt = clean_ws(tok.decode(seq, skip_special_tokens=True))
+                tl = txt.lower()
+                if txt and tl not in seen:
+                    seen.add(tl)
+                    alts.append({"text": txt, "score": round(float(sc), 4)})
+            return alts
+        except Exception as exc:
+            logger.debug("CT2 N-best extraction skipped: %s", exc)
+            return []
+
     def transcribe_file(
         self,
         audio_path: str | Path,
@@ -618,6 +700,7 @@ class TranscriberEngine:
 
         loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
         raw_segments = []
+        n_best_segments: List[Dict[str, Any]] = []
         for idx, (s_sec, e_sec) in enumerate(chunks):
             clip = audio[int(s_sec * SR) : int(e_sec * SR)]
             if len(clip) == 0:
@@ -625,14 +708,54 @@ class TranscriberEngine:
             rms = float(np.sqrt(np.mean(clip ** 2)))
             if len(clip) < int(0.1 * SR) and rms < 1e-4:
                 continue
-            raw_seg, words = self._transcribe_chunk_with_words(
-                loaded,
-                clip,
-                offset_sec=s_sec,
-                initial_prompt=initial_prompt,
-                beam_size=beam_size,
-                word_timestamps=word_timestamps,
+            enc_local = getattr(loaded, "enc_local", None)
+            capture_enc = (
+                enc_local is not None
+                and beam_size >= 2
+                and loaded.backend in ("ct2", "ct2_base")
+                and len(clip) <= 30 * SR
             )
+            if capture_enc:
+                enc_local.active = True
+                enc_local.count = 0
+                enc_local.last = None
+            try:
+                raw_seg, words = self._transcribe_chunk_with_words(
+                    loaded,
+                    clip,
+                    offset_sec=s_sec,
+                    initial_prompt=initial_prompt,
+                    beam_size=beam_size,
+                    word_timestamps=word_timestamps,
+                )
+                cached_enc = (
+                    enc_local.last
+                    if (capture_enc and getattr(enc_local, "count", 0) == 1)
+                    else None
+                )
+            finally:
+                if capture_enc:
+                    enc_local.active = False
+                    enc_local.last = None
+            # Only compute N-best acoustic alternatives on low-confidence chunks (0 ms overhead on clean chunks)
+            avg_conf = (sum(w.prob for w in words) / len(words)) if words else None
+            nbest_alts: List[Dict[str, Any]] = []
+            try:
+                if avg_conf is not None and avg_conf < 0.72 and beam_size >= 2 and loaded.backend in ("ct2", "ct2_base"):
+                    raw_seg_low = raw_seg.strip().lower()
+                    nbest_alts = [
+                        a for a in self._extract_ct2_nbest(
+                            loaded,
+                            clip,
+                            initial_prompt=initial_prompt,
+                            beam_size=beam_size,
+                            num_hypotheses=3,
+                            encoder_output=cached_enc,
+                        )
+                        if a["text"].strip().lower() != raw_seg_low
+                    ]
+            finally:
+                cached_enc = None
             # Deduplicate boundary overlap if overlapping time window matches trailing tokens of previous segment
             if raw_segments and s_sec < raw_segments[-1]["end_sec"] and raw_seg.strip():
                 prev_toks = raw_segments[-1]["raw"].split()
@@ -654,13 +777,23 @@ class TranscriberEngine:
                         words = _trim_overlap_words(words, trimmed_toks, rem_toks, prev_end)
             if not raw_seg:
                 continue
-            raw_segments.append({
+            seg_rec: Dict[str, Any] = {
                 "index": idx,
                 "start_sec": round(s_sec, 2),
                 "end_sec": round(e_sec, 2),
                 "raw": raw_seg,
                 "words": words,
-            })
+            }
+            if nbest_alts:
+                seg_rec["n_best"] = nbest_alts
+                n_best_segments.append({
+                    "segment_index": idx,
+                    "start_sec": round(s_sec, 2),
+                    "end_sec": round(e_sec, 2),
+                    "avg_word_conf": round(avg_conf, 3) if avg_conf is not None else None,
+                    "alternatives": nbest_alts,
+                })
+            raw_segments.append(seg_rec)
 
         low_conf_spans = [
             {
@@ -736,6 +869,7 @@ class TranscriberEngine:
             "audit_log": audit_log,
             "review_flags": review_flags,
             "low_conf_spans": low_conf_spans,
+            "n_best_segments": n_best_segments,
         }
 
 

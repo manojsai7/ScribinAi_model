@@ -13,7 +13,7 @@ import logging
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Set
+from typing import Any, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 

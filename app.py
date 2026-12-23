@@ -260,6 +260,7 @@ class RepairTermsRequest(BaseModel):
     transcript: str
     low_conf_spans: List[Dict[str, Any]] = Field(default_factory=list)
     asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
+    n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
     bedrock_model_id: Optional[str] = None
     min_confidence: float = 0.85
@@ -270,6 +271,7 @@ class RepairTermsRequest(BaseModel):
 
 class ProofreadTranscriptRequest(BaseModel):
     transcript: str
+    n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
     bedrock_model_id: Optional[str] = None
     min_confidence: float = 0.80
@@ -574,6 +576,7 @@ def repair_terms_endpoint(
             require_baa_ack=req.require_baa_ack,
             mode=req.mode,
             context_window=req.context_window,
+            n_best_hypotheses=req.n_best_hypotheses,
         )
         _log_api_event(client, "/api/repair-terms", "POST", "ok")
         return res
@@ -602,6 +605,7 @@ def proofread_transcript_endpoint(
             profile_name=os.environ.get("AWS_PROFILE") or None,
             min_confidence=req.min_confidence,
             require_baa_ack=req.require_baa_ack,
+            n_best_hypotheses=req.n_best_hypotheses,
         )
         _log_api_event(client, "/api/proofread-transcript", "POST", "ok")
         return res

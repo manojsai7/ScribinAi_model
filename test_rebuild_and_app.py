@@ -171,6 +171,9 @@ def test_upload_custom_template_and_generate(tmp_path, monkeypatch):
 
 
 def test_benchmark_bedrock_offline_and_train_lora_dora_flags(tmp_path):
+    if not benchmark_bedrock.load_benchmark_cases():
+        import pytest
+        pytest.skip("Optional gitignored fixture files (testing_1.docx / Alex_surgical_costletters) not present.")
     res = benchmark_bedrock.run_benchmark(
         ["offline_fallback"],
         offline_only=True,

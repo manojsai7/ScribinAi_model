@@ -25,6 +25,7 @@ from pipeline.normalize import normalize_header_date
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
 from pipeline.structurer import StructuredDocument, strip_header_preamble
 from pipeline.templates_registry import TEMPLATES_DIR, canonical_section_key, get_template
+from pipeline.term_repair import _split_sentences
 
 _TOKEN_SCANNER = PhiVault(audit_logger=PhiAuditLogger(enable_file=False))
 
@@ -47,29 +48,6 @@ _NAV_ONLY_RE = re.compile(
     r"If\s+you\s+have\s+any\s+(?:other\s+)?questions)",
     re.IGNORECASE,
 )
-
-
-def _split_sentences(text: str) -> List[str]:
-    """Split text on newlines and sentence boundaries without splitting on honorifics, degrees, initials, or list numbers."""
-    out: List[str] = []
-    for raw_line in (text or "").splitlines():
-        ln = raw_line.strip()
-        if not ln:
-            continue
-        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", ln) if p.strip()]
-        idx = 0
-        while idx < len(parts):
-            cur = parts[idx]
-            while idx + 1 < len(parts) and (
-                re.fullmatch(r"\d{1,2}\.", cur)
-                or re.search(r"(?:^|\s)(?:Mr|Mrs|Ms|Mx|Dr|Prof|St|vs|approx|No|P\.\s*O)\.$", cur, re.I)
-                or re.search(r"(?:^|\s)(?:[A-Z]|M\.D|D\.O|Ph\.D|Jr|Sr)\.$", cur)
-            ):
-                idx += 1
-                cur = f"{cur} {parts[idx]}"
-            out.append(cur)
-            idx += 1
-    return out
 
 
 def _norm_grounding(s: str) -> str:

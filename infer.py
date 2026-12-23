@@ -185,7 +185,8 @@ def vad_chunk_audio(
         vad_model,
         sampling_rate=SR,
         threshold=0.35,
-        min_silence_duration_ms=500,
+        # Measured on 41 long-form sessions (78.8 min): 200ms cuts hard splits 68%, WER -1.34%, NUM +3.57%, time -1.8%
+        min_silence_duration_ms=200,
         speech_pad_ms=200,
     )
     if not speech_ts:

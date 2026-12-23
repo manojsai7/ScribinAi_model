@@ -48,6 +48,19 @@ Rules:
 6. Return ONLY valid JSON matching the required schema—no markdown, no explanations outside JSON.
 """
 
+PROOFREAD_SYSTEM_PROMPT = """You are a clinical transcription proofreading assistant.
+Your ONLY job is to suggest minimal, high-confidence fixes for clear ASR homophones, garbled non-medical phrases, and obvious dictation grammar errors in the provided PHI-redacted clinical transcript.
+
+Rules:
+1. Suggest ONLY clear errors (e.g., "Cheek Complaint" -> "Chief Complaint", "EMS was arrived" -> "EMS arrived", "discussed to him" -> "discussed with him", "has ran on call" -> "no alcohol").
+2. Keep every "original" span as the minimal differing phrase (1 to 6 words, e.g. "EMS was arrived" -> "EMS arrived", NOT the entire clause) and copy it EXACTLY verbatim from the transcript.
+3. Do NOT touch [PHI_*] placeholder tokens.
+4. Do NOT alter numbers, dosages, units, dates, pain/strength scores, spine levels, laterality (left/right/bilateral), drug names, diagnoses, or negations ("no", "not", "denies", "negative", "without").
+5. Do NOT rewrite already-correct prose for style or conciseness.
+6. If uncertain or the transcript is already clean, return an empty "corrections": [] list.
+7. Return ONLY valid JSON matching the required schema—no markdown, no explanations outside JSON.
+"""
+
 NEGATION_WORDS: Set[str] = {
     "no", "not", "none", "denies", "denied", "negative", "without", "never", "absent",
 }
@@ -90,6 +103,22 @@ def build_user_payload(flagged_items: List[Dict[str, Any]]) -> str:
         ]
     }
     return json.dumps({"flagged_items": flagged_items, "output_schema": schema}, ensure_ascii=False)
+
+
+def build_proofread_payload(redacted_transcript: str) -> str:
+    """Build JSON payload for full-transcript PHI-redacted suggest-only proofreading."""
+    schema = {
+        "corrections": [
+            {
+                "id": "int (1-based sequential)",
+                "original": "str (exact 1-6 word span from transcript)",
+                "corrected": "str | null",
+                "confidence": "float (0.0 to 1.0)",
+                "reason": "str (short tag)",
+            }
+        ]
+    }
+    return json.dumps({"transcript": redacted_transcript, "output_schema": schema}, ensure_ascii=False)
 
 _PROTECTED_CLINICAL_VALUE_RE = re.compile(
     r"(?:\b\d+(?:-\d+)?/10\b|\b[0-5][+-]?/5\b|\$[\d,]+(?:\.\d{2})?|"
@@ -367,6 +396,7 @@ def _reject_reason_for_edit(
     require_in_lexicon: bool = False,
     lex_vocab_low: Optional[Set[str]] = None,
     lex_stripped_low: Optional[Set[str]] = None,
+    check_allowed_tokens: bool = True,
 ) -> Optional[str]:
     if not orig or not rep:
         return "empty_edit"
@@ -394,10 +424,11 @@ def _reject_reason_for_edit(
             for ow, rw in zip(orig_words, rep_words):
                 if _in_same_antonym_group(ow, rw) and ow != rw:
                     return "touches_protected_clinical_value"
-    orig_clean = orig.lower().strip(".,;:!?")
-    orig_toks = set(re.findall(r"[a-z0-9'\-/]+", orig_clean))
-    if orig_clean not in allowed_tokens_low and not (orig_toks and orig_toks.issubset(allowed_tokens_low)):
-        return "unflagged_token_rejected"
+    if check_allowed_tokens:
+        orig_clean = orig.lower().strip(".,;:!?")
+        orig_toks = set(re.findall(r"[a-z0-9'\-/]+", orig_clean))
+        if orig_clean not in allowed_tokens_low and not (orig_toks and orig_toks.issubset(allowed_tokens_low)):
+            return "unflagged_token_rejected"
     if require_in_lexicon and lex_vocab_low is not None:
         rep_clean = rep.lower().strip(".,;:!?")
         in_exact = rep_clean in lex_vocab_low
@@ -710,6 +741,210 @@ def repair_flagged_medical_terms(
             "rejected_repairs": rejected,
             "abstained_reviews": abstained,
             "sent_sentence_count": len(flagged_sents),
+            "total_sentence_count": len(all_sents),
+            "usage": usage,
+            "model_id": eff_model_id,
+            "status": status,
+        }
+    finally:
+        vault.purge_session(sid)
+
+
+def _span_exists_verbatim(haystack: str, needle: str) -> bool:
+    if not haystack or not needle:
+        return False
+    left_b = r"(?<!\w)" if re.match(r"^\w", needle) else ""
+    right_b = r"(?!\w)" if re.search(r"\w$", needle) else ""
+    pat = r"\s+".join(re.escape(part) for part in needle.split())
+    return bool(re.search(f"{left_b}{pat}{right_b}", haystack, re.IGNORECASE))
+
+
+def proofread_transcript(
+    cleaned_transcript: str,
+    *,
+    patient_meta: Optional[Dict[str, str]] = None,
+    phi_vault: Optional[PhiVault] = None,
+    bedrock_model_id: Optional[str] = None,
+    region_name: str = "us-east-1",
+    profile_name: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
+    min_confidence: float = 0.80,
+    require_baa_ack: bool = False,
+    mode: str = "suggest",
+    max_span_words: int = 8,
+) -> Dict[str, Any]:
+    """Run opt-in, suggest-only, PHI-redacted full-transcript proofreading via AWS Bedrock."""
+    if mode != "suggest":
+        raise ValueError("proofread_transcript only supports mode='suggest'.")
+    if require_baa_ack and os.environ.get("SCRIBIN_AWS_BAA_CONFIRMED", "").strip().lower() not in ("1", "true", "yes"):
+        raise RuntimeError(
+            "AWS BAA confirmation required: set SCRIBIN_AWS_BAA_CONFIRMED=true before calling external Bedrock APIs."
+        )
+
+    all_sents = _split_sentences(cleaned_transcript or "")
+    if not (cleaned_transcript or "").strip():
+        return {
+            "original_transcript": cleaned_transcript,
+            "repaired_text": cleaned_transcript,
+            "mode": mode,
+            "suggestions": [],
+            "applied_repairs": [],
+            "rejected_repairs": [],
+            "abstained_reviews": [],
+            "sent_sentence_count": 0,
+            "total_sentence_count": 0,
+            "usage": {},
+            "model_id": "none_needed",
+            "status": "PASS",
+        }
+
+    eff_model_id = get_term_repair_model(bedrock_model_id)
+    vault = phi_vault if phi_vault is not None else PhiVault(audit_logger=PhiAuditLogger())
+    sid = vault.create_session()
+    try:
+        redacted_text, _, _ = vault.redact_text(sid, cleaned_transcript, patient_meta=patient_meta)
+        residual_phi = detect_residual_phi(redacted_text)
+        if residual_phi:
+            vault.audit_logger.log_event(
+                "BEDROCK_BLOCKED_PHI",
+                sid,
+                meta={"reason": "phi_residual_detected", "status": "NEEDS_REVIEW"},
+            )
+            return {
+                "original_transcript": cleaned_transcript,
+                "repaired_text": cleaned_transcript,
+                "mode": mode,
+                "suggestions": [],
+                "applied_repairs": [],
+                "rejected_repairs": [],
+                "abstained_reviews": [],
+                "phi_residual_categories": sorted(residual_phi),
+                "sent_sentence_count": 0,
+                "total_sentence_count": len(all_sents),
+                "usage": {},
+                "model_id": "blocked_residual_phi",
+                "status": "NEEDS_REVIEW",
+            }
+
+        user_prompt = build_proofread_payload(redacted_text)
+        req_fields: Optional[Dict[str, Any]] = None
+        if "haiku-5" in eff_model_id.lower() or "claude-5" in eff_model_id.lower():
+            req_fields = {"output_config": {"effort": "low"}}
+
+        vault.audit_logger.log_event(
+            "BEDROCK_REQUEST",
+            sid,
+            meta={
+                "model_id": eff_model_id,
+                "region": region_name,
+                "template_id": "transcript_proofread_full",
+                "mode": mode,
+                "token_count": len(redacted_text.split()),
+            },
+        )
+        invoke_kw: Dict[str, Any] = {
+            "region_name": region_name,
+            "profile_name": profile_name,
+            "max_tokens": 1536,
+            "endpoint_url": endpoint_url,
+        }
+        if req_fields is not None:
+            invoke_kw["additional_model_request_fields"] = req_fields
+        try:
+            raw_out, usage = _invoke_bedrock(
+                eff_model_id,
+                PROOFREAD_SYSTEM_PROMPT,
+                user_prompt,
+                _build_repair_tool_config(),
+                **invoke_kw,
+            )
+        except TypeError as exc:
+            if "additional_model_request_fields" in invoke_kw and "additional_model_request_fields" in str(exc):
+                invoke_kw.pop("additional_model_request_fields", None)
+                raw_out, usage = _invoke_bedrock(
+                    eff_model_id,
+                    PROOFREAD_SYSTEM_PROMPT,
+                    user_prompt,
+                    _build_repair_tool_config(),
+                    **invoke_kw,
+                )
+            else:
+                raise
+
+        proposals = raw_out.get("corrections") if isinstance(raw_out, dict) else []
+        if not isinstance(proposals, list):
+            proposals = []
+
+        suggestions: List[dict] = []
+        rejected: List[dict] = []
+        abstained: List[dict] = []
+        seen_origs: Set[str] = set()
+
+        for prop in proposals:
+            if not isinstance(prop, dict):
+                continue
+            orig = str(prop.get("original") or "").strip()
+            raw_corr = prop.get("corrected")
+            rep = "" if raw_corr is None else str(raw_corr).strip()
+            conf = float(prop.get("confidence", 0.0) or 0.0)
+            rationale = str(prop.get("reason") or "proofread_fix").strip()
+
+            if raw_corr is None or not rep:
+                abstained.append({
+                    "sentence_index": None,
+                    "original": orig,
+                    "proposed_term": "",
+                    "corrected": None,
+                    "disposition": "no_change",
+                    "confidence": conf,
+                    "rationale": rationale,
+                })
+                continue
+
+            orig_key = orig.lower()
+            if orig_key in seen_origs:
+                continue
+            seen_origs.add(orig_key)
+
+            rej = _reject_reason_for_edit(
+                orig,
+                rep,
+                set(),
+                conf,
+                min_confidence,
+                check_allowed_tokens=False,
+            )
+            if not rej and (len(orig.split()) > max_span_words or len(rep.split()) > max_span_words):
+                rej = "span_too_long"
+            if not rej and not _span_exists_verbatim(redacted_text, orig):
+                rej = "original_not_found_exact"
+
+            entry = {
+                "sentence_index": None,
+                "original": orig,
+                "replacement": rep,
+                "proposed_term": rep,
+                "corrected": rep,
+                "disposition": "propose_change",
+                "confidence": conf,
+                "reason": rej or rationale,
+                "rationale": rationale,
+            }
+            if rej:
+                rejected.append(entry)
+            else:
+                suggestions.append(entry)
+
+        status = "NEEDS_REVIEW" if (rejected or suggestions or abstained) else "PASS"
+        return {
+            "original_transcript": cleaned_transcript,
+            "repaired_text": cleaned_transcript,
+            "mode": mode,
+            "suggestions": suggestions,
+            "applied_repairs": [],
+            "rejected_repairs": rejected,
+            "abstained_reviews": abstained,
+            "sent_sentence_count": len(all_sents),
             "total_sentence_count": len(all_sents),
             "usage": usage,
             "model_id": eff_model_id,

@@ -83,6 +83,10 @@ _FETCH_PATTERNS = [
     ),
 ]
 
+_WEIGHT_VALUE_RE = re.compile(
+    r"\b(?:weight(?:\s+is|\s*:)?|weighs)\s+\d+(?:\.\d+)?\s*(?:pounds|lbs)?",
+    re.IGNORECASE,
+)
 _MACRO_RE = re.compile(
     r"\b(?:this\s+should\s+be\s+a\s+)?(?:systems\s+macro|normal\s+review\s+of\s+systems|"
     r"review\s+of\s+systems\s+macro|normal\s+physical\s+exam(?:ination)?\s+macro)\b",
@@ -484,19 +488,9 @@ def resolve_prior_references(
         if ref["override"]:
             for ov_k, ov_v in ref["override"].items():
                 if "weight" in ov_k:
-                    content = re.sub(
-                        r"\bweight\s+is\s+\d+\s*(?:pounds|lbs)?",
-                        f"weight is {ov_v} pounds",
-                        content,
-                        flags=re.IGNORECASE,
-                    )
+                    content = _WEIGHT_VALUE_RE.sub(f"weight is {ov_v} pounds", content)
                     for k, v in list(sec_map.items()):
-                        sec_map[k] = re.sub(
-                            r"\bweight\s+is\s+\d+\s*(?:pounds|lbs)?",
-                            f"weight is {ov_v} pounds",
-                            v,
-                            flags=re.IGNORECASE,
-                        )
+                        sec_map[k] = _WEIGHT_VALUE_RE.sub(f"weight is {ov_v} pounds", v)
                 else:
                     flags.append({
                         "stage": "prior_docs",

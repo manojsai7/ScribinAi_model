@@ -121,6 +121,11 @@ def get_ct2_suppress_tokens(model_dir_or_id: str) -> List[int]:
     if tok_json is None:
         for fallback in sorted(Path("models/adapters").glob("*/tokenizer.json")) if Path("models/adapters").is_dir() else []:
             tok_json = fallback
+            logger.warning(
+                "No sibling tokenizer.json found for %s; falling back to %s (verify vocab match).",
+                model_dir_or_id,
+                fallback,
+            )
             break
     if tok_json is None or not tok_json.is_file():
         return []

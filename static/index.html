@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ScribinAI — Clinical ASR &amp; Template Workstation</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261222b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261223" />
 </head>
 <body>
   <div class="bg-glow"></div>
@@ -173,7 +173,8 @@
           <button class="tab" data-tab="segments" type="button">Timeline</button>
         </div>
         <div class="actions">
-          <button id="repair-btn" class="btn-ghost" type="button" disabled title="Run HIPAA-safe Stage 6 Bedrock term review on the clean transcript">Repair Terms (Haiku)</button>
+          <button id="repair-btn" class="btn-ghost" type="button" disabled title="Run HIPAA minimum-necessary Stage 6 medical-term review on flagged spans">Repair Terms (Haiku)</button>
+          <button id="proofread-btn" class="btn-ghost" type="button" disabled title="Run opt-in PHI-redacted full-transcript proofreading for homophones, grammar, and non-medical ASR errors">Proofread (Haiku)</button>
           <button id="copy-btn" class="btn-ghost" type="button" disabled>Copy</button>
           <button id="download-btn" class="btn-ghost" type="button" disabled>Export .txt</button>
           <button id="download-docx-btn" class="btn-ghost" type="button" disabled>Export .docx</button>
@@ -210,6 +211,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=20261222b"></script>
+  <script src="/static/app.js?v=20261223"></script>
 </body>
 </html>

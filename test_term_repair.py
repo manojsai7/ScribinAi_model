@@ -711,3 +711,96 @@ def test_taking_trigger_catches_distant_drug_garbles_like_niproxib_and_niproxam(
         lexicon_path=temp_lex,
     )
     assert noop["status"] == "NO_FLAGGED_SPANS"
+
+
+def test_proofread_redacts_phi_and_blocks_unsafe_edits(tmp_path, monkeypatch):
+    audit = PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")
+    vault = PhiVault(audit_logger=audit)
+    captured = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        captured.append(usr_p)
+        return (
+            {
+                "corrections": [
+                    {"id": 1, "original": "Cheek Complaint", "corrected": "Chief Complaint", "confidence": 0.96, "reason": "asr_homophone"},
+                    {"id": 2, "original": "discussed to him", "corrected": "discussed with him", "confidence": 0.91, "reason": "grammar"},
+                    # Unsafe edits MUST be blocked
+                    {"id": 3, "original": "[PATIENT_NAME]", "corrected": "John Doe", "confidence": 0.99, "reason": "phi_edit"},
+                    {"id": 4, "original": "15 mg", "corrected": "30 mg", "confidence": 0.99, "reason": "dose_edit"},
+                    {"id": 5, "original": "left", "corrected": "right", "confidence": 0.99, "reason": "lat_edit"},
+                    {"id": 6, "original": "denies pain", "corrected": "reports pain", "confidence": 0.99, "reason": "neg_flip"},
+                    {"id": 7, "original": "nonexistent phrase", "corrected": "other phrase", "confidence": 0.95, "reason": "missing_span"},
+                    {"id": 8, "original": "a b c d e f g h i", "corrected": "x y", "confidence": 0.95, "reason": "too_long"},
+                    {"id": 9, "original": "attend MRI", "corrected": "obtain MRI", "confidence": 0.55, "reason": "low_conf"},
+                ]
+            },
+            {"input_tokens": 120, "output_tokens": 80, "latency_sec": 0.25, "estimated_cost_usd": 0.0001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+
+    tx = (
+        "Patient Name: Jordan Avery. Record #: 554499.\n"
+        "Cheek Complaint: Neck pain. Patient denies pain in the left arm. "
+        "I provided 15 mg and discussed to him options to attend MRI."
+    )
+    res = tr_mod.proofread_transcript(
+        tx,
+        patient_meta={"patient_name": "Jordan Avery", "record_number": "554499"},
+        phi_vault=vault,
+    )
+    assert "Jordan Avery" not in captured[0]
+    assert "554499" not in captured[0]
+    assert res["repaired_text"] == tx  # suggest-only never mutates
+    assert len(res["suggestions"]) == 2
+    assert {s["corrected"] for s in res["suggestions"]} == {"Chief Complaint", "discussed with him"}
+    rej_reasons = {r["original"]: r["reason"] for r in res["rejected_repairs"]}
+    assert rej_reasons["[PATIENT_NAME]"] == "touches_phi_token"
+    assert rej_reasons["15 mg"] == "touches_protected_clinical_value"
+    assert rej_reasons["left"] == "touches_protected_clinical_value"
+    assert rej_reasons["denies pain"] == "touches_negation"
+    assert rej_reasons["nonexistent phrase"] == "original_not_found_exact"
+    assert rej_reasons["a b c d e f g h i"] == "span_too_long"
+    assert rej_reasons["attend MRI"] == "below_confidence_threshold"
+
+
+def test_proofread_fails_closed_on_residual_phi(tmp_path, monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Bedrock must NOT be called when residual PHI remains")
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fail_if_called)
+    monkeypatch.setattr(tr_mod, "detect_residual_phi", lambda _txt: {"phone"})
+
+    res = tr_mod.proofread_transcript(
+        "Please call back regarding Cheek Complaint.",
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["model_id"] == "blocked_residual_phi"
+    assert res["status"] == "NEEDS_REVIEW"
+    assert res["phi_residual_categories"] == ["phone"]
+
+
+def test_proofread_endpoint_returns_suggestions(monkeypatch):
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        return (
+            {
+                "corrections": [
+                    {"id": 1, "original": "EMS was arrived", "corrected": "EMS arrived", "confidence": 0.93, "reason": "grammar"}
+                ]
+            },
+            {"input_tokens": 60, "output_tokens": 25, "latency_sec": 0.2, "estimated_cost_usd": 0.00003},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    client = TestClient(web_app.app)
+    r = client.post(
+        "/api/proofread-transcript",
+        json={"transcript": "EMS was arrived at the scene where you were evaluated."},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["mode"] == "suggest"
+    assert len(body["suggestions"]) == 1
+    assert body["suggestions"][0]["original"] == "EMS was arrived"
+    assert body["suggestions"][0]["corrected"] == "EMS arrived"

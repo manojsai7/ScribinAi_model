@@ -362,6 +362,13 @@ def _replace_context_word(
     return " ".join(out)
 
 
+_PUNCT_PRECEDENCE = {"?": 6, "!": 5, ".": 4, ":": 3, ";": 2, ",": 1}
+
+
+def _collapse_punct(m: re.Match[str]) -> str:
+    return max(m.group(0), key=lambda ch: _PUNCT_PRECEDENCE.get(ch, 0))
+
+
 def apply_dictation_commands(text: str) -> str:
     """Safely convert leftover spoken dictation commands without corrupting clinical prose."""
     out = convert_paired_parentheses(text)
@@ -375,7 +382,7 @@ def apply_dictation_commands(text: str) -> str:
         out, "colon", ":", _COLON_PRE_BLOCK, _COLON_POST_BLOCK, require_header_before=_SECTION_COLON_HEADERS
     )
     out = re.sub(r"\s+([.,:;?!])", r"\1", out)
-    out = re.sub(r"([.,:;?!]){2,}", lambda m: m.group(1), out)
+    out = re.sub(r"([.,:;?!]){2,}", _collapse_punct, out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r" *\n *", "\n", out)
     return out.strip()

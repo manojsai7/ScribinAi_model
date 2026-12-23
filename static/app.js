@@ -48,6 +48,7 @@
   const tabRaw = document.getElementById("tab-raw");
   const tabSegs = document.getElementById("tab-segments");
   const repairBtn = document.getElementById("repair-btn");
+  const proofreadBtn = document.getElementById("proofread-btn");
   const repairPanel = document.getElementById("repair-panel");
   const repairSummary = document.getElementById("repair-summary");
   const repairList = document.getElementById("repair-list");
@@ -418,6 +419,7 @@
       if (repairList) repairList.innerHTML = "";
       pendingRepairs = [];
       if (repairBtn) repairBtn.disabled = false;
+      if (proofreadBtn) proofreadBtn.disabled = false;
       copyBtn.disabled = false;
       downloadBtn.disabled = false;
       genBtn.disabled = false;
@@ -524,7 +526,7 @@
     return true;
   }
 
-  function renderRepairPanel(data) {
+  function renderRepairPanel(data, titleLabel = "Term Review") {
     pendingRepairs = Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : [];
     const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
     const rejected = Array.isArray(data.rejected_repairs)
@@ -533,7 +535,7 @@
     const modelLabel = data.model_id || bedrockSelect.value || "Haiku";
 
     repairList.innerHTML = "";
-    repairSummary.textContent = `Term Review (${modelLabel}): ${pendingRepairs.length} suggestion(s) · ${abstained.length} abstained · ${rejected.length} blocked`;
+    repairSummary.textContent = `${titleLabel} (${modelLabel}): ${pendingRepairs.length} suggestion(s) · ${abstained.length} abstained · ${rejected.length} blocked`;
     repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.length < 2);
 
     if (pendingRepairs.length === 0) {
@@ -643,57 +645,94 @@
       if (lastResult) lastResult.clean_text = tabClean.textContent;
     }
     if (repairBtn) repairBtn.disabled = !hasText;
+    if (proofreadBtn) proofreadBtn.disabled = !hasText;
     genBtn.disabled = !hasText;
     copyBtn.disabled = !hasText;
   });
 
+  function collectPatientMeta() {
+    const patientMeta = {};
+    if (metaName.value.trim()) patientMeta.patient_name = metaName.value.trim();
+    if (metaRecord.value.trim()) patientMeta.record_number = metaRecord.value.trim();
+    if (metaDob.value.trim()) patientMeta.dob = metaDob.value.trim();
+    if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
+    return patientMeta;
+  }
+
+  function hasCleanTranscript() {
+    const raw = tabClean.textContent.trim();
+    return raw.length > 0 && !raw.startsWith("Record or upload an audio file") && !tabClean.classList.contains("empty-state");
+  }
+
+  async function runTranscriptReview(endpoint, payload, triggerBtn, busyLabel, titleLabel) {
+    if (!hasCleanTranscript()) return;
+    if (bedrockSelect.value === "offline_fallback") {
+      errBanner.textContent = `Select a Bedrock model (e.g., Claude Haiku 5.5) for ${titleLabel.toLowerCase()}.`;
+      errBanner.classList.remove("hidden");
+      return;
+    }
+    errBanner.classList.add("hidden");
+    const oldLabel = triggerBtn.textContent;
+    if (repairBtn) repairBtn.disabled = true;
+    if (proofreadBtn) proofreadBtn.disabled = true;
+    triggerBtn.textContent = busyLabel;
+
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `${titleLabel} failed`);
+      renderRepairPanel(data, titleLabel);
+      activateTab("clean");
+    } catch (err) {
+      errBanner.textContent = err.message;
+      errBanner.classList.remove("hidden");
+    } finally {
+      const enabled = hasCleanTranscript();
+      if (repairBtn) repairBtn.disabled = !enabled;
+      if (proofreadBtn) proofreadBtn.disabled = !enabled;
+      triggerBtn.textContent = oldLabel;
+    }
+  }
+
   if (repairBtn) {
-    repairBtn.addEventListener("click", async () => {
+    repairBtn.addEventListener("click", () => {
       const transcriptText = tabClean.textContent.trim();
-      if (!transcriptText || tabClean.classList.contains("empty-state")) return;
-      if (bedrockSelect.value === "offline_fallback") {
-        errBanner.textContent = "Select a Bedrock model (e.g., Claude Haiku 5.5) for AI term repair.";
-        errBanner.classList.remove("hidden");
-        return;
-      }
-      errBanner.classList.add("hidden");
-      const oldLabel = repairBtn.textContent;
-      repairBtn.disabled = true;
-      repairBtn.textContent = "Reviewing...";
+      runTranscriptReview(
+        "/api/repair-terms",
+        {
+          transcript: transcriptText,
+          low_conf_spans: lastResult?.low_conf_spans || [],
+          asr_review_flags: lastResult?.review_flags || [],
+          patient_meta: collectPatientMeta(),
+          bedrock_model_id: bedrockSelect.value,
+          mode: "suggest",
+          context_window: 1,
+        },
+        repairBtn,
+        "Reviewing...",
+        "Term Review",
+      );
+    });
+  }
 
-      const patientMeta = {};
-      if (metaName.value.trim()) patientMeta.patient_name = metaName.value.trim();
-      if (metaRecord.value.trim()) patientMeta.record_number = metaRecord.value.trim();
-      if (metaDob.value.trim()) patientMeta.dob = metaDob.value.trim();
-      if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
-
-      try {
-        const res = await fetch("/api/repair-terms", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            transcript: transcriptText,
-            low_conf_spans: lastResult?.low_conf_spans || [],
-            asr_review_flags: lastResult?.review_flags || [],
-            patient_meta: patientMeta,
-            bedrock_model_id: bedrockSelect.value,
-            mode: "suggest",
-            context_window: 1,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Term repair failed");
-        renderRepairPanel(data);
-        activateTab("clean");
-      } catch (err) {
-        errBanner.textContent = err.message;
-        errBanner.classList.remove("hidden");
-      } finally {
-        const raw = tabClean.textContent.trim();
-        const isPlaceholder = raw.startsWith("Record or upload an audio file");
-        repairBtn.disabled = !raw || isPlaceholder;
-        repairBtn.textContent = oldLabel;
-      }
+  if (proofreadBtn) {
+    proofreadBtn.addEventListener("click", () => {
+      const transcriptText = tabClean.textContent.trim();
+      runTranscriptReview(
+        "/api/proofread-transcript",
+        {
+          transcript: transcriptText,
+          patient_meta: collectPatientMeta(),
+          bedrock_model_id: bedrockSelect.value,
+        },
+        proofreadBtn,
+        "Proofreading...",
+        "Proofread",
+      );
     });
   }
 
@@ -751,6 +790,7 @@
         if (repairList) repairList.innerHTML = "";
         pendingRepairs = [];
         if (repairBtn) repairBtn.disabled = true;
+        if (proofreadBtn) proofreadBtn.disabled = true;
         copyBtn.disabled = true;
         downloadBtn.disabled = true;
         downloadDocxBtn.disabled = true;

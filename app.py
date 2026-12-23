@@ -33,7 +33,7 @@ from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
 from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
-from pipeline.term_repair import repair_flagged_medical_terms
+from pipeline.term_repair import proofread_transcript, repair_flagged_medical_terms
 from pipeline.templates_registry import (
     DOCTOR_SIGNATURES,
     TEMPLATES_DIR,
@@ -235,6 +235,14 @@ class RepairTermsRequest(BaseModel):
     require_baa_ack: bool = False
     mode: str = "suggest"
     context_window: int = 1
+
+
+class ProofreadTranscriptRequest(BaseModel):
+    transcript: str
+    patient_meta: Dict[str, str] = Field(default_factory=dict)
+    bedrock_model_id: Optional[str] = None
+    min_confidence: float = 0.80
+    require_baa_ack: bool = False
 
 
 def _get_lan_ip() -> str:
@@ -535,6 +543,34 @@ def repair_terms_endpoint(
         raise HTTPException(status_code=403, detail=phi_vault.sanitize_error(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Term repair failed: {phi_vault.sanitize_error(exc)}") from exc
+
+
+@app.post("/api/proofread-transcript")
+def proofread_transcript_endpoint(
+    req: ProofreadTranscriptRequest,
+    client: ApiClient = Depends(require_api_client),
+):
+    """Opt-in suggest-only full-transcript proofreading (PHI-redacted) via AWS Bedrock."""
+    if not req.transcript.strip():
+        raise HTTPException(status_code=400, detail="Transcript text is empty.")
+    try:
+        res = proofread_transcript(
+            req.transcript,
+            patient_meta=req.patient_meta,
+            phi_vault=phi_vault,
+            bedrock_model_id=req.bedrock_model_id,
+            profile_name=os.environ.get("AWS_PROFILE") or None,
+            min_confidence=req.min_confidence,
+            require_baa_ack=req.require_baa_ack,
+        )
+        _log_api_event(client, "/api/proofread-transcript", "POST", "ok")
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=phi_vault.sanitize_error(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=403, detail=phi_vault.sanitize_error(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Proofread failed: {phi_vault.sanitize_error(exc)}") from exc
 
 
 @app.delete("/api/session-artifacts")

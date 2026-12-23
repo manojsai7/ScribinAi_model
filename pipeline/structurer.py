@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1084,6 +1085,10 @@ def _validate_tool_output_schema(raw_output: Any, tool_cfg: dict, kind: str) -> 
                 raise ValueError(f"Missing required field '{req_k}' in structured output")
 
 
+_BEDROCK_CLIENT_LOCK = threading.Lock()
+_BEDROCK_CLIENT_CACHE: Dict[Tuple[str, str, str], Any] = {}
+
+
 def _invoke_bedrock(
     model_id: str,
     system_prompt: str,
@@ -1109,17 +1114,27 @@ def _invoke_bedrock(
     if eff_endpoint and not eff_endpoint.lower().startswith("https://"):
         raise ValueError(f"SCRIBIN_BEDROCK_ENDPOINT_URL must use HTTPS (got '{eff_endpoint.split(':', 1)[0]}://').")
 
-    boto_cfg = BotocoreConfig(
-        signature_version="v4",
-        retries={"max_attempts": 2, "mode": "standard"},
-        connect_timeout=10,
-        read_timeout=60,
-    )
-    sess = boto3.Session(profile_name=profile_name, region_name=region_name) if profile_name else boto3.Session(region_name=region_name)
-    client_kw: Dict[str, Any] = {"region_name": region_name, "config": boto_cfg}
-    if eff_endpoint:
-        client_kw["endpoint_url"] = eff_endpoint
-    client = sess.client("bedrock-runtime", **client_kw)
+    use_cache = getattr(boto3.Session, "__module__", "").startswith("boto3")
+    cache_key = (region_name, profile_name or "", eff_endpoint)
+    client = None
+    if use_cache:
+        with _BEDROCK_CLIENT_LOCK:
+            client = _BEDROCK_CLIENT_CACHE.get(cache_key)
+    if client is None:
+        boto_cfg = BotocoreConfig(
+            signature_version="v4",
+            retries={"max_attempts": 2, "mode": "standard"},
+            connect_timeout=10,
+            read_timeout=60,
+        )
+        sess = boto3.Session(profile_name=profile_name, region_name=region_name) if profile_name else boto3.Session(region_name=region_name)
+        client_kw: Dict[str, Any] = {"region_name": region_name, "config": boto_cfg}
+        if eff_endpoint:
+            client_kw["endpoint_url"] = eff_endpoint
+        client = sess.client("bedrock-runtime", **client_kw)
+        if use_cache:
+            with _BEDROCK_CLIENT_LOCK:
+                _BEDROCK_CLIENT_CACHE[cache_key] = client
 
     inf_cfg: Dict[str, Any] = {"maxTokens": int(max_tokens)}
     if "haiku-5" not in model_id.lower() and "claude-5" not in model_id.lower():
@@ -1686,7 +1701,12 @@ def structure_clinical_transcript(
                     })
                     cand_doc.bedrock_error = f"phi_session_expired: {safe_exp}"
                 except Exception as rep_exc:
-                    cand_doc.bedrock_error = vault.sanitize_error(rep_exc, session_id=session_id)
+                    cand_doc.flags.append({
+                        "stage": "structurer",
+                        "action": "flagged",
+                        "reason": "bedrock_repair_failed",
+                        "original": vault.sanitize_error(rep_exc, session_id=session_id),
+                    })
 
         return cand_doc
     finally:

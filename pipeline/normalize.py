@@ -164,12 +164,11 @@ def _spine_short_repl(m: re.Match[str]) -> str:
     prefix = m.group(1).upper()
     first = int(m.group(2))
     second = _to_int(m.group(3))
-    if second is None or not (1 <= second <= 12):
+    if second is None:
         return m.group(0)
-    # Guard against "C4 five minutes" or unrelated numbers larger than adjacent disc levels
-    if prefix == "C" and not (first < second <= 8):
-        return m.group(0)
-    if prefix in ("L", "T") and not (first < second <= 12):
+    # Anatomical vertebra range guards (prevents impossible codes like C2-8, L5-12, or S1-2 noise)
+    max_level = {"C": 7, "T": 12, "L": 5, "S": 5}.get(prefix)
+    if max_level is None or not (1 <= first < second <= max_level):
         return m.group(0)
     return f"{prefix}{first}-{second}"
 

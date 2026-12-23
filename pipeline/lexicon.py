@@ -60,6 +60,15 @@ ANTONYM_SWAP_GROUPS: List[Set[str]] = [
     {"ibuprofen", "ketoprofen"},
     {"left", "right"},
 ]
+_ANTONYM_WORD_TO_GROUP: Dict[str, int] = {
+    w: idx for idx, grp in enumerate(ANTONYM_SWAP_GROUPS) for w in grp
+}
+_NL_SPLIT_RE = re.compile(r"(\r?\n+)")
+_WS_SPLIT_RE = re.compile(r"([ \t]+)")
+_LEAD_PUNCT_RE = re.compile(r"^([^\w']*)")
+_TRAIL_PUNCT_RE = re.compile(r"([^\w']*)$")
+_DISALLOWED_PHRASE_CHAR_RE = re.compile(r"[^\w'\-]")
+_ALPHA_APOS_RE = re.compile(r"[a-z']+")
 
 # Fallback core English guard if english_words_50k.txt.gz is ever absent
 COMMON_ENGLISH_GUARD: Set[str] = {
@@ -153,11 +162,10 @@ def _match_case(original: str, replacement: str) -> str:
 
 
 def _in_same_antonym_group(a: str, b: str) -> bool:
-    al, bl = a.lower(), b.lower()
-    for grp in ANTONYM_SWAP_GROUPS:
-        if al in grp and bl in grp:
-            return True
-    return False
+    ga = _ANTONYM_WORD_TO_GROUP.get(a.lower())
+    if ga is None:
+        return False
+    return _ANTONYM_WORD_TO_GROUP.get(b.lower()) == ga
 
 
 @lru_cache(maxsize=2)
@@ -472,18 +480,21 @@ def _apply_adjacent_split_join(
 
 
 def _protected_tokens_preserved(
-    core_words: List[str],
-    cand_words: List[str],
-    known_vocab: Optional[Set[str]] = None,
+    core_words: List[str] | Tuple[str, ...],
+    cand_words: List[str] | Tuple[str, ...],
+    known_vocab: Optional[Set[str] | frozenset[str]] = None,
 ) -> bool:
     if len(core_words) != len(cand_words):
         return False
     for cw, cand_w in zip(core_words, cand_words):
-        if cw in PROTECTED_CLINICAL_WORDS and cw != cand_w:
+        if cw == cand_w:
+            continue
+        if cw in PROTECTED_CLINICAL_WORDS:
             return False
-        if _in_same_antonym_group(cw, cand_w) and cw != cand_w:
+        ga = _ANTONYM_WORD_TO_GROUP.get(cw)
+        if ga is not None and _ANTONYM_WORD_TO_GROUP.get(cand_w) == ga:
             return False
-        if known_vocab and cand_w in PROTECTED_CLINICAL_WORDS and cw != cand_w and cw in known_vocab:
+        if known_vocab and cand_w in PROTECTED_CLINICAL_WORDS and cw in known_vocab:
             return False
     return True
 
@@ -526,25 +537,47 @@ def _apply_multi_phrases(
         known_vocab = frozenset(kv_mut)
 
     wc_desc = sorted(by_len_cands.keys(), reverse=True)
+    split_by_wc: Dict[int, List[Tuple[str, Tuple[str, ...]]]] = {
+        wc: [(ck, tuple(ck.split())) for ck in by_len_cands[wc]]
+        for wc in wc_desc
+    }
     rebuilt_segments: List[str] = []
 
-    for seg in re.split(r"(\r?\n+)", text):
+    for seg in _NL_SPLIT_RE.split(text):
         if not seg:
             continue
         if seg[0] in "\r\n":
             rebuilt_segments.append(seg)
             continue
 
-        parts = [p for p in re.split(r"([ \t]+)", seg) if p]
+        parts = [p for p in _WS_SPLIT_RE.split(seg) if p]
         if not parts:
             continue
         lead_ws = parts[0] if parts[0][0] in " \t" else ""
         idx_p = 1 if lead_ws else 0
         word_items: List[Tuple[str, str]] = []
+        word_meta: List[Tuple[str, str, str, str, bool, bool, bool]] = []
+        # (lead_punct, after_lead, before_trail, trail_punct, mid_ok, core_low, is_oov_alpha)
+        word_lows: List[str] = []
         while idx_p < len(parts):
             w_tok = parts[idx_p]
             ws_tok = parts[idx_p + 1] if (idx_p + 1 < len(parts) and parts[idx_p + 1][0] in " \t") else ""
             word_items.append((w_tok, ws_tok))
+            if w_tok.isalpha():
+                lw = w_tok.lower()
+                word_meta.append(("", w_tok, w_tok, "", True, lw not in known_vocab, False))
+                word_lows.append(lw)
+            else:
+                m_lead = _LEAD_PUNCT_RE.match(w_tok)
+                lp = m_lead.group(1) if m_lead else ""
+                after_l = w_tok[len(lp):]
+                m_trail = _TRAIL_PUNCT_RE.search(w_tok)
+                tp = m_trail.group(1) if m_trail else ""
+                before_t = w_tok[: len(w_tok) - len(tp)] if tp else w_tok
+                mid_ok = _DISALLOWED_PHRASE_CHAR_RE.search(w_tok) is None
+                # For boundary-stripped tokens we check disallowed chars cleanly per-span below
+                word_meta.append((lp, after_l, before_t, tp, mid_ok, False, "-" in w_tok))
+                word_lows.append(w_tok.lower())
             idx_p += 2 if ws_tok else 1
 
         n = len(word_items)
@@ -555,35 +588,44 @@ def _apply_multi_phrases(
             for wc in wc_desc:
                 if i + wc > n:
                     continue
-                span_items = word_items[i : i + wc]
-                span_words = [w for w, _ in span_items]
-
-                m_lead = re.match(r"^([^\w']*)", span_words[0])
-                lead_punct = m_lead.group(1) if m_lead else ""
-                first_body = span_words[0][len(lead_punct):]
-                m_trail = re.search(r"([^\w']*)$", span_words[-1])
-                trail_punct = m_trail.group(1) if m_trail else ""
-                last_body = span_words[-1][: len(span_words[-1]) - len(trail_punct)] if trail_punct else span_words[-1]
-
+                first_m = word_meta[i]
+                last_m = word_meta[i + wc - 1]
+                first_body = first_m[1]
+                last_body = last_m[2]
                 if not first_body or not last_body:
                     continue
-                if re.search(r"[^\w'\-]", first_body) or re.search(r"[^\w'\-]", last_body):
+                # Fast-reject if any middle word has disallowed punctuation or ends have internal bad chars
+                bad = False
+                for m_idx in range(i + 1, i + wc - 1):
+                    if not word_meta[m_idx][4]:
+                        bad = True
+                        break
+                if bad:
                     continue
-                if any(re.search(r"[^\w'\-]", w) for w in span_words[1:-1]):
+                if not first_m[4] and _DISALLOWED_PHRASE_CHAR_RE.search(first_body) is not None:
+                    continue
+                if not last_m[4] and _DISALLOWED_PHRASE_CHAR_RE.search(last_body) is not None:
                     continue
 
-                inner_words = [first_body, *span_words[1:-1], last_body]
-                core_words = [w.lower() for w in inner_words]
-                if any(not cw for cw in core_words):
+                lead_punct = first_m[0]
+                trail_punct = last_m[3]
+                span_items = word_items[i : i + wc]
+                inner_words = [first_body, *(w for w, _ in span_items[1:-1]), last_body]
+                core_words = [
+                    first_body.lower(),
+                    *word_lows[i + 1 : i + wc - 1],
+                    last_body.lower(),
+                ]
+                if not core_words[0] or not core_words[-1] or any(not cw for cw in core_words):
                     continue
 
-                raw_span = "".join(w + (ws if k < wc - 1 else "") for k, (w, ws) in enumerate(span_items))
                 raw_inner_norm = " ".join(inner_words)
                 clean_low = " ".join(core_words)
                 after_ws = span_items[-1][1]
 
                 if clean_low in multi_phrases:
                     canon = multi_phrases[clean_low]
+                    raw_span = "".join(w + (ws if k < wc - 1 else "") for k, (w, ws) in enumerate(span_items))
                     if canon.islower():
                         if raw_inner_norm.lower() != canon.lower():
                             rep_inner = _match_case(first_body, canon)
@@ -622,11 +664,11 @@ def _apply_multi_phrases(
                     matched = True
                     break
                 elif not any("-" in cw for cw in core_words) and any(
-                    re.fullmatch(r"[a-z']+", cw) and cw not in known_vocab for cw in core_words
+                    (_ALPHA_APOS_RE.fullmatch(cw) is not None) and cw not in known_vocab for cw in core_words
                 ):
                     eligible = [
-                        ck for ck in by_len_cands[wc]
-                        if _protected_tokens_preserved(core_words, ck.split(), known_vocab=known_vocab)
+                        ck for ck, ck_parts in split_by_wc[wc]
+                        if _protected_tokens_preserved(core_words, ck_parts, known_vocab=known_vocab)
                     ]
                     if not eligible:
                         continue
@@ -637,6 +679,7 @@ def _apply_multi_phrases(
                     second_sc = matches[1][1] if len(matches) > 1 else 0.0
                     canon = multi_phrases[best_k]
                     if sc >= 90.0 and (len(matches) == 1 or (sc - second_sc) >= 5.0):
+                        raw_span = "".join(w + (ws if k < wc - 1 else "") for k, (w, ws) in enumerate(span_items))
                         rep_inner = _match_case(first_body, canon) if (canon.islower() or first_body[:1].isupper()) else canon
                         rep_full = lead_punct + rep_inner + trail_punct
                         if rep_full != raw_span:

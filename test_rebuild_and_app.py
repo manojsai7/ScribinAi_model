@@ -70,7 +70,17 @@ def test_app_prior_docs_and_generate_document_endpoints(tmp_path, monkeypatch):
     r_h = client.get("/api/health")
     assert r_h.status_code == 200
     h = r_h.json()
-    assert len(h["templates"]) == 6
+    assert len(h["templates"]) >= 6
+    tpl_ids = {t["template_id"] for t in h["templates"]}
+    for req_id in (
+        "connecticut_followup_tel",
+        "connecticut_followup",
+        "carolina_new_patient",
+        "connecticut_surgical_cost",
+        "columna_followup",
+        "columna_new_patient",
+    ):
+        assert req_id in tpl_ids, f"Missing core template: {req_id}"
     assert h["lexicon_loaded"] is True
 
     # Upload a prior note .docx

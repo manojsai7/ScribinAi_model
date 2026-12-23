@@ -290,7 +290,7 @@ _CLINICAL_EPONYM_CONTEXT_RE = re.compile(
 _HEADER_EXTRACTION_RE: Dict[str, Tuple[re.Pattern[str], ...]] = {
     "patient_name": (
         re.compile(
-            r"\bPatient\s+Name\s*:\s*([^\n]+?)(?=[ \t]+(?:Record\s*#|MRN|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?\s*:|DOB\s*:|DOI\s*:)|\.(?=[ \t]*(?:\n|$|(?:Record\s*#|MRN|Date|DOB|DOI|Dear|Chief|History|Subjective|He|She|The|Patient)\b))|\n|$)",
+            r"\bPatient\s+Name\s*:\s*([^\n]+?)(?=[ \t]+(?:Record\s*#|MRN|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?\s*:|DOB\s*:|DOI\s*:)|(?<!\b[A-Za-z])(?<!\bJr)(?<!\bSr)(?<!\bSt)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)\.(?=[ \t]*(?:\n|$|[A-Z0-9]))|\.(?=[ \t]*(?:\n|$|(?:Record\s*#|MRN|Date|DOB|DOI|Dear|Chief|History|Subjective|He|She|The|Patient)\b))|\n|$)",
             re.I,
         ),
         re.compile(

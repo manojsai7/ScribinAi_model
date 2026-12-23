@@ -28,6 +28,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import jiwer
 
 from pipeline.english_guard import has_foreign_script
+from pipeline.term_repair import NEGATION_WORDS as _NEGATION_WORDS
 from postprocess import DATE_RE, clean_ws, collapse_spelled_letters, postprocess_prediction
 
 __all__ = [
@@ -232,6 +233,10 @@ def _prf(tp: int, fp: int, fn: int) -> Dict[str, Optional[float]]:
     return {"precision": _pct(tp, tp + fp), "recall": _pct(tp, tp + fn), "f1": f1, "support": tp + fn}
 
 
+def _extract_negation_tokens(text: str) -> List[str]:
+    return [w for w in re.findall(r"[a-z]+", (text or "").lower()) if w in _NEGATION_WORDS]
+
+
 def _extract_non_date_numbers(text: str) -> List[str]:
     return _NUMBER_RE.findall(DATE_RE.sub(" ", text))
 
@@ -345,7 +350,7 @@ def evaluate(
     date_ref_raw: List[str] = []; date_pred_raw: List[str] = []
     v_name, v_name_ci, v_date, v_date_fmt, v_tag = [], [], [], [], []
     case_errors = missing_header = false_header = header_clips = no_header_ref = foreign_script_clips = 0
-    num_hits = num_total = med_hits = med_total = 0
+    num_hits = num_total = med_hits = med_total = neg_hits = neg_total = 0
     pc = {s: {"tp": 0, "fp": 0, "fn": 0} for s in _SYMBOLS}
     aligned = ref_tokens = case_ok = case_total = 0
     per_clip: List[dict] = []
@@ -373,6 +378,9 @@ def evaluate(
             _extract_clinical_tokens(p, clinical_terms),
         )
         med_hits += mh_hit; med_total += mh_tot
+
+        ng_hit, ng_tot = _multiset_recall(_extract_negation_tokens(r), _extract_negation_tokens(p))
+        neg_hits += ng_hit; neg_total += ng_tot
 
         if rh.found:
             header_clips += 1
@@ -445,6 +453,9 @@ def evaluate(
         "medical_term_samples": med_total,
         "numbers_acc_pct": _pct(num_hits, num_total),
         "numbers_samples": num_total,
+        "negation_acc_pct": _pct(neg_hits, neg_total),
+        "negation_samples": neg_total,
+        "negation_flips": neg_total - neg_hits,
         "header_clips": header_clips,
         "missing_header_clips": missing_header,
         "false_header_clips": false_header,

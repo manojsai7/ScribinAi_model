@@ -16,11 +16,10 @@ import json
 import logging
 import re
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
-import xml.etree.ElementTree as ET
 
 import docx
 

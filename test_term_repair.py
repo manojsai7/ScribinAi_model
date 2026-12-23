@@ -804,3 +804,54 @@ def test_proofread_endpoint_returns_suggestions(monkeypatch):
     assert len(body["suggestions"]) == 1
     assert body["suggestions"][0]["original"] == "EMS was arrived"
     assert body["suggestions"][0]["corrected"] == "EMS arrived"
+
+
+def test_nbest_alternatives_are_phi_scrubbed_and_forwarded(tmp_path, monkeypatch):
+    captured = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        captured.append(json.loads(usr_p))
+        return (
+            {"corrections": [{"id": 1, "original": "from over", "corrected": "for Mobic", "confidence": 0.94, "reason": "nbest_match"}]},
+            {"input_tokens": 90, "output_tokens": 30, "latency_sec": 0.15, "estimated_cost_usd": 0.00004},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    nbest = [
+        {
+            "segment_index": 0,
+            "alternatives": [
+                {"text": "Jordan Avery prescription for Mobic 15 mg daily.", "score": -0.3},
+                {"text": "Jordan Avery prescription from over 15 mg daily.", "score": -0.4},
+            ],
+        }
+    ]
+    res = tr_mod.proofread_transcript(
+        "Patient Name: Jordan Avery. Prescription from over 15 mg daily.",
+        patient_meta={"patient_name": "Jordan Avery"},
+        n_best_hypotheses=nbest,
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert "acoustic_alternatives" in captured[0]
+    alts_joined = " ".join(captured[0]["acoustic_alternatives"])
+    assert "Jordan Avery" not in alts_joined
+    assert "for Mobic" in alts_joined
+    assert len(res["suggestions"]) == 1
+    assert res["suggestions"][0]["corrected"] == "for Mobic"
+
+
+def test_nbest_fails_closed_on_residual_phi(tmp_path, monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Bedrock must NOT be called when residual PHI appears in N-best alternatives")
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fail_if_called)
+    orig_detect = tr_mod.detect_residual_phi
+    monkeypatch.setattr(tr_mod, "detect_residual_phi", lambda txt: {"phone"} if "bad_alt" in txt else orig_detect(txt))
+
+    res = tr_mod.proofread_transcript(
+        "Cheek Complaint: neck pain.",
+        n_best_hypotheses=[{"alternatives": [{"text": "bad_alt neck pain"}]}],
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["model_id"] == "blocked_residual_phi"
+    assert res["status"] == "NEEDS_REVIEW"

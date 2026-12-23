@@ -25,6 +25,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from pipeline.normalize import normalize_header_date
 from pipeline.phi_vault import (
+    _HEADER_EXTRACTION_RE,
     VAULT_TOKEN_RE,
     PhiAuditLogger,
     PhiSessionExpiredError,
@@ -129,52 +130,6 @@ _ROS_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "musculoskeletal": ("msk",),
     "psych": ("psychiatric",),
     "psychiatric": ("psych",),
-}
-
-_HEADER_EXTRACTION_RE: Dict[str, Tuple[re.Pattern[str], ...]] = {
-    "patient_name": (
-        re.compile(
-            r"\bPatient\s+Name\s*:\s*("
-            r"[A-Za-z][A-Za-z'\-]*(?:\.(?=[ \t]+[A-Za-z]))?"
-            r"(?:[ \t]+(?!(?:Medical\s+Record|Record\s*(?:#|Number|No\.?)?|Medicare|MRN|Date(?:\s+of)?|DOB|DOI|Visit\s+Date|Chief\s+Complaint|Subjective|History)\b)"
-            r"(?:[A-Za-z]\.|(?:Jr|Sr|St)\.|[A-Za-z][A-Za-z'\-]+|[IVX]{1,4}))*"
-            r")"
-            r"(?=[ \t]*(?:[.\n,;]|$|[ \t]+(?:Medical\s+Record|Record\s*(?:#|Number|No\.?)?|Medicare|MRN|Date(?:\s+of\s+(?:Birth|Injury|Service|Visit))?|DOB|DOI|Visit\s+Date|Chief\s+Complaint|Subjective|History)\b))",
-            re.I,
-        ),
-        re.compile(
-            r"\bPatient\s+Name\s+(?:is\s+)?([A-Z][A-Za-z'\-]*(?:\.(?=[ \t]+[A-Za-z]))?(?:[ \t]+(?!(?:is\s+a|was|has|presents|Medical\s+Record|Medicare|Record\s*#|Record\s+Number|MRN|Date(?:\s+of)?|DOB|DOI|Chief\s+Complaint)\b)(?:[A-Z]\.|(?:Jr|Sr|St)\.|[A-Z][A-Za-z'\-]+)){1,4}?)"
-            r"(?=[ \t]*(?:,|\.|;|\n|$|\b(?:is\s+a|was|has|presents|Medical\s+Record|Medicare|Record\s*#|Record\s+Number|MRN|Date(?:\s+of)?|DOB|DOI|Chief\s+Complaint)\b))",
-            re.I,
-        ),
-        re.compile(
-            r"^\s*([A-Z][A-Za-z'\-]+),?\s+last\s+name\s+([A-Z][A-Za-z'\-]+)\b",
-            re.I,
-        ),
-        re.compile(
-            r"^\s*([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){1,4})\s*[.,;]?\s+"
-            r"(?:Medical\s+Record|Record\s*#|MRN|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
-            re.I,
-        ),
-    ),
-    "record_number": (
-        re.compile(r"\b(?:Medical\s+)?Record\s*(?:#|Number|No\.?)?\s*:\s*([A-Za-z0-9\-]{2,})", re.I),
-        re.compile(r"\b(?:Medical\s+Record(?:\s*(?:#|Number|is))?|Record\s*(?:#|Number(?:\s+is)?|is)|MRN\s*(?:#|is)?|Medicare\s*(?:#|Number|is)?)\s*(\d{4,12})\b", re.I),
-    ),
-    "visit_date": (
-        re.compile(r"(?<!of\s)\bDate\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
-        re.compile(r"\btoday'?s\s+date(?:\s+is)?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
-        re.compile(r"(?<!of\s)\b(?:Visit\s+Date|Date\s+of\s+(?:Service|Visit))(?:\s*(?::|\bis\b))?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
-    ),
-    "dob": (
-        re.compile(r"\b(?:Date\s+of\s+Birth|DOB)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
-    ),
-    "doi": (
-        re.compile(r"\b(?:Date\s+of\s+Injury|DOI)\s*(?::|\bis\b)\s*(\d{1,2}[/-]\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(?![/\d-])", re.I),
-    ),
-    "referred_by": (
-        re.compile(r"\bReferred(?:\s+by)?(?:\s*:\s*|\s+put\s+)([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})(?=[,.;\n]|$)", re.I),
-    ),
 }
 
 _LEADING_TITLE_RE = re.compile(

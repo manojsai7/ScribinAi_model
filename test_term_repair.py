@@ -951,3 +951,41 @@ def test_single_call_full_context_patch_medical_and_general(tmp_path, monkeypatc
     assert res_a["original_transcript"] == tx
     assert res_a["repaired_text"] == res_s["patched_preview"]
     assert len(res_a["applied_repairs"]) == 3
+
+
+def test_json_patch_edge_cases_repeated_terms_bad_confidence_and_special_chars(tmp_path, monkeypatch):
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        return (
+            {
+                "corrections": [
+                    # Non-numeric confidence must NOT crash with ValueError!
+                    {"id": 1, "original": "noproxen", "corrected": "naproxen", "category": "drug_name", "confidence": "high", "reason": "bad_conf_type"},
+                    # Single patch entry for repeated typo 'HNT' -> must patch BOTH occurrences in-place
+                    {"id": 2, "original": "HNT", "corrected": "HEENT", "category": "medical_term", "confidence": 0.96, "reason": "abbrev"},
+                    # Special regex characters inside original span (parentheses)
+                    {"id": 3, "original": "(air bags open)", "corrected": "(airbags deployed)", "category": "general_phrasing", "confidence": 0.93, "reason": "mva_phrasing"},
+                    # Malformed non-dict entry must be ignored safely
+                    "not-a-dict",
+                    # No-op patch must be rejected
+                    {"id": 4, "original": "neck pain", "corrected": "neck pain", "category": "grammar", "confidence": 0.95, "reason": "noop"},
+                ]
+            },
+            {"input_tokens": 110, "output_tokens": 70, "latency_sec": 0.25, "estimated_cost_usd": 0.0012},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    tx = "Exam: HNT normal. Repeat note: HNT clear. History (air bags open). Neck pain with noproxen."
+    res = tr_mod.proofread_transcript(
+        tx,
+        bedrock_model_id="us.anthropic.claude-sonnet-5-5",
+        mode="apply_patches",
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["original_transcript"] == tx
+    # Both occurrences of HNT patched from ONE JSON entry!
+    assert "HNT" not in res["repaired_text"]
+    assert res["repaired_text"].count("HEENT") == 2
+    assert "(airbags deployed)" in res["repaired_text"]
+    # Bad string confidence safely coerced to 0.0 and rejected by threshold (never crashed 500)
+    assert any(r["original"] == "noproxen" and r["reason"] == "below_confidence_threshold" for r in res["rejected_repairs"])
+    assert any(r["original"] == "neck pain" and r["reason"] == "noop_edit" for r in res["rejected_repairs"])

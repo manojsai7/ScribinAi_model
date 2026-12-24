@@ -519,8 +519,9 @@
     const cur = tabClean.textContent || "";
     const leftBound = /^\w/.test(original) ? "(?<!\\w)" : "";
     const rightBound = /\w$/.test(original) ? "(?!\\w)" : "";
-    const rx = new RegExp(`${leftBound}${escapeRegex(original)}${rightBound}`, "i");
+    const rx = new RegExp(`${leftBound}${escapeRegex(original)}${rightBound}`, "gi");
     if (!rx.test(cur)) return false;
+    rx.lastIndex = 0;
     const updated = cur.replace(rx, () => replacement);
     tabClean.classList.remove("empty-state");
     tabClean.textContent = updated;

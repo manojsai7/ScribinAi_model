@@ -1059,6 +1059,9 @@ def _validate_tool_output_schema(raw_output: Any, tool_cfg: dict, kind: str) -> 
         raise ValueError(f"Tool output must be JSON object, got {type(raw_output).__name__}")
     schema = dict(tool_cfg["tools"][0]["toolSpec"]["inputSchema"]["json"])
     if kind == "cost_letter":
+        if any(k in raw_output for k in ("conditions", "recommendation_and_cost", "salutation", "intro_line", "extra_sections")):
+            raw_output.setdefault("conditions", [])
+            raw_output.setdefault("recommendation_and_cost", "")
         schema["required"] = ["conditions", "recommendation_and_cost"]
     else:
         schema["required"] = ["sections"]

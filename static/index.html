@@ -81,6 +81,16 @@
         </select>
       </div>
 
+      <div class="field">
+        <label for="bedrock-select">Bedrock LLM Model (Structuring &amp; Review)</label>
+        <select id="bedrock-select">
+          <option value="us.anthropic.claude-sonnet-5-5">Claude Sonnet 5.5 (Top Accuracy · Full Context)</option>
+          <option value="us.amazon.nova-pro-v1:0">Amazon Nova Pro (High Accuracy · AWS Native)</option>
+          <option value="us.anthropic.claude-haiku-5-5">Claude Haiku 5.5 (Fast &amp; Low Cost)</option>
+          <option value="offline_fallback">Offline Rule-Based Fallback ($0)</option>
+        </select>
+      </div>
+
       <div class="controls-grid">
         <div class="field">
           <label for="meta-name">Patient Name (Chart / Override)</label>

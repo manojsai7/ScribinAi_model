@@ -55,7 +55,14 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
 
 BEDROCK_MODEL_OPTIONS = [
-    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5"},
+    {"id": "us.anthropic.claude-sonnet-5-5", "label": "Claude Sonnet 5.5 (Top Accuracy · Full Context)"},
+    {"id": "us.amazon.nova-pro-v1:0", "label": "Amazon Nova Pro (High Accuracy · AWS Native)"},
+    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Fast & Low Cost)"},
+    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Bedrock)"},
+    {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Fast Low Cost)"},
+    {"id": "us.amazon.nova-lite-v1:0", "label": "Amazon Nova Lite"},
+    {"id": "us.amazon.nova-micro-v1:0", "label": "Amazon Nova Micro (Ultra Low Cost)"},
+    {"id": "offline_fallback", "label": "Offline Rule-Based Fallback ($0)"},
 ]
 
 def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> int:

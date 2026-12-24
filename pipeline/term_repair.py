@@ -644,7 +644,7 @@ def repair_flagged_medical_terms(
 
         user_prompt = build_user_payload(flagged_items, acoustic_alternatives=acoustic_alts)
         req_fields: Optional[Dict[str, Any]] = None
-        if "haiku-5" in eff_model_id.lower() or "claude-5" in eff_model_id.lower():
+        if any(k in eff_model_id.lower() for k in ("haiku-5", "sonnet-5", "claude-5")):
             req_fields = {"output_config": {"effort": "low"}}
 
         vault.audit_logger.log_event(
@@ -894,7 +894,7 @@ def proofread_transcript(
 
         user_prompt = build_proofread_payload(redacted_text, acoustic_alternatives=acoustic_alts)
         req_fields: Optional[Dict[str, Any]] = None
-        if "haiku-5" in eff_model_id.lower() or "claude-5" in eff_model_id.lower():
+        if any(k in eff_model_id.lower() for k in ("haiku-5", "sonnet-5", "claude-5")):
             req_fields = {"output_config": {"effort": "low"}}
 
         vault.audit_logger.log_event(

@@ -18,7 +18,11 @@
 
   const templateSelect = document.getElementById("template-select");
   const templateFileInput = document.getElementById("template-file-input");
-  const FIXED_BEDROCK_MODEL = "us.anthropic.claude-haiku-5-5";
+  const bedrockSelect = document.getElementById("bedrock-select");
+  const DEFAULT_BEDROCK_MODEL_UI = "us.anthropic.claude-sonnet-5-5";
+  function getSelectedBedrockModel() {
+    return (bedrockSelect && bedrockSelect.value) ? bedrockSelect.value : DEFAULT_BEDROCK_MODEL_UI;
+  }
   const metaName = document.getElementById("meta-name");
   const metaRecord = document.getElementById("meta-record");
   const metaDob = document.getElementById("meta-dob");
@@ -137,6 +141,20 @@
         }
         if (prevTpl && Array.from(templateSelect.options).some((o) => o.value === prevTpl)) {
           templateSelect.value = prevTpl;
+        }
+      }
+
+      if (bedrockSelect && Array.isArray(data.bedrock_models) && data.bedrock_models.length > 0) {
+        const prevModel = bedrockSelect.value;
+        bedrockSelect.innerHTML = "";
+        for (const bm of data.bedrock_models) {
+          const opt = document.createElement("option");
+          opt.value = bm.id;
+          opt.textContent = bm.label;
+          bedrockSelect.appendChild(opt);
+        }
+        if (prevModel && Array.from(bedrockSelect.options).some((o) => o.value === prevModel)) {
+          bedrockSelect.value = prevModel;
         }
       }
 
@@ -444,8 +462,8 @@
           patient_meta: patientMeta,
           explicit_prior_doc_id: metaRecord.value.trim() || null,
           apply_template_defaults: chkTplDefaults.checked,
-          bedrock_model_id: FIXED_BEDROCK_MODEL,
-          use_bedrock: true,
+          bedrock_model_id: getSelectedBedrockModel(),
+          use_bedrock: getSelectedBedrockModel() !== "offline_fallback",
           asr_review_flags: lastResult?.review_flags || [],
           low_conf_spans: lastResult?.low_conf_spans || [],
         }),
@@ -514,7 +532,7 @@
     pendingRepairs = Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : [];
     const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
     const rejected = Array.isArray(data.rejected_repairs) ? data.rejected_repairs : [];
-    const modelLabel = data.model_id || FIXED_BEDROCK_MODEL;
+    const modelLabel = data.model_id || getSelectedBedrockModel();
 
     repairList.innerHTML = "";
     repairSummary.textContent = `${titleLabel} (${modelLabel}): ${pendingRepairs.length} suggestion(s) · ${abstained.length} abstained · ${rejected.length} blocked`;
@@ -648,6 +666,11 @@
 
   async function runTranscriptReview(endpoint, payload, triggerBtn, busyLabel, titleLabel) {
     if (!hasCleanTranscript()) return;
+    if (getSelectedBedrockModel() === "offline_fallback") {
+      errBanner.textContent = `Select a Bedrock LLM model (e.g., Claude Sonnet 5.5 or Amazon Nova Pro) for ${titleLabel.toLowerCase()}.`;
+      errBanner.classList.remove("hidden");
+      return;
+    }
     errBanner.classList.add("hidden");
     const oldLabel = triggerBtn.textContent;
     if (repairBtn) repairBtn.disabled = true;
@@ -686,7 +709,7 @@
           asr_review_flags: lastResult?.review_flags || [],
           n_best_hypotheses: lastResult?.n_best_segments || [],
           patient_meta: collectPatientMeta(),
-          bedrock_model_id: FIXED_BEDROCK_MODEL,
+          bedrock_model_id: getSelectedBedrockModel(),
           mode: "suggest",
           context_window: 1,
         },
@@ -706,7 +729,7 @@
           transcript: transcriptText,
           n_best_hypotheses: lastResult?.n_best_segments || [],
           patient_meta: collectPatientMeta(),
-          bedrock_model_id: FIXED_BEDROCK_MODEL,
+          bedrock_model_id: getSelectedBedrockModel(),
         },
         proofreadBtn,
         "Proofreading...",

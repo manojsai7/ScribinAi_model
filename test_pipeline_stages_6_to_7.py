@@ -572,3 +572,58 @@ def test_surgical_cost_letter_continuation_header_and_conditions():
     assert any("lumbar disc disruption L4-L5" in ln for ln in body_lines)
     assert any("$75,000" in ln for ln in body_lines)
     assert any("Please contact our office for scheduling." == ln for ln in body_lines)
+
+
+def test_bedrock_model_options_order_and_sonnet_nova_temperature(monkeypatch):
+    import sys
+    import types
+    from fastapi.testclient import TestClient
+    import app as web_app
+    import pipeline.structurer as st_mod
+
+    monkeypatch.setenv("SCRIBIN_REQUIRE_API_KEY", "false")
+    client = TestClient(web_app.app)
+    r_h = client.get("/api/health")
+    assert r_h.status_code == 200
+    models = r_h.json()["bedrock_models"]
+    ids = [m["id"] for m in models]
+
+    assert ids[0] == "us.anthropic.claude-sonnet-5-5"
+    assert ids[1] == "us.amazon.nova-pro-v1:0"
+    assert "us.anthropic.claude-haiku-5-5" in ids
+    assert "offline_fallback" in ids
+    assert all(not mid.startswith("global.") for mid in ids)
+
+    # Verify pricing entries exist for both new top models
+    assert "us.anthropic.claude-sonnet-5-5" in st_mod.MODEL_PRICE_PER_1M
+    assert "us.amazon.nova-pro-v1:0" in st_mod.MODEL_PRICE_PER_1M
+
+    seen_cfgs = []
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            seen_cfgs.append((kwargs["modelId"], dict(kwargs.get("inferenceConfig") or {})))
+            return {
+                "output": {"message": {"content": [{"toolUse": {"input": {"sections": {}}}}]}},
+                "usage": {"inputTokens": 100, "outputTokens": 50},
+                "stopReason": "tool_use",
+            }
+
+    class FakeSession:
+        def __init__(self, **kw):
+            pass
+
+        def client(self, *a, **kw):
+            return FakeClient()
+
+    fake_boto3 = types.ModuleType("boto3")
+    fake_boto3.Session = FakeSession
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+
+    _, u_sonnet = st_mod._invoke_bedrock("us.anthropic.claude-sonnet-5-5", "sys", "usr", {"tools": []})
+    _, u_nova = st_mod._invoke_bedrock("us.amazon.nova-pro-v1:0", "sys", "usr", {"tools": []})
+
+    assert "temperature" not in seen_cfgs[0][1]
+    assert seen_cfgs[1][1].get("temperature") == 0.0
+    assert u_sonnet["estimated_cost_usd"] > 0
+    assert u_nova["estimated_cost_usd"] > 0

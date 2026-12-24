@@ -104,6 +104,8 @@ DEFAULT_BEDROCK_MODEL = "us.anthropic.claude-haiku-5-5"
 
 # US regional (+10% inference profile premium verified via AWS Cost Explorer) & Global rates per 1M tokens
 MODEL_PRICE_PER_1M: Dict[str, Tuple[float, float]] = {
+    "us.anthropic.claude-sonnet-5-5": (3.30, 16.50),  # Verify exact rate in AWS Cost Explorer
+    "us.amazon.nova-pro-v1:0": (0.88, 3.52),          # US regional +10% profile estimate; verify in Cost Explorer
     "us.anthropic.claude-haiku-4-5-20251001-v1:0": (1.10, 5.50),
     "global.anthropic.claude-haiku-4-5-20251001-v1:0": (1.00, 5.00),
     "us.anthropic.claude-haiku-5-5": (0.11, 0.55),
@@ -1132,7 +1134,7 @@ def _invoke_bedrock(
                 _BEDROCK_CLIENT_CACHE[cache_key] = client
 
     inf_cfg: Dict[str, Any] = {"maxTokens": int(max_tokens)}
-    if "haiku-5" not in model_id.lower() and "claude-5" not in model_id.lower():
+    if "haiku-5" not in model_id.lower() and "sonnet-5" not in model_id.lower() and "claude-5" not in model_id.lower():
         inf_cfg["temperature"] = 0.0
 
     converse_kw: Dict[str, Any] = {

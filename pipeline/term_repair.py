@@ -62,6 +62,33 @@ Rules:
 8. Return ONLY valid JSON matching the required schema—no markdown, no explanations outside JSON.
 """
 
+FULL_CONTEXT_PATCH_SYSTEM_PROMPT = """You are an expert US clinical transcription reviewer (orthopedic, spine, neurosurgery, and general medicine).
+Read the ENTIRE PHI-redacted transcript carefully, together with any "flagged_items" (Stage 5 medical-lexicon hints) and "acoustic_alternatives" (N-best ASR hypotheses), and return ONLY a compact JSON patch list fixing BOTH:
+  (A) MEDICAL & CLINICAL ERRORS: drug names, surgeries, procedures, anatomy, exam findings, reflexes, abbreviations, and diagnoses that are misspelled or clinically wrong in context (e.g., "noproxen" -> "naproxen", "nabaxin" -> "Robaxin", "brachialis" in a deep tendon reflex exam -> "brachioradialis", "label repair" in shoulder arthroscopy plan -> "labral repair", "HNT" -> "HEENT", "Advant" -> "Abdomen", "subacral medial perusectomy" -> "subarticular medial facetectomy", "middle and moderate relief" -> "minimal to moderate relief").
+  (B) GENERAL ASR & CLINICAL PHRASING ERRORS: homophones, broken syntax, or awkward ASR transcripts clarified by surrounding context (e.g., "Cheek Complaint" -> "Chief Complaint", "air bags were open" in an MVA history -> "airbags deployed", "EMS was arrived" -> "EMS arrived", "discussed to him" -> "discussed with him", "positive opinion of the sign" -> "positive impingement sign", "cross-arm medical test" -> "cross-arm adduction test").
+
+STRICT RULES:
+1. Do NOT rewrite the full transcript. Emit ONLY minimal differing "original" spans (1 to 8 words) copied EXACTLY verbatim from the transcript.
+2. Prefer verified matches from "flagged_items[].candidates" or "acoustic_alternatives" when they fit the surrounding clinical context.
+3. Classify each patch with "category": one of "medical_term", "drug_name", "procedure", "anatomy", "asr_homophone", "grammar", "general_phrasing".
+4. Provide a brief context-grounded "reason" explaining WHY the patch is correct based on cues in the transcript.
+5. NEVER touch [PHI_*] tokens.
+6. NEVER alter digits, dosages, units, dates, pain/strength scores, currency, spine levels (C3-4, L4-S1), or laterality (left/right/bilateral).
+7. NEVER flip negation or polarity ("no", "not", "none", "denies", "negative", "without").
+8. Do NOT rewrite already-correct prose purely for style. If uncertain between two plausible clinical procedures/terms, omit the patch or set "corrected" to null.
+9. Return ONLY valid JSON calling emit_term_repairs — no markdown or prose outside JSON.
+"""
+
+_PATCH_CATEGORIES = (
+    "medical_term",
+    "drug_name",
+    "procedure",
+    "anatomy",
+    "asr_homophone",
+    "grammar",
+    "general_phrasing",
+)
+
 NEGATION_WORDS: Set[str] = {
     "no", "not", "none", "denies", "denied", "negative", "without", "never", "absent",
 }
@@ -82,12 +109,15 @@ _TECHNICAL_MEDICAL_SUFFIX_RE = re.compile(
 )
 
 
+DEFAULT_TERM_REPAIR_MODEL = "us.anthropic.claude-sonnet-5-5"
+
+
 def get_term_repair_model(override: Optional[str] = None) -> str:
     """Resolve the Stage 3 Bedrock model ID at call time so env overrides work predictably."""
     if override and override.strip():
         return override.strip()
     env_model = os.environ.get("SCRIBIN_TERM_REPAIR_MODEL", "").strip()
-    return env_model or DEFAULT_BEDROCK_MODEL
+    return env_model or DEFAULT_TERM_REPAIR_MODEL
 
 
 def build_user_payload(
@@ -418,6 +448,7 @@ def _build_repair_tool_config() -> dict:
                                             "id": {"type": "integer"},
                                             "original": {"type": "string"},
                                             "corrected": {"type": ["string", "null"]},
+                                            "category": {"type": "string"},
                                             "confidence": {"type": "number"},
                                             "reason": {"type": "string"},
                                         },
@@ -817,6 +848,69 @@ def _span_exists_verbatim(haystack: str, needle: str) -> bool:
     return bool(re.search(f"{left_b}{pat}{right_b}", haystack, re.IGNORECASE))
 
 
+def build_full_context_patch_payload(
+    redacted_transcript: str,
+    flagged_items: Optional[List[Dict[str, Any]]] = None,
+    acoustic_alternatives: Optional[List[str]] = None,
+) -> str:
+    """Build single-call JSON payload combining full PHI-redacted transcript + Stage 5 hints + N-best."""
+    payload: Dict[str, Any] = {
+        "task": "single_pass_full_context_patch_review",
+        "transcript": redacted_transcript,
+        "instructions": (
+            "Return ONLY a compact JSON patch list fixing BOTH medical terminology and general ASR/phrasing errors "
+            "using full transcript context. Use flagged_items and acoustic_alternatives as hints. "
+            "Never alter numbers, doses, dates, spine levels, laterality, negations, or [PHI_*] tokens."
+        ),
+    }
+    if flagged_items:
+        payload["flagged_items"] = flagged_items
+    if acoustic_alternatives:
+        payload["acoustic_alternatives"] = acoustic_alternatives
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def apply_json_patches_inplace(original_text: str, patches: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]]:
+    """Apply validated non-overlapping verbatim JSON patches locally in Python (never mutating untouched text)."""
+    if not original_text or not patches:
+        return original_text, []
+    # Find non-overlapping match spans (prefer longest original first to avoid partial collisions)
+    ordered = sorted(
+        [p for p in patches if p.get("original") and (p.get("corrected") or p.get("replacement"))],
+        key=lambda x: len(str(x["original"])),
+        reverse=True,
+    )
+    planned: List[Tuple[int, int, str, Dict[str, Any]]] = []
+    occupied: List[Tuple[int, int]] = []
+    for p in ordered:
+        orig = str(p["original"]).strip()
+        rep = str(p.get("corrected") or p.get("replacement") or "").strip()
+        if not orig or not rep:
+            continue
+        left_b = r"(?<!\w)" if re.match(r"^\w", orig) else ""
+        right_b = r"(?!\w)" if re.search(r"\w$", orig) else ""
+        pat = r"\s+".join(re.escape(part) for part in orig.split())
+        for m in re.finditer(f"{left_b}{pat}{right_b}", original_text, re.IGNORECASE):
+            s, e = m.start(), m.end()
+            if any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied):
+                continue
+            planned.append((s, e, rep, p))
+            occupied.append((s, e))
+            break  # apply once per unique patch entry
+
+    if not planned:
+        return original_text, []
+
+    planned.sort(key=lambda item: item[0], reverse=True)
+    out = original_text
+    applied: List[Dict[str, Any]] = []
+    for s, e, rep, p in planned:
+        out = out[:s] + rep + out[e:]
+        applied.append(p)
+    applied.reverse()
+    return out, applied
+
+
 def proofread_transcript(
     cleaned_transcript: str,
     *,
@@ -831,10 +925,14 @@ def proofread_transcript(
     mode: str = "suggest",
     max_span_words: int = 8,
     n_best_hypotheses: Optional[List[dict]] = None,
+    low_conf_spans: Optional[List[dict]] = None,
+    asr_review_flags: Optional[List[dict]] = None,
+    include_medical: bool = True,
+    lexicon_path: Path | str = DEFAULT_LEXICON_PATH,
 ) -> Dict[str, Any]:
-    """Run opt-in, suggest-only, PHI-redacted full-transcript proofreading via AWS Bedrock."""
-    if mode != "suggest":
-        raise ValueError("proofread_transcript only supports mode='suggest'.")
+    """Single-call, PHI-redacted full-context JSON-patch reviewer (general + medical terms)."""
+    if mode not in ("suggest", "apply_patches"):
+        raise ValueError("proofread_transcript mode must be 'suggest' or 'apply_patches'.")
     if require_baa_ack and os.environ.get("SCRIBIN_AWS_BAA_CONFIRMED", "").strip().lower() not in ("1", "true", "yes"):
         raise RuntimeError(
             "AWS BAA confirmation required: set SCRIBIN_AWS_BAA_CONFIRMED=true before calling external Bedrock APIs."
@@ -845,7 +943,9 @@ def proofread_transcript(
         return {
             "original_transcript": cleaned_transcript,
             "repaired_text": cleaned_transcript,
+            "patched_preview": cleaned_transcript,
             "mode": mode,
+            "include_medical": include_medical,
             "suggestions": [],
             "applied_repairs": [],
             "rejected_repairs": [],
@@ -870,6 +970,38 @@ def proofread_transcript(
             residual_phi,
             exclude_text=redacted_text,
         )
+
+        # Combine Stage 5 medical candidates & context-collision hints into the SAME single call
+        flagged_payload: List[Dict[str, Any]] = []
+        if include_medical:
+            try:
+                lex_data = load_medical_lexicon(str(lexicon_path))
+                lex_vocab_low = {str(k).lower() for k in lex_data.get("single_terms", {})} | {
+                    str(p).lower() for p in lex_data.get("multi_phrases", {})
+                }
+            except Exception:
+                lex_vocab_low = set()
+            flagged_terms, _ = _collect_flagged_terms(
+                low_conf_spans,
+                asr_review_flags,
+                cleaned_transcript=cleaned_transcript,
+                enable_context_triggers=True,
+            )
+            for idx_f, ft in enumerate(flagged_terms[:40], 1):
+                red_term = vault.redact_value(sid, ft["term"])
+                residual_phi.update(detect_residual_phi(str(red_term)))
+                cands = [
+                    str(c)
+                    for c in (ft.get("candidates") or [])
+                    if (str(c).lower() in lex_vocab_low or len(str(c)) >= 4)
+                ][:5]
+                flagged_payload.append({
+                    "id": idx_f,
+                    "span": red_term,
+                    "reason": ft.get("reason", "asr_flag"),
+                    "candidates": cands,
+                })
+
         if residual_phi:
             vault.audit_logger.log_event(
                 "BEDROCK_BLOCKED_PHI",
@@ -879,7 +1011,9 @@ def proofread_transcript(
             return {
                 "original_transcript": cleaned_transcript,
                 "repaired_text": cleaned_transcript,
+                "patched_preview": cleaned_transcript,
                 "mode": mode,
+                "include_medical": include_medical,
                 "suggestions": [],
                 "applied_repairs": [],
                 "rejected_repairs": [],
@@ -892,10 +1026,26 @@ def proofread_transcript(
                 "status": "NEEDS_REVIEW",
             }
 
-        user_prompt = build_proofread_payload(redacted_text, acoustic_alternatives=acoustic_alts)
-        req_fields: Optional[Dict[str, Any]] = None
-        if any(k in eff_model_id.lower() for k in ("haiku-5", "sonnet-5", "claude-5")):
-            req_fields = {"output_config": {"effort": "low"}}
+        if include_medical:
+            sys_prompt = FULL_CONTEXT_PATCH_SYSTEM_PROMPT
+            user_prompt = build_full_context_patch_payload(
+                redacted_text,
+                flagged_items=flagged_payload or None,
+                acoustic_alternatives=acoustic_alts or None,
+            )
+            max_toks = 2048
+            req_fields = None  # Full context reasoning — NO forced effort="low"!
+            tpl_tag = "transcript_full_context_patch"
+        else:
+            sys_prompt = PROOFREAD_SYSTEM_PROMPT
+            user_prompt = build_proofread_payload(redacted_text, acoustic_alternatives=acoustic_alts)
+            max_toks = 1536
+            req_fields = (
+                {"output_config": {"effort": "low"}}
+                if any(k in eff_model_id.lower() for k in ("haiku-5", "sonnet-5", "claude-5"))
+                else None
+            )
+            tpl_tag = "transcript_proofread_full"
 
         vault.audit_logger.log_event(
             "BEDROCK_REQUEST",
@@ -903,7 +1053,7 @@ def proofread_transcript(
             meta={
                 "model_id": eff_model_id,
                 "region": region_name,
-                "template_id": "transcript_proofread_full",
+                "template_id": tpl_tag,
                 "mode": mode,
                 "token_count": len(redacted_text.split()),
             },
@@ -911,7 +1061,7 @@ def proofread_transcript(
         invoke_kw: Dict[str, Any] = {
             "region_name": region_name,
             "profile_name": profile_name,
-            "max_tokens": 1536,
+            "max_tokens": max_toks,
             "endpoint_url": endpoint_url,
         }
         if req_fields is not None:
@@ -919,7 +1069,7 @@ def proofread_transcript(
         try:
             raw_out, usage = _invoke_bedrock(
                 eff_model_id,
-                PROOFREAD_SYSTEM_PROMPT,
+                sys_prompt,
                 user_prompt,
                 _build_repair_tool_config(),
                 **invoke_kw,
@@ -929,7 +1079,7 @@ def proofread_transcript(
                 invoke_kw.pop("additional_model_request_fields", None)
                 raw_out, usage = _invoke_bedrock(
                     eff_model_id,
-                    PROOFREAD_SYSTEM_PROMPT,
+                    sys_prompt,
                     user_prompt,
                     _build_repair_tool_config(),
                     **invoke_kw,
@@ -953,7 +1103,10 @@ def proofread_transcript(
             raw_corr = prop.get("corrected")
             rep = "" if raw_corr is None else str(raw_corr).strip()
             conf = float(prop.get("confidence", 0.0) or 0.0)
-            rationale = str(prop.get("reason") or "proofread_fix").strip()
+            rationale = str(prop.get("reason") or "context_patch").strip()
+            category = str(prop.get("category") or ("general_phrasing" if include_medical else "asr_homophone")).strip().lower()
+            if category not in _PATCH_CATEGORIES:
+                category = "medical_term" if include_medical and category in ("medical", "clinical", "term") else "general_phrasing"
 
             if raw_corr is None or not rep:
                 abstained.append({
@@ -961,6 +1114,7 @@ def proofread_transcript(
                     "original": orig,
                     "proposed_term": "",
                     "corrected": None,
+                    "category": category,
                     "disposition": "no_change",
                     "confidence": conf,
                     "rationale": rationale,
@@ -991,6 +1145,7 @@ def proofread_transcript(
                 "replacement": rep,
                 "proposed_term": rep,
                 "corrected": rep,
+                "category": category,
                 "disposition": "propose_change",
                 "confidence": conf,
                 "reason": rej or rationale,
@@ -1001,13 +1156,23 @@ def proofread_transcript(
             else:
                 suggestions.append(entry)
 
+        patched_preview, preview_applied = apply_json_patches_inplace(cleaned_transcript, suggestions)
+        if mode == "apply_patches":
+            repaired_text = patched_preview
+            applied_repairs = preview_applied
+        else:
+            repaired_text = cleaned_transcript
+            applied_repairs = []
+
         status = "NEEDS_REVIEW" if (rejected or suggestions or abstained) else "PASS"
         return {
             "original_transcript": cleaned_transcript,
-            "repaired_text": cleaned_transcript,
+            "repaired_text": repaired_text,
+            "patched_preview": patched_preview,
             "mode": mode,
+            "include_medical": include_medical,
             "suggestions": suggestions,
-            "applied_repairs": [],
+            "applied_repairs": applied_repairs,
             "rejected_repairs": rejected,
             "abstained_reviews": abstained,
             "sent_sentence_count": len(all_sents),

@@ -489,7 +489,7 @@ def test_system_prompt_payload_schema_null_abstention_and_low_effort(tmp_path, m
 
 def test_get_term_repair_model_reads_env_at_call_time(monkeypatch):
     monkeypatch.delenv("SCRIBIN_TERM_REPAIR_MODEL", raising=False)
-    assert tr_mod.get_term_repair_model() == st_mod.DEFAULT_BEDROCK_MODEL
+    assert tr_mod.get_term_repair_model() == tr_mod.DEFAULT_TERM_REPAIR_MODEL
 
     monkeypatch.setenv("SCRIBIN_TERM_REPAIR_MODEL", "us.amazon.nova-lite-v1:0")
     assert tr_mod.get_term_repair_model() == "us.amazon.nova-lite-v1:0"
@@ -855,3 +855,99 @@ def test_nbest_fails_closed_on_residual_phi(tmp_path, monkeypatch):
     )
     assert res["model_id"] == "blocked_residual_phi"
     assert res["status"] == "NEEDS_REVIEW"
+
+
+def test_single_call_full_context_patch_medical_and_general(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        seen["sys"] = sys_p
+        seen["usr"] = json.loads(usr_p)
+        seen["kw"] = kw
+        return (
+            {
+                "corrections": [
+                    {
+                        "id": 1,
+                        "original": "air bags were open",
+                        "corrected": "airbags deployed",
+                        "category": "general_phrasing",
+                        "confidence": 0.94,
+                        "reason": "Standard MVA phrasing from accident context",
+                    },
+                    {
+                        "id": 2,
+                        "original": "brachialis",
+                        "corrected": "brachioradialis",
+                        "category": "anatomy",
+                        "confidence": 0.93,
+                        "reason": "Listed among upper-extremity deep tendon reflexes",
+                    },
+                    {
+                        "id": 3,
+                        "original": "noproxen",
+                        "corrected": "naproxen",
+                        "category": "drug_name",
+                        "confidence": 0.97,
+                        "reason": "Lexicon match for NSAID medication",
+                    },
+                    # Protected values MUST still be blocked!
+                    {
+                        "id": 4,
+                        "original": "500 mg",
+                        "corrected": "250 mg",
+                        "category": "drug_name",
+                        "confidence": 0.99,
+                        "reason": "dose_change_attempt",
+                    },
+                    {
+                        "id": 5,
+                        "original": "no known drug allergies",
+                        "corrected": "drug allergies",
+                        "category": "medical_term",
+                        "confidence": 0.99,
+                        "reason": "negation_flip_attempt",
+                    },
+                ]
+            },
+            {"input_tokens": 180, "output_tokens": 95, "latency_sec": 0.4, "estimated_cost_usd": 0.0021},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    tx = (
+        "Patient was in an accident and air bags were open. "
+        "Allergies: no known drug allergies. "
+        "Reflexes: biceps 2+, brachialis 2+. "
+        "Takes noproxen 500 mg daily."
+    )
+    # 1. Default suggest mode keeps original text untouched and provides patched_preview
+    res_s = tr_mod.proofread_transcript(
+        tx,
+        asr_review_flags=[{"action": "flagged", "original": "noproxen", "details": {"candidates": ["naproxen"]}}],
+        bedrock_model_id="us.anthropic.claude-sonnet-5-5",
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert seen["sys"] == tr_mod.FULL_CONTEXT_PATCH_SYSTEM_PROMPT
+    assert "additional_model_request_fields" not in seen["kw"]  # NO forced effort="low"!
+    assert "flagged_items" in seen["usr"]
+    assert res_s["mode"] == "suggest"
+    assert res_s["repaired_text"] == tx
+    assert len(res_s["suggestions"]) == 3
+    assert len(res_s["rejected_repairs"]) == 2
+    assert "airbags deployed" in res_s["patched_preview"]
+    assert "brachioradialis" in res_s["patched_preview"]
+    assert "naproxen" in res_s["patched_preview"]
+    assert "500 mg" in res_s["patched_preview"]
+    assert "no known drug allergies" in res_s["patched_preview"]
+
+    # 2. Explicit apply_patches mode applies validated patches in-place while preserving original_transcript
+    res_a = tr_mod.proofread_transcript(
+        tx,
+        asr_review_flags=[{"action": "flagged", "original": "noproxen", "details": {"candidates": ["naproxen"]}}],
+        bedrock_model_id="us.anthropic.claude-sonnet-5-5",
+        mode="apply_patches",
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res_a["original_transcript"] == tx
+    assert res_a["repaired_text"] == res_s["patched_preview"]
+    assert len(res_a["applied_repairs"]) == 3

@@ -1137,18 +1137,24 @@ def _invoke_bedrock(
     if "haiku-5" not in model_id.lower() and "sonnet-5" not in model_id.lower() and "claude-5" not in model_id.lower():
         inf_cfg["temperature"] = 0.0
 
+    eff_tool_cfg = tool_cfg
+    if isinstance(tool_cfg, dict) and "toolChoice" in tool_cfg and "sonnet-5" in model_id.lower():
+        tc = tool_cfg.get("toolChoice") or {}
+        if "tool" in tc or "any" in tc:
+            eff_tool_cfg = {**tool_cfg, "toolChoice": {"auto": {}}}
+
     converse_kw: Dict[str, Any] = {
         "modelId": model_id,
         "system": [{"text": system_prompt}],
         "messages": [{"role": "user", "content": [{"text": user_prompt}]}],
-        "toolConfig": tool_cfg,
+        "toolConfig": eff_tool_cfg,
         "inferenceConfig": inf_cfg,
     }
     if additional_model_request_fields:
         converse_kw["additionalModelRequestFields"] = dict(additional_model_request_fields)
 
     t0 = time.time()
-    for _attempt in range(3):
+    for _attempt in range(4):
         try:
             resp = client.converse(**converse_kw)
             break
@@ -1157,6 +1163,16 @@ def _invoke_bedrock(
             if "temperature" in inf_cfg and "temperature" in err_low:
                 inf_cfg.pop("temperature", None)
                 continue
+            if "tool_choice" in err_low and isinstance(converse_kw.get("toolConfig"), dict):
+                cur_tc = converse_kw["toolConfig"].get("toolChoice") or {}
+                if "tool" in cur_tc or "any" in cur_tc:
+                    converse_kw["toolConfig"] = {**converse_kw["toolConfig"], "toolChoice": {"auto": {}}}
+                    continue
+                if "toolChoice" in converse_kw["toolConfig"]:
+                    new_tc = dict(converse_kw["toolConfig"])
+                    new_tc.pop("toolChoice", None)
+                    converse_kw["toolConfig"] = new_tc
+                    continue
             if "additionalModelRequestFields" in converse_kw and (
                 "output_config" in err_low
                 or "effort" in err_low

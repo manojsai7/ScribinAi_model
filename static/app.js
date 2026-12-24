@@ -535,7 +535,12 @@
     const modelLabel = data.model_id || getSelectedBedrockModel();
 
     repairList.innerHTML = "";
-    repairSummary.textContent = `${titleLabel} (${modelLabel}): ${pendingRepairs.length} suggestion(s) · ${abstained.length} abstained · ${rejected.length} blocked`;
+    const u = data.usage || {};
+    const tokTag = (u.input_tokens || u.output_tokens)
+      ? ` · ${u.input_tokens || 0} in / ${u.output_tokens || 0} out`
+      : "";
+    const costTag = (u.estimated_cost_usd != null) ? ` · $${Number(u.estimated_cost_usd).toFixed(4)}` : "";
+    repairSummary.textContent = `${titleLabel} (${modelLabel}): ${pendingRepairs.length} patch(es) · ${abstained.length} abstained · ${rejected.length} blocked${tokTag}${costTag}`;
     repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.length < 2);
 
     if (pendingRepairs.length === 0) {
@@ -569,7 +574,8 @@
       const meta = document.createElement("div");
       meta.className = "repair-meta";
       const pct = s.confidence != null ? `${Math.round(s.confidence * 100)}%` : "--";
-      meta.textContent = `conf ${pct} · ${s.rationale || s.reason || "context repair"}`;
+      const catTag = s.category ? `[${s.category}] · ` : "";
+      meta.textContent = `${catTag}conf ${pct} · ${s.rationale || s.reason || "context patch"}`;
       diff.appendChild(pair);
       diff.appendChild(meta);
 
@@ -727,13 +733,17 @@
         "/api/proofread-transcript",
         {
           transcript: transcriptText,
+          low_conf_spans: lastResult?.low_conf_spans || [],
+          asr_review_flags: lastResult?.review_flags || [],
           n_best_hypotheses: lastResult?.n_best_segments || [],
           patient_meta: collectPatientMeta(),
           bedrock_model_id: getSelectedBedrockModel(),
+          include_medical: true,
+          mode: "suggest",
         },
         proofreadBtn,
-        "Proofreading...",
-        "Proofread",
+        "Reviewing...",
+        "Smart Review",
       );
     });
   }

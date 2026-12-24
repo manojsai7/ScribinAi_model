@@ -105,6 +105,9 @@ DEFAULT_BEDROCK_MODEL = "us.anthropic.claude-haiku-5-5"
 # US regional (+10% inference profile premium verified via AWS Cost Explorer) & Global rates per 1M tokens
 MODEL_PRICE_PER_1M: Dict[str, Tuple[float, float]] = {
     "us.anthropic.claude-sonnet-5-5": (3.30, 16.50),  # Verify exact rate in AWS Cost Explorer
+    "us.anthropic.claude-sonnet-4-6": (3.30, 16.50),
+    "us.anthropic.claude-sonnet-5-6": (3.30, 16.50),  # Verify exact rate in AWS Cost Explorer
+    "us.anthropic.claude-sonnet-5": (3.30, 16.50),    # Verify exact rate in AWS Cost Explorer
     "us.amazon.nova-pro-v1:0": (0.88, 3.52),          # US regional +10% profile estimate; verify in Cost Explorer
     "us.anthropic.claude-haiku-4-5-20251001-v1:0": (1.10, 5.50),
     "global.anthropic.claude-haiku-4-5-20251001-v1:0": (1.00, 5.00),

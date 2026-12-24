@@ -989,3 +989,106 @@ def test_json_patch_edge_cases_repeated_terms_bad_confidence_and_special_chars(t
     # Bad string confidence safely coerced to 0.0 and rejected by threshold (never crashed 500)
     assert any(r["original"] == "noproxen" and r["reason"] == "below_confidence_threshold" for r in res["rejected_repairs"])
     assert any(r["original"] == "neck pain" and r["reason"] == "noop_edit" for r in res["rejected_repairs"])
+
+
+def test_bug_tr_1_to_7_affix_trim_stopword_case_overlap_and_offline_guard(tmp_path, monkeypatch):
+    # BUG-TR-6: offline_fallback rejected explicitly
+    with pytest.raises(ValueError, match="offline_fallback"):
+        tr_mod.get_term_repair_model("offline_fallback")
+
+    # BUG-TR-2: _trim_unchanged_affixes strips unchanged anchors safely
+    assert tr_mod._trim_unchanged_affixes("from over 15 mg daily", "for Mobic 15 mg daily") == ("from over", "for Mobic")
+    assert tr_mod._trim_unchanged_affixes("left label repair", "left labral repair") == ("label", "labral")
+    # Guard: never strip a dose anchor when diff only changes dosing unit/frequency
+    assert tr_mod._trim_unchanged_affixes("15 mg daily", "15 mg bid") == ("15 mg daily", "15 mg bid")
+
+    # BUG-TR-4: case-preserving in-place replacement
+    patched, applied = tr_mod.apply_json_patches_inplace(
+        "Noproxen was taken. Also noproxen helped.",
+        [{"original": "noproxen", "corrected": "naproxen"}],
+    )
+    assert patched == "Naproxen was taken. Also naproxen helped."
+    assert len(applied) == 1
+
+    # BUG-TR-1, 2, 3, 5 in proofread_transcript
+    seen_payloads = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        seen_payloads.append(usr_p)
+        return (
+            {
+                "corrections": [
+                    {"id": 1, "original": "from over 15 mg daily", "corrected": "for Mobic 15 mg daily", "category": "drug_name", "confidence": 0.92, "reason": "nbest_drug"},
+                    {"id": 2, "original": "from", "corrected": "for", "category": "grammar", "confidence": 0.90, "reason": "bad_stopword"},
+                    {"id": 3, "original": "over", "corrected": "Mobic", "category": "drug_name", "confidence": 0.85, "reason": "dup_subspan"},
+                    {"id": 4, "original": "left label repair", "corrected": "left labral repair", "category": "procedure", "confidence": 0.93, "reason": "ortho_proc"},
+                    {"id": 5, "original": "neck pain", "corrected": "left neck pain", "category": "anatomy", "confidence": 0.95, "reason": "laterality_insert"},
+                    {"id": 6, "original": "no known drug allergies", "corrected": "drug allergies", "category": "medical_term", "confidence": 0.99, "reason": "negation_flip"},
+                    {"id": 7, "original": "noproxen 500 mg daily", "corrected": "noproxen 500 mg bid", "category": "drug_name", "confidence": 0.95, "reason": "freq_change"},
+                ]
+            },
+            {"input_tokens": 120, "output_tokens": 80, "latency_sec": 0.2, "estimated_cost_usd": 0.001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    tx = (
+        "Patient takes gabapentn daily from over 15 mg daily and noproxen 500 mg daily. "
+        "Allergies: no known drug allergies. Plan: left label repair for neck pain."
+    )
+    res = tr_mod.proofread_transcript(
+        tx,
+        bedrock_model_id="us.anthropic.claude-sonnet-5-5",
+        mode="suggest",
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl")),
+    )
+    assert res["min_confidence"] == 0.70
+    assert res["repaired_text"] == tx  # suggest mode never mutates
+    # BUG-TR-1: local lexicon OOV trigger discovered 'gabapentn' automatically
+    assert "gabapentn" in seen_payloads[0]
+    # BUG-TR-2: trimmed valid edits accepted
+    sugg_origs = {s["original"] for s in res["suggestions"]}
+    assert "from over" in sugg_origs
+    assert "label" in sugg_origs
+    # BUG-TR-3 & safety gates: stopword, laterality insert, negation flip, frequency change rejected
+    rej_reasons = {(r["original"], r["reason"]) for r in res["rejected_repairs"]}
+    assert ("from", "single_word_stopword_needs_context") in rej_reasons
+    assert ("neck pain", "touches_protected_clinical_value") in rej_reasons
+    assert ("no known drug allergies", "touches_negation") in rej_reasons
+    assert any("freq_change" == r.get("rationale") and r["reason"] == "touches_protected_clinical_value" for r in res["rejected_repairs"])
+
+
+def test_bedrock_dropdown_pricing_and_endpoint_validation(monkeypatch):
+    import app as web_app
+    from fastapi.testclient import TestClient
+    import pipeline.structurer as st_mod
+
+    # Every non-offline model in BEDROCK_MODEL_OPTIONS has a non-zero price entry
+    ids = [m["id"] for m in web_app.BEDROCK_MODEL_OPTIONS]
+    assert ids[0] == "us.anthropic.claude-sonnet-5-5"
+    assert ids[1] == "us.amazon.nova-pro-v1:0"
+    assert "us.anthropic.claude-sonnet-4-5-20250929-v1:0" not in ids
+    for mid in ids:
+        if mid == "offline_fallback":
+            continue
+        assert mid in st_mod.MODEL_PRICE_PER_1M, f"Missing price entry for {mid}"
+        assert st_mod.MODEL_PRICE_PER_1M[mid][0] > 0
+
+    client = TestClient(web_app.app)
+    r_bad_model = client.post(
+        "/api/proofread-transcript",
+        json={"transcript": "Patient has neck pain.", "bedrock_model_id": "offline_fallback"},
+    )
+    assert r_bad_model.status_code == 400
+
+    r_bad_conf = client.post(
+        "/api/proofread-transcript",
+        json={"transcript": "Patient has neck pain.", "min_confidence": 1.5},
+    )
+    assert r_bad_conf.status_code == 422
+
+    r_bad_conf2 = client.post(
+        "/api/repair-terms",
+        json={"transcript": "Patient has neck pain.", "min_confidence": -0.1},
+    )
+    assert r_bad_conf2.status_code == 422
+

@@ -50,7 +50,6 @@
   const tabAudit = document.getElementById("tab-audit");
   const tabRaw = document.getElementById("tab-raw");
   const tabSegs = document.getElementById("tab-segments");
-  const repairBtn = document.getElementById("repair-btn");
   const proofreadBtn = document.getElementById("proofread-btn");
   const repairPanel = document.getElementById("repair-panel");
   const repairSummary = document.getElementById("repair-summary");
@@ -73,6 +72,7 @@
   let lastResult = null;
   let lastGenerated = null;
   let pendingRepairs = [];
+  let acceptedReviews = [];
   let mediaRecorder = null;
   let audioChunks = [];
   let timerInterval = null;
@@ -303,9 +303,10 @@
     btn.addEventListener("click", () => activateTab(btn.dataset.tab));
   });
 
-  tabClean.addEventListener("input", () => {
-    genBtn.disabled = tabClean.textContent.trim().length === 0;
-  });
+  function getCleanTranscriptText() {
+    if (!tabClean) return "";
+    return (tabClean.innerText || tabClean.textContent || "").replace(/\r\n?/g, "\n");
+  }
 
   function renderAuditPanel(asrData, genData) {
     tabAudit.innerHTML = "";
@@ -326,6 +327,16 @@
         const cls = a.action === "dropped" ? "badge-drop" : (a.action === "flagged" ? "badge-flag" : "badge-dictated");
         addRow(cls, `${a.stage}:${a.action}`, `${a.reason} | "${a.original}"${a.replacement ? ` -> "${a.replacement}"` : ""}`);
       }
+    }
+
+    for (const ar of acceptedReviews) {
+      const pct = ar.confidence != null ? ` (${Math.round(ar.confidence * 100)}%)` : "";
+      const cat = ar.category ? `[${ar.category}] ` : "";
+      addRow(
+        "badge-dictated",
+        "smart_review:accepted",
+        `${cat}"${ar.original}" -> "${ar.replacement}"${pct}${ar.rationale ? ` | ${ar.rationale}` : ""}`,
+      );
     }
 
     if (genData) {
@@ -416,11 +427,11 @@
         tabSegs.appendChild(row);
       }
 
+      acceptedReviews = [];
       renderAuditPanel(data, null);
       if (repairPanel) repairPanel.classList.add("hidden");
       if (repairList) repairList.innerHTML = "";
       pendingRepairs = [];
-      if (repairBtn) repairBtn.disabled = false;
       if (proofreadBtn) proofreadBtn.disabled = false;
       copyBtn.disabled = false;
       downloadBtn.disabled = false;
@@ -438,7 +449,7 @@
   });
 
   genBtn.addEventListener("click", async () => {
-    const transcriptText = tabClean.textContent.trim();
+    const transcriptText = getCleanTranscriptText().trim();
     if (!transcriptText) return;
     errBanner.classList.add("hidden");
     genBtn.disabled = true;
@@ -514,15 +525,36 @@
     return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  function buildRepairRegex(original) {
+    const trimmed = String(original || "").trim();
+    if (!trimmed) return null;
+    const leftBound = /^\w/.test(trimmed) ? "(?<!\\w)" : "";
+    const rightBound = /\w$/.test(trimmed) ? "(?!\\w)" : "";
+    const pattern = trimmed.split(/\s+/).map(escapeRegex).join("\\s+");
+    return new RegExp(`${leftBound}${pattern}${rightBound}`, "gi");
+  }
+
+  function preserveMatchCase(matched, orig, rep) {
+    if (!matched || !orig || !rep) return rep;
+    const origFirstLower = /^[a-z]/.test(orig);
+    const repFirstLower = /^[a-z]/.test(rep);
+    const matchedFirstUpper = /^[A-Z]/.test(matched);
+    const matchedAllUpper = matched === matched.toUpperCase() && /[A-Z]/.test(matched);
+    if (origFirstLower && repFirstLower && matchedFirstUpper && !matchedAllUpper) {
+      return rep[0].toUpperCase() + rep.slice(1);
+    }
+    return rep;
+  }
+
   function applyRepairToTranscript(original, replacement) {
-    if (!original || !replacement) return false;
-    const cur = tabClean.textContent || "";
-    const leftBound = /^\w/.test(original) ? "(?<!\\w)" : "";
-    const rightBound = /\w$/.test(original) ? "(?!\\w)" : "";
-    const rx = new RegExp(`${leftBound}${escapeRegex(original)}${rightBound}`, "gi");
-    if (!rx.test(cur)) return false;
+    const orig = String(original || "").trim();
+    const rep = String(replacement || "").trim();
+    if (!orig || !rep || !tabClean) return false;
+    const cur = getCleanTranscriptText();
+    const rx = buildRepairRegex(orig);
+    if (!rx || !rx.test(cur)) return false;
     rx.lastIndex = 0;
-    const updated = cur.replace(rx, () => replacement);
+    const updated = cur.replace(rx, (matched) => preserveMatchCase(matched, orig, rep));
     tabClean.classList.remove("empty-state");
     tabClean.textContent = updated;
     if (lastResult) lastResult.clean_text = updated;
@@ -534,6 +566,7 @@
     const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
     const rejected = Array.isArray(data.rejected_repairs) ? data.rejected_repairs : [];
     const modelLabel = data.model_id || getSelectedBedrockModel();
+    const minConfPct = Math.round(((data.min_confidence != null ? data.min_confidence : 0.70)) * 100);
 
     repairList.innerHTML = "";
     const u = data.usage || {};
@@ -541,7 +574,7 @@
       ? ` · ${u.input_tokens || 0} in / ${u.output_tokens || 0} out`
       : "";
     const costTag = (u.estimated_cost_usd != null) ? ` · $${Number(u.estimated_cost_usd).toFixed(4)}` : "";
-    repairSummary.textContent = `${titleLabel} (${modelLabel}): ${pendingRepairs.length} patch(es) · ${abstained.length} abstained · ${rejected.length} blocked${tokTag}${costTag}`;
+    repairSummary.textContent = `${titleLabel} (${modelLabel} · min conf ${minConfPct}%): ${pendingRepairs.length} patch(es) · ${abstained.length} abstained · ${rejected.length} blocked${tokTag}${costTag}`;
     repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.length < 2);
 
     if (pendingRepairs.length === 0) {
@@ -588,12 +621,23 @@
       acceptBtn.textContent = "Accept";
       acceptBtn.addEventListener("click", () => {
         if (s._done) return;
-        const ok = applyRepairToTranscript(s.original, s.replacement || s.proposed_term || s.corrected || "");
+        const repText = s.replacement || s.proposed_term || s.corrected || "";
+        const ok = applyRepairToTranscript(s.original, repText);
         s._done = true;
         row.classList.add("applied");
         acceptBtn.textContent = ok ? "Applied" : "Not found";
         acceptBtn.disabled = true;
         dismissBtn.disabled = true;
+        if (ok) {
+          acceptedReviews.push({
+            original: s.original,
+            replacement: repText,
+            confidence: s.confidence,
+            category: s.category || "context_patch",
+            rationale: s.rationale || s.reason || "",
+          });
+          renderAuditPanel(lastResult, lastGenerated);
+        }
         repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.filter((x) => !x._done).length < 2);
       });
 
@@ -611,6 +655,9 @@
       btns.appendChild(dismissBtn);
       row.appendChild(diff);
       row.appendChild(btns);
+      s._row = row;
+      s._acceptBtn = acceptBtn;
+      s._dismissBtn = dismissBtn;
       repairList.appendChild(row);
     });
 
@@ -637,25 +684,114 @@
 
   if (repairApplyAllBtn) {
     repairApplyAllBtn.addEventListener("click", () => {
-      repairList.querySelectorAll(".repair-item:not(.applied) .btn-repair-accept").forEach((btn) => {
-        if (!btn.disabled && btn.textContent === "Accept") btn.click();
+      if (!tabClean) return;
+      const cur = getCleanTranscriptText();
+      const pending = pendingRepairs.filter((s) => !s._done);
+      if (pending.length === 0) return;
+
+      // Single longest-first, interval-tracked pass matching backend apply_json_patches_inplace()
+      const ordered = [...pending].sort((a, b) => {
+        const lenDiff = String(b.original || "").trim().length - String(a.original || "").trim().length;
+        if (lenDiff !== 0) return lenDiff;
+        return Number(b.confidence || 0) - Number(a.confidence || 0);
       });
+
+      const occupied = [];
+      const planned = [];
+      const appliedItems = new Set();
+      const overlapSkippedItems = new Set();
+
+      for (const item of ordered) {
+        const orig = String(item.original || "").trim();
+        const rep = String(item.replacement || item.proposed_term || item.corrected || "").trim();
+        if (!orig || !rep) continue;
+        const rx = buildRepairRegex(orig);
+        if (!rx) continue;
+
+        let hadRawMatch = false;
+        let hadFreeMatch = false;
+        for (const m of cur.matchAll(rx)) {
+          hadRawMatch = true;
+          const s = m.index;
+          const e = s + m[0].length;
+          if (occupied.some(([os, oe]) => !(e <= os || s >= oe))) {
+            continue;
+          }
+          occupied.push([s, e]);
+          planned.push({
+            start: s,
+            end: e,
+            replacement: preserveMatchCase(m[0], orig, rep),
+            item,
+          });
+          hadFreeMatch = true;
+        }
+        if (hadFreeMatch) {
+          appliedItems.add(item);
+        } else if (hadRawMatch) {
+          overlapSkippedItems.add(item);
+        }
+      }
+
+      if (planned.length > 0) {
+        planned.sort((a, b) => b.start - a.start);
+        let out = cur;
+        for (const p of planned) {
+          out = out.slice(0, p.start) + p.replacement + out.slice(p.end);
+        }
+        tabClean.classList.remove("empty-state");
+        tabClean.textContent = out;
+        if (lastResult) lastResult.clean_text = out;
+      }
+
+      let anyAccepted = false;
+      for (const item of pending) {
+        const repText = String(item.replacement || item.proposed_term || item.corrected || "").trim();
+        item._done = true;
+        if (item._row) item._row.classList.add("applied");
+        if (item._acceptBtn) {
+          if (appliedItems.has(item)) {
+            item._acceptBtn.textContent = "Applied";
+            acceptedReviews.push({
+              original: item.original,
+              replacement: repText,
+              confidence: item.confidence,
+              category: item.category || "context_patch",
+              rationale: item.rationale || item.reason || "",
+            });
+            anyAccepted = true;
+          } else if (overlapSkippedItems.has(item)) {
+            item._acceptBtn.textContent = "Skipped (overlap)";
+          } else {
+            item._acceptBtn.textContent = "Not found";
+          }
+          item._acceptBtn.disabled = true;
+        }
+        if (item._dismissBtn) item._dismissBtn.disabled = true;
+      }
+
+      if (anyAccepted) {
+        renderAuditPanel(lastResult, lastGenerated);
+      }
+      repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.filter((x) => !x._done).length < 2);
     });
   }
 
-  tabClean.addEventListener("input", () => {
-    const raw = tabClean.textContent.trim();
-    const isPlaceholder = raw.startsWith("Record or upload an audio file");
-    const hasText = raw.length > 0 && !isPlaceholder;
-    if (hasText) {
-      tabClean.classList.remove("empty-state");
-      if (lastResult) lastResult.clean_text = tabClean.textContent;
-    }
-    if (repairBtn) repairBtn.disabled = !hasText;
-    if (proofreadBtn) proofreadBtn.disabled = !hasText;
-    genBtn.disabled = !hasText;
-    copyBtn.disabled = !hasText;
-  });
+  if (tabClean) {
+    tabClean.addEventListener("input", () => {
+      const rawText = getCleanTranscriptText();
+      const raw = rawText.trim();
+      const isPlaceholder = raw.startsWith("Record or upload an audio file");
+      const hasText = raw.length > 0 && !isPlaceholder;
+      if (hasText) {
+        tabClean.classList.remove("empty-state");
+        if (lastResult) lastResult.clean_text = rawText;
+      }
+      if (proofreadBtn) proofreadBtn.disabled = !hasText;
+      if (genBtn) genBtn.disabled = !hasText;
+      if (copyBtn) copyBtn.disabled = !hasText;
+    });
+  }
 
   function collectPatientMeta() {
     const patientMeta = {};
@@ -667,7 +803,8 @@
   }
 
   function hasCleanTranscript() {
-    const raw = tabClean.textContent.trim();
+    if (!tabClean) return false;
+    const raw = getCleanTranscriptText().trim();
     return raw.length > 0 && !raw.startsWith("Record or upload an audio file") && !tabClean.classList.contains("empty-state");
   }
 
@@ -680,7 +817,6 @@
     }
     errBanner.classList.add("hidden");
     const oldLabel = triggerBtn.textContent;
-    if (repairBtn) repairBtn.disabled = true;
     if (proofreadBtn) proofreadBtn.disabled = true;
     triggerBtn.textContent = busyLabel;
 
@@ -692,6 +828,14 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `${titleLabel} failed`);
+      if (statCost) {
+        const u = data.usage || {};
+        if (u.estimated_cost_usd != null) {
+          statCost.textContent = `Bedrock: $${Number(u.estimated_cost_usd).toFixed(5)} (${u.latency_sec || 0}s)`;
+        } else if (data.model_id) {
+          statCost.textContent = `Engine: ${data.model_id}`;
+        }
+      }
       renderRepairPanel(data, titleLabel);
       activateTab("clean");
     } catch (err) {
@@ -699,37 +843,14 @@
       errBanner.classList.remove("hidden");
     } finally {
       const enabled = hasCleanTranscript();
-      if (repairBtn) repairBtn.disabled = !enabled;
       if (proofreadBtn) proofreadBtn.disabled = !enabled;
       triggerBtn.textContent = oldLabel;
     }
   }
 
-  if (repairBtn) {
-    repairBtn.addEventListener("click", () => {
-      const transcriptText = tabClean.textContent.trim();
-      runTranscriptReview(
-        "/api/repair-terms",
-        {
-          transcript: transcriptText,
-          low_conf_spans: lastResult?.low_conf_spans || [],
-          asr_review_flags: lastResult?.review_flags || [],
-          n_best_hypotheses: lastResult?.n_best_segments || [],
-          patient_meta: collectPatientMeta(),
-          bedrock_model_id: getSelectedBedrockModel(),
-          mode: "suggest",
-          context_window: 1,
-        },
-        repairBtn,
-        "Reviewing...",
-        "Term Review",
-      );
-    });
-  }
-
   if (proofreadBtn) {
     proofreadBtn.addEventListener("click", () => {
-      const transcriptText = tabClean.textContent.trim();
+      const transcriptText = getCleanTranscriptText().trim();
       runTranscriptReview(
         "/api/proofread-transcript",
         {
@@ -739,6 +860,7 @@
           n_best_hypotheses: lastResult?.n_best_segments || [],
           patient_meta: collectPatientMeta(),
           bedrock_model_id: getSelectedBedrockModel(),
+          min_confidence: 0.70,
           include_medical: true,
           mode: "suggest",
         },
@@ -752,7 +874,7 @@
   copyBtn.addEventListener("click", async () => {
     const txt = (!tabStructured.classList.contains("hidden") && lastGenerated)
       ? lastGenerated.rendered_txt
-      : (lastResult?.clean_text || tabClean.textContent);
+      : (lastResult?.clean_text || getCleanTranscriptText());
     if (!txt) return;
     await navigator.clipboard.writeText(txt);
     const old = copyBtn.textContent;
@@ -802,7 +924,8 @@
         if (repairPanel) repairPanel.classList.add("hidden");
         if (repairList) repairList.innerHTML = "";
         pendingRepairs = [];
-        if (repairBtn) repairBtn.disabled = true;
+        acceptedReviews = [];
+        if (statCost) statCost.textContent = "Bedrock: --";
         if (proofreadBtn) proofreadBtn.disabled = true;
         copyBtn.disabled = true;
         downloadBtn.disabled = true;

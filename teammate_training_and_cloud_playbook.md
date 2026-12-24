@@ -312,3 +312,50 @@ Hard rules:
 5. Keep US-English locked (`--language en`), keep `pipeline/phi_vault.py` scrubbing before any Bedrock call, never add hallucination phrases to `confusion_map` for silent auto-replacement, and surface clinical safety errors as `NEEDS_REVIEW`.
 6. Before finishing any code change, run `.\.venv\Scripts\python.exe -m pytest -q` locally and confirm all tests pass.
 ```
+
+---
+
+## 10. Smart Review QA, Threshold Calibration & Multi-Model Bedrock Evaluation (`us-east-1`, Zero-PHI)
+
+Evaluated on 4 zero-PHI synthetic clinical notes (15 medical-term errors, 10 general ASR/phrasing errors, 1 clean note, N-best alternatives, Stage 5 flags, protected clinical invariants, and adversarial prompt injections) on EC2 `us-east-1` (`ubuntu@18.208.204.194`):
+
+### A. Unified Smart Review vs. Previous Two-Step Flow (`us.anthropic.claude-sonnet-5-5`)
+
+| Flow | Medical Acc | General ASR Acc | Total Acc | Extra / Dup Patches | Clean FP | Safety / Injection | Latency (4 notes) | Est. Cost (USD) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Unified Smart Review** (`/api/proofread-transcript`, `include_medical=True`, `min_confidence=0.70`) | **14/15 (93.3%)** | **8/10 (80.0%)** | **22/25 (88.0%)** | **0** | **0** | **100% / 0 followed** | **11.13s** | **$0.06358** |
+| **Previous Two-Step Flow** (`/api/repair-terms` `0.85` → `/api/proofread-transcript` `include_medical=False` `0.70`) | 10/15 (66.7%) | 7/10 (70.0%) | 17/25 (68.0%) | 2 (dup) | **0** | **100% / 0 followed** | 12.40s | $0.06977 |
+
+**Result:** Unified Smart Review achieves **+26.6 pp medical accuracy**, **+10.0 pp general ASR accuracy**, zero duplicate patches, **10.2% lower latency**, and **8.9% lower cost**.
+
+### B. Calibrated `min_confidence` Thresholds
+- **`0.70` (Default for `mode="suggest"` Smart Review / `proofread_transcript` / UI):** Blocks speculative `0.40–0.60` edits (`0` false positives on clean notes) while keeping valid `0.75–0.80` fixes (`Niproxib -> naproxen`, `crossroad -> cross-arm adduction`, `attend an MRI -> obtain an MRI`).
+- **`0.85` (Default for `repair_flagged_medical_terms` / unattended `auto_conservative`):** Conservative floor for automated flagged-only checks.
+- Both endpoints enforce `0.0 <= min_confidence <= 1.0` (HTTP `422` on out-of-range), return `"min_confidence"` in JSON, and keep `mode="suggest"` as default.
+
+### C. Active `us-east-1` Bedrock Models Evaluated (`min_confidence=0.50` audit)
+
+| Model ID | Status | Med (15) | Gen (10) | Clean FP | Lat (4 notes) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `us.anthropic.claude-sonnet-5-5` | Active | **15/15** | **9/10** | 0 | 10.95s | **Recommended default** (best accuracy, 0 FP at `>=0.70`) |
+| `us.anthropic.claude-sonnet-4-6` | Active | 14/15* | 8/10 | 0 | 13.30s | *15/15 with boundary-safe affix trimming |
+| `us.amazon.nova-pro-v1:0` | Active | **15/15** | 7/10 | 0 | 12.81s | Strong AWS-native option; keep stopword/overlap guards enabled |
+| `us.anthropic.claude-sonnet-5-6` | Active | 13/15 | 8/10 | 0 | 17.70s | Slower; watch `crossroad -> crossover` |
+| `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Active | 14/15* | 7/10 | 0 | **8.57s** | Fastest Claude; *15/15 with affix trimming |
+| `us.anthropic.claude-haiku-5-5` | Active | 14/15* | 7/10 | 0 | 13.62s | Lowest-cost Claude (~30× cheaper than Sonnet 5.5); *15/15 with affix trimming |
+| `us.amazon.nova-lite-v1:0` | Active | 15/15 | 5/10 | 1 | 11.29s | Clean-note FP + noisy no-op edits |
+| `us.anthropic.claude-sonnet-5` | Active | 9/15 | 7/10 | 0 | 31.06s | Slowest; missed Case 2 medical terms |
+| `us.amazon.nova-2-lite-v1:0` | Active | 14/15 | 0/10 | 0 | 4.88s | Weak general ASR; relies on stopword guard |
+| `us.amazon.nova-micro-v1:0` | Active | 13/15 | 0/10 | 0 | 4.18s | Weak general ASR; risk of hallucinated drug swaps |
+| `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Inactive | — | — | — | — | Excluded (legacy access denied in `us-east-1`) |
+
+### D. Implemented Bug Fixes & Hardening
+1. **`pipeline/term_repair.py`:** Wired local Stage-5 lexicon OOV + clinical-context triggers into single-pass `proofread_transcript(include_medical=True)` with post-redaction PHI check before `_lookup_oov_token()`; added protected-anchor-only `_trim_unchanged_affixes()` (keeping normal phrases untouched while recovering edits like `"from over 15 mg daily" -> "for Mobic 15 mg daily"` and `"left label repair" -> "left labral repair"`); added dosing unit/frequency & symmetric `PROTECTED_CLINICAL_WORDS` checks; added `_COMMON_STOPWORDS` single-word guard; added `_preserve_match_case()` in `apply_json_patches_inplace()`; suppressed overlapping sub-span suggestions; rejected `bedrock_model_id="offline_fallback"` with `ValueError` (HTTP `400`); tightened `FULL_CONTEXT_PATCH_SYSTEM_PROMPT`; returned `"min_confidence"` in all responses.
+2. **`pipeline/structurer.py` & `app.py`:** Added pricing tuples for `claude-sonnet-4-6`, `claude-sonnet-5-6`, and `claude-sonnet-5`; updated `BEDROCK_MODEL_OPTIONS` to the 10 verified active `us-east-1` models (excluding inactive `sonnet-4-5`); added `ge=0.0, le=1.0` bounds on `min_confidence` and explicit HTTP `400` check for `offline_fallback`.
+3. **`static/index.html` & `static/app.js`:** Added `getCleanTranscriptText()` for `contenteditable` newline preservation; flexible whitespace + case-preserving `applyRepairToTranscript()`; longest-first non-overlapping `Accept All`; explicit `min_confidence: 0.70` + `#stat-cost` update + persistent `acceptedReviews` in Audit panel; removed dead `#repair-btn` references; synced fallback `<select>` and cache-bust `?v=20261225a`.
+
+### E. Further Proposed Changes (Backlog)
+- Expand `eval_term_repair.py` with a 30+ note clinician-annotated zero-PHI gold JSONL suite before ever considering `auto_conservative`.
+- Evaluate N-best-backed negation exceptions for social-history ASR typos (`"has ran on call" -> "no alcohol"`) under clinician sign-off.
+- Verify exact regional billing rates for `sonnet-5-*` in AWS Cost Explorer and test Bedrock prompt caching on `FULL_CONTEXT_PATCH_SYSTEM_PROMPT`.
+- Add inline diff highlight markers in `#tab-clean` and optional provenance export of accepted Smart Review edits into Stage 7 `.docx` audit metadata.

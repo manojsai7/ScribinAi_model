@@ -57,8 +57,11 @@ GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
 BEDROCK_MODEL_OPTIONS = [
     {"id": "us.anthropic.claude-sonnet-5-5", "label": "Claude Sonnet 5.5 (Top Accuracy · Full Context)"},
     {"id": "us.amazon.nova-pro-v1:0", "label": "Amazon Nova Pro (High Accuracy · AWS Native)"},
+    {"id": "us.anthropic.claude-sonnet-4-6", "label": "Claude Sonnet 4.6 (High Accuracy)"},
+    {"id": "us.anthropic.claude-sonnet-5-6", "label": "Claude Sonnet 5.6 (Bedrock)"},
     {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Fast & Low Cost)"},
-    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Bedrock)"},
+    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Fastest Claude)"},
+    {"id": "us.anthropic.claude-sonnet-5", "label": "Claude Sonnet 5 (Bedrock)"},
     {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Fast Low Cost)"},
     {"id": "us.amazon.nova-lite-v1:0", "label": "Amazon Nova Lite"},
     {"id": "us.amazon.nova-micro-v1:0", "label": "Amazon Nova Micro (Ultra Low Cost)"},
@@ -265,7 +268,7 @@ class RepairTermsRequest(BaseModel):
     n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
     bedrock_model_id: Optional[str] = None
-    min_confidence: float = 0.85
+    min_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     require_baa_ack: bool = False
     mode: str = "suggest"
     context_window: int = 1
@@ -278,7 +281,7 @@ class ProofreadTranscriptRequest(BaseModel):
     n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
     bedrock_model_id: Optional[str] = None
-    min_confidence: float = 0.70
+    min_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
     require_baa_ack: bool = False
     include_medical: bool = True
     mode: str = "suggest"
@@ -587,6 +590,8 @@ def repair_terms_endpoint(
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
     try:
+        if (req.bedrock_model_id or "").strip().lower() == "offline_fallback":
+            raise ValueError("Select an active AWS Bedrock model; offline_fallback is not supported for LLM review.")
         res = repair_flagged_medical_terms(
             req.transcript,
             low_conf_spans=req.low_conf_spans,
@@ -620,6 +625,8 @@ def proofread_transcript_endpoint(
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
     try:
+        if (req.bedrock_model_id or "").strip().lower() == "offline_fallback":
+            raise ValueError("Select an active AWS Bedrock model; offline_fallback is not supported for LLM review.")
         res = proofread_transcript(
             req.transcript,
             patient_meta=req.patient_meta,

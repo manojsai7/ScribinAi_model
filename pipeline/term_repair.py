@@ -78,9 +78,22 @@ STRICT RULES:
 6. NEVER touch [PHI_*] tokens.
 7. NEVER alter digits, dosages, units, dates, pain/strength scores, currency, spine levels (C3-4, L4-S1), or laterality (left/right/bilateral).
 8. NEVER flip negation or polarity ("no", "not", "none", "denies", "negative", "without").
-9. Do NOT rewrite already-correct prose purely for style. If uncertain between two plausible clinical procedures/terms, omit the patch or set "corrected" to null.
-10. Return ONLY valid JSON calling emit_term_repairs — no markdown or prose outside JSON.
+9. Do NOT emit single-word edits for common stopwords (e.g., "from", "over", "to", "of") — use a minimal 2-5 word span so local matching is unambiguous.
+10. Do NOT emit no-op edits (original == corrected) or speculative diagnosis noun swaps (e.g., "disc disruption" -> "disc herniation"). Do NOT rewrite already-correct prose purely for style. If uncertain between two plausible clinical procedures/terms, omit the patch or set "corrected" to null.
+11. Return ONLY valid JSON calling emit_term_repairs — no markdown or prose outside JSON.
 """
+
+_COMMON_STOPWORDS: Set[str] = {
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "from", "over", "under",
+    "by", "with", "into", "is", "was", "are", "were", "be", "been", "being",
+    "has", "had", "have", "do", "does", "did", "and", "or", "but", "as",
+    "it", "its", "he", "she", "his", "her", "him", "that", "this", "these", "those",
+}
+
+_DOSING_UNIT_FREQ_WORDS: Set[str] = {
+    "unit", "units", "iu", "meq", "degree", "degrees",
+    "daily", "bid", "tid", "qid", "qd", "qhs", "prn", "weekly", "hourly", "once", "twice",
+}
 
 _PATCH_CATEGORIES = (
     "medical_term",
@@ -118,9 +131,12 @@ DEFAULT_TERM_REPAIR_MODEL = "us.anthropic.claude-sonnet-5-5"
 def get_term_repair_model(override: Optional[str] = None) -> str:
     """Resolve the Stage 3 Bedrock model ID at call time so env overrides work predictably."""
     if override and override.strip():
-        return override.strip()
-    env_model = os.environ.get("SCRIBIN_TERM_REPAIR_MODEL", "").strip()
-    return env_model or DEFAULT_TERM_REPAIR_MODEL
+        resolved = override.strip()
+    else:
+        resolved = os.environ.get("SCRIBIN_TERM_REPAIR_MODEL", "").strip() or DEFAULT_TERM_REPAIR_MODEL
+    if resolved.lower() == "offline_fallback":
+        raise ValueError("Select an active AWS Bedrock model; offline_fallback is not supported for LLM review.")
+    return resolved
 
 
 def build_user_payload(
@@ -469,6 +485,94 @@ def _build_repair_tool_config() -> dict:
     }
 
 
+def _has_negation_or_antonym_violation(orig: str, rep: str) -> Optional[str]:
+    orig_words = re.findall(r"[a-z]+", orig.lower())
+    rep_words = re.findall(r"[a-z]+", rep.lower())
+    if any(ow in NEGATION_WORDS for ow in orig_words):
+        return "touches_negation"
+    if any(rw in NEGATION_WORDS for rw in rep_words) and not any(ow in NEGATION_WORDS for ow in orig_words):
+        return "touches_negation"
+    if len(orig_words) > 1 and len(orig_words) == len(rep_words):
+        for ow, rw in zip(orig_words, rep_words):
+            if _in_same_antonym_group(ow, rw) and ow != rw:
+                return "touches_protected_clinical_value"
+    return None
+
+
+def _trim_unchanged_affixes(orig: str, rep: str) -> Tuple[str, str]:
+    """Strip identical leading/trailing tokens ONLY when they carry a protected anchor
+    (e.g. '15 mg daily', 'left') so unchanged anchors don't falsely block a valid edit,
+    while preserving normal phrases like 'discussed to him' or 'EMS was arrived'."""
+    if orig.lower() == rep.lower():
+        return orig, rep
+    ow = orig.split()
+    rw = rep.split()
+    if len(ow) < 2 or len(rw) < 2:
+        return orig, rep
+
+    p = 0
+    while p < len(ow) - 1 and p < len(rw) - 1 and ow[p].lower() == rw[p].lower():
+        p += 1
+    s = 0
+    while (
+        s < len(ow) - p - 1
+        and s < len(rw) - p - 1
+        and ow[len(ow) - 1 - s].lower() == rw[len(rw) - 1 - s].lower()
+    ):
+        s += 1
+    if p == 0 and s == 0:
+        return orig, rep
+
+    orig_prefix_str = " ".join(ow[:p])
+    orig_suffix_str = " ".join(ow[len(ow) - s:]) if s > 0 else ""
+
+    # Only trim if the unchanged affix actually contains a protected clinical value/word
+    def _has_protected_anchor(text: str) -> bool:
+        if not text:
+            return False
+        if _PROTECTED_CLINICAL_VALUE_RE.search(text):
+            return True
+        words = re.findall(r"[a-z]+", text.lower())
+        return any(w in PROTECTED_CLINICAL_WORDS for w in words)
+
+    if not (_has_protected_anchor(orig_prefix_str) or _has_protected_anchor(orig_suffix_str)):
+        return orig, rep
+
+    # Guard 1: never split a protected value span across a prefix/suffix boundary
+    if p > 0:
+        pref_char_end = len(orig_prefix_str)
+        for m in _PROTECTED_CLINICAL_VALUE_RE.finditer(orig):
+            if m.start() < pref_char_end < m.end():
+                return orig, rep
+    if s > 0:
+        suff_char_start = len(orig) - len(orig_suffix_str)
+        for m in _PROTECTED_CLINICAL_VALUE_RE.finditer(orig):
+            if m.start() < suff_char_start < m.end():
+                return orig, rep
+
+    t_ow = ow[p:len(ow) - s] if s > 0 else ow[p:]
+    t_rw = rw[p:len(rw) - s] if s > 0 else rw[p:]
+    if not t_ow or not t_rw:
+        return orig, rep
+
+    # Guard 2: never strip a dose/number anchor if the remaining diff only touches dosing unit/frequency words
+    removed_anchor = orig_prefix_str + " " + orig_suffix_str
+    if re.search(r"\d", removed_anchor):
+        diff_words = set(re.findall(r"[a-z]+", " ".join(t_ow + t_rw).lower()))
+        if diff_words and diff_words.issubset(_DOSING_UNIT_FREQ_WORDS):
+            return orig, rep
+
+    return " ".join(t_ow), " ".join(t_rw)
+
+
+def _preserve_match_case(matched: str, orig: str, rep: str) -> str:
+    if not matched or not orig or not rep:
+        return rep
+    if orig[:1].islower() and rep[:1].islower() and matched[:1].isupper() and not matched.isupper():
+        return rep[0].upper() + rep[1:]
+    return rep
+
+
 def _reject_reason_for_edit(
     orig: str,
     rep: str,
@@ -489,24 +593,23 @@ def _reject_reason_for_edit(
         return "touches_phi_token"
     if _PROTECTED_CLINICAL_VALUE_RE.search(orig) or _PROTECTED_CLINICAL_VALUE_RE.search(rep):
         return "touches_protected_clinical_value"
+    neg_ant = _has_negation_or_antonym_violation(orig, rep)
+    if neg_ant:
+        return neg_ant
     orig_words = re.findall(r"[a-z]+", orig.lower())
     rep_words = re.findall(r"[a-z]+", rep.lower())
-    if any(ow in NEGATION_WORDS for ow in orig_words) or (
-        len(orig_words) == 1 and orig_words[0] in NEGATION_WORDS
-    ):
-        return "touches_negation"
-    if any(rw in NEGATION_WORDS for rw in rep_words) and not any(ow in NEGATION_WORDS for ow in orig_words):
-        return "touches_negation"
+    # Reject edits adding, removing, or changing dosing unit/frequency tokens
+    orig_dose_toks = [w for w in orig_words if w in _DOSING_UNIT_FREQ_WORDS]
+    rep_dose_toks = [w for w in rep_words if w in _DOSING_UNIT_FREQ_WORDS]
+    if orig_dose_toks != rep_dose_toks:
+        return "touches_protected_clinical_value"
+    # Symmetric check on PROTECTED_CLINICAL_WORDS (blocks insertions, deletions, and swaps)
     if len(orig_words) == 1 and orig_words[0] in PROTECTED_CLINICAL_WORDS:
         return "touches_protected_clinical_value"
-    if len(orig_words) > 1:
-        for ow in orig_words:
-            if ow in PROTECTED_CLINICAL_WORDS and ow not in rep_words:
-                return "touches_protected_clinical_value"
-        if len(orig_words) == len(rep_words):
-            for ow, rw in zip(orig_words, rep_words):
-                if _in_same_antonym_group(ow, rw) and ow != rw:
-                    return "touches_protected_clinical_value"
+    if len(rep_words) == 1 and rep_words[0] in PROTECTED_CLINICAL_WORDS:
+        return "touches_protected_clinical_value"
+    if set(orig_words) & PROTECTED_CLINICAL_WORDS != set(rep_words) & PROTECTED_CLINICAL_WORDS:
+        return "touches_protected_clinical_value"
     if check_allowed_tokens:
         orig_clean = orig.lower().strip(".,;:!?")
         orig_toks = set(re.findall(r"[a-z0-9'\-/]+", orig_clean))
@@ -591,6 +694,7 @@ def repair_flagged_medical_terms(
             "total_sentence_count": len(all_sents),
             "usage": {},
             "model_id": "none_needed",
+            "min_confidence": float(min_confidence),
             "status": "NO_FLAGGED_SPANS",
         }
 
@@ -673,6 +777,7 @@ def repair_flagged_medical_terms(
                 "total_sentence_count": len(all_sents),
                 "usage": {},
                 "model_id": "blocked_residual_phi",
+                "min_confidence": float(min_confidence),
                 "status": "NEEDS_REVIEW",
             }
 
@@ -836,6 +941,7 @@ def repair_flagged_medical_terms(
             "total_sentence_count": len(all_sents),
             "usage": usage,
             "model_id": eff_model_id,
+            "min_confidence": float(min_confidence),
             "status": status,
         }
     finally:
@@ -910,7 +1016,7 @@ def apply_json_patches_inplace(
             s, e = m.start(), m.end()
             if any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied):
                 continue
-            planned.append((s, e, rep, p))
+            planned.append((s, e, _preserve_match_case(m.group(0), orig, rep), p))
             occupied.append((s, e))
             matched_any = True
             if not replace_all_occurrences:
@@ -976,6 +1082,7 @@ def proofread_transcript(
             "total_sentence_count": 0,
             "usage": {},
             "model_id": "none_needed",
+            "min_confidence": float(min_confidence),
             "status": "PASS",
         }
 
@@ -996,30 +1103,53 @@ def proofread_transcript(
         # Combine Stage 5 medical candidates & context-collision hints into the SAME single call
         flagged_payload: List[Dict[str, Any]] = []
         if include_medical:
+            lex_path_obj = Path(lexicon_path)
+            lex_stat = lex_path_obj.stat() if lex_path_obj.is_file() else None
+            lex_resolved_str = str(lex_path_obj.resolve()) if lex_stat is not None else ""
+            lex_path_stat = (lex_resolved_str, lex_stat.st_mtime_ns, lex_stat.st_size) if lex_stat is not None else None
             try:
-                lex_data = load_medical_lexicon(str(lexicon_path))
+                lex_data = load_medical_lexicon(str(lex_path_obj))
                 lex_vocab_low = {str(k).lower() for k in lex_data.get("single_terms", {})} | {
                     str(p).lower() for p in lex_data.get("multi_phrases", {})
                 }
             except Exception:
                 lex_vocab_low = set()
+            english_vocab = load_english_vocab()
             flagged_terms, _ = _collect_flagged_terms(
                 low_conf_spans,
                 asr_review_flags,
                 cleaned_transcript=cleaned_transcript,
                 enable_context_triggers=True,
+                lex_vocab_low=lex_vocab_low,
+                english_vocab=english_vocab,
+                lex_path_stat=lex_path_stat,
             )
-            for idx_f, ft in enumerate(flagged_terms[:40], 1):
+            for ft in flagged_terms[:40]:
                 red_term = vault.redact_value(sid, ft["term"])
-                residual_phi.update(detect_residual_phi(str(red_term)))
+                red_term_str = str(red_term)
+                if VAULT_TOKEN_RE.search(red_term_str):
+                    continue
+                residual_phi.update(detect_residual_phi(red_term_str))
                 cands = [
                     str(c)
                     for c in (ft.get("candidates") or [])
                     if (str(c).lower() in lex_vocab_low or len(str(c)) >= 4)
                 ][:5]
+                if not cands and lex_path_stat is not None and " " not in red_term_str:
+                    lhit = _lookup_oov_token(
+                        lex_path_stat[0],
+                        lex_path_stat[1],
+                        lex_path_stat[2],
+                        red_term_str.lower(),
+                        86.0,
+                        75.0,
+                        5.0,
+                    )
+                    if lhit is not None:
+                        cands = list(lhit[2])[:5]
                 flagged_payload.append({
-                    "id": idx_f,
-                    "span": red_term,
+                    "id": len(flagged_payload) + 1,
+                    "span": red_term_str,
                     "reason": ft.get("reason", "asr_flag"),
                     "candidates": cands,
                 })
@@ -1045,6 +1175,7 @@ def proofread_transcript(
                 "total_sentence_count": len(all_sents),
                 "usage": {},
                 "model_id": "blocked_residual_phi",
+                "min_confidence": float(min_confidence),
                 "status": "NEEDS_REVIEW",
             }
 
@@ -1143,30 +1274,38 @@ def proofread_transcript(
                 })
                 continue
 
-            orig_key = orig.lower()
+            # 1) Negation & antonym polarity check on UNTRIMMED span first
+            rej = _has_negation_or_antonym_violation(orig, rep)
+            # 2) Trim identical boundary anchors (e.g. "from over 15 mg daily" -> "for Mobic 15 mg daily")
+            t_orig, t_rep = _trim_unchanged_affixes(orig, rep)
+            orig_key = t_orig.lower()
             if orig_key in seen_origs:
                 continue
             seen_origs.add(orig_key)
 
-            rej = _reject_reason_for_edit(
-                orig,
-                rep,
-                set(),
-                conf,
-                min_confidence,
-                check_allowed_tokens=False,
-            )
-            if not rej and (len(orig.split()) > max_span_words or len(rep.split()) > max_span_words):
+            # 3) Safety gates, stopword guard, length, and verbatim check on TRIMMED span
+            if not rej:
+                rej = _reject_reason_for_edit(
+                    t_orig,
+                    t_rep,
+                    set(),
+                    conf,
+                    min_confidence,
+                    check_allowed_tokens=False,
+                )
+            if not rej and " " not in t_orig and t_orig.lower() in _COMMON_STOPWORDS and not t_orig.isupper():
+                rej = "single_word_stopword_needs_context"
+            if not rej and (len(t_orig.split()) > max_span_words or len(t_rep.split()) > max_span_words):
                 rej = "span_too_long"
-            if not rej and not _span_exists_verbatim(redacted_text, orig):
+            if not rej and not _span_exists_verbatim(redacted_text, t_orig):
                 rej = "original_not_found_exact"
 
             entry = {
                 "sentence_index": None,
-                "original": orig,
-                "replacement": rep,
-                "proposed_term": rep,
-                "corrected": rep,
+                "original": t_orig,
+                "replacement": t_rep,
+                "proposed_term": t_rep,
+                "corrected": t_rep,
                 "category": category,
                 "disposition": "propose_change",
                 "confidence": conf,
@@ -1177,6 +1316,33 @@ def proofread_transcript(
                 rejected.append(entry)
             else:
                 suggestions.append(entry)
+
+        # Suppress overlapping shorter sub-span suggestions (BUG-TR-5)
+        if len(suggestions) > 1:
+            ordered_sugg = sorted(
+                suggestions,
+                key=lambda x: (len(str(x["original"])), x.get("confidence", 0.0)),
+                reverse=True,
+            )
+            kept_sugg: List[dict] = []
+            occupied_sugg: List[Tuple[int, int]] = []
+            for s_item in ordered_sugg:
+                s_orig = str(s_item["original"]).strip()
+                left_b = r"(?<!\w)" if re.match(r"^\w", s_orig) else ""
+                right_b = r"(?!\w)" if re.search(r"\w$", s_orig) else ""
+                pat = r"\s+".join(re.escape(part) for part in s_orig.split())
+                matches = list(re.finditer(f"{left_b}{pat}{right_b}", cleaned_transcript, re.IGNORECASE))
+                non_overlapping = [
+                    (m.start(), m.end())
+                    for m in matches
+                    if not any(not (m.end() <= os_ or m.start() >= oe_) for os_, oe_ in occupied_sugg)
+                ]
+                if matches and not non_overlapping:
+                    rejected.append({**s_item, "reason": "overlapping_subspan_suppressed"})
+                    continue
+                kept_sugg.append(s_item)
+                occupied_sugg.extend(non_overlapping)
+            suggestions = kept_sugg
 
         patched_preview, preview_applied = apply_json_patches_inplace(cleaned_transcript, suggestions)
         if mode == "apply_patches":
@@ -1201,6 +1367,7 @@ def proofread_transcript(
             "total_sentence_count": len(all_sents),
             "usage": usage,
             "model_id": eff_model_id,
+            "min_confidence": float(min_confidence),
             "status": status,
         }
     finally:

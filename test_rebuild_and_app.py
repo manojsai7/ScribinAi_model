@@ -157,7 +157,7 @@ def test_upload_custom_template_and_generate(tmp_path, monkeypatch):
         "/api/generate-document",
         json={
             "transcript": "Patient Name is Jane Doe. Chief Complaint: Lumbar pain at L4-L5. Work Status: Off work pending MRI. Treatment/Plan: Order lumbar MRI.",
-            "template_id": "auto",
+            "template_id": "pain_consult",
             "doctor_id": "DC-22089_clean_v2",
             "use_bedrock": False,
         },

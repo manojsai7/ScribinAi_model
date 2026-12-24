@@ -194,13 +194,13 @@ def test_dynamic_table_template_auto_match_and_roush_signature(tmp_path):
     assert "Cervical disc disruption" in out_doc.tables[1].cell(1, 1).text
     assert "epidural steroid injection" in "\n".join(p.text for p in out_doc.paragraphs)
 
-    # 2. Auto-match picks Columna New Patient Evaluation for DC-22089_clean_v2 + stamps Roush signature
+    # 2. Explicit Columna New Patient Evaluation for DC-22089_clean_v2 + stamps Roush signature
     auto_doc = structure_clinical_transcript(
         "Patient Name is Atanel Bobrun, Medicare 237836. Chief Complaint: Neck pain. "
         "History of Present Illness: 45-year-old male after prior ACDF. "
         "Family History is noncontributory. Social History: Nonsmoker. "
         "Physical Examination: Trachea is midline. Diagnostic Impression: C3-4 disc disruption.",
-        "auto",
+        "columna_new_patient",
         doctor_id="DC-22089_clean_v2",
         use_bedrock=False,
         templates_dir=TEMPLATES_DIR,

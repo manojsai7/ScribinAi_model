@@ -128,10 +128,6 @@
       if (Array.isArray(data.templates) && data.templates.length > 0) {
         const prevTpl = templateSelect.value;
         templateSelect.innerHTML = "";
-        const autoOpt = document.createElement("option");
-        autoOpt.value = "auto";
-        autoOpt.textContent = "Auto-Match Best Template (Recommended)";
-        templateSelect.appendChild(autoOpt);
         for (const tpl of data.templates) {
           if (!tpl.available) continue;
           const opt = document.createElement("option");

@@ -120,7 +120,7 @@ def test_columna_future_treatment_letter_end_to_end(tmp_path):
     for doc_id in ("DC-22089", "GENERAL"):
         structured = structure_clinical_transcript(
             transcript,
-            "auto",
+            "columna_future_treatment_letter",
             doctor_id=doc_id,
             apply_template_defaults=False,
             use_bedrock=False,

@@ -226,7 +226,7 @@ def build_behavioral_cases(work_dir: Path) -> List[Dict[str, Any]]:
         },
         {
             "id": "clinical_settlement_not_cost_letter",
-            "template_id": "auto",
+            "template_id": "connecticut_followup_tel",
             "templates_dir": tpl_dir,
             "transcript": "Subjective: Patient settled motor vehicle claim for $50,000 last month and reports residual cervicalgia.",
             "expect_template_not": "connecticut_surgical_cost",
@@ -243,7 +243,7 @@ def evaluate_behavioral_suite(*, use_bedrock: bool = False, model_id: str = DEFA
         cases = build_behavioral_cases(Path(tmp))
         for case in cases:
             tdir = case["templates_dir"]
-            if case["template_id"] != "auto" and not get_template(case["template_id"], templates_dir=tdir).path(tdir).is_file():
+            if not get_template(case["template_id"], templates_dir=tdir).path(tdir).is_file():
                 continue
             for r_idx in range(max(1, runs)):
                 total_runs += 1

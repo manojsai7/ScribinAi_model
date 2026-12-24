@@ -42,7 +42,6 @@ from pipeline.templates_registry import (
     get_doctor_signature,
     get_template,
     sanitize_format_hint,
-    select_best_template,
 )
 
 _CANONICAL_SLOT_GUIDANCE: Dict[str, str] = {
@@ -1419,12 +1418,9 @@ def structure_clinical_transcript(
     phi_session_id: Optional[str] = None,
 ) -> StructuredDocument:
     """Run Stage 6A (prior-doc resolution) + Stage 6B (PHI-minimized Bedrock structuring, contextual repair & verify)."""
-    resolved_tpl_id = (
-        select_best_template(cleaned_transcript, doctor_id=doctor_id, templates_dir=templates_dir)
-        if template_id == "auto"
-        else template_id
-    )
-    spec = get_template(resolved_tpl_id, templates_dir=templates_dir)
+    if not template_id or str(template_id).strip().lower() == "auto":
+        raise ValueError("An explicit template_id is required; auto template selection has been removed.")
+    spec = get_template(template_id, templates_dir=templates_dir)
 
     preserve_names: List[str] = []
     if doctor_id:

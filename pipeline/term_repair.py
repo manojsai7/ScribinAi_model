@@ -826,7 +826,7 @@ def proofread_transcript(
     region_name: str = "us-east-1",
     profile_name: Optional[str] = None,
     endpoint_url: Optional[str] = None,
-    min_confidence: float = 0.80,
+    min_confidence: float = 0.70,
     require_baa_ack: bool = False,
     mode: str = "suggest",
     max_span_words: int = 8,

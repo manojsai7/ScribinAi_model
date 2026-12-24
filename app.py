@@ -269,7 +269,7 @@ class ProofreadTranscriptRequest(BaseModel):
     n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
     bedrock_model_id: Optional[str] = None
-    min_confidence: float = 0.80
+    min_confidence: float = 0.70
     require_baa_ack: bool = False
 
 
@@ -413,6 +413,24 @@ async def upload_template(
     target.write_bytes(cleaned_bytes)
     _cached_introspect.cache_clear()
 
+    s3_synced = False
+    s3_bucket = os.environ.get("SCRIBIN_TEMPLATES_S3_BUCKET", "").strip()
+    if s3_bucket:
+        s3_prefix = os.environ.get("SCRIBIN_TEMPLATES_S3_PREFIX", "templates").strip().strip("/")
+        s3_key = f"{s3_prefix}/{safe_name}" if s3_prefix else safe_name
+        try:
+            import boto3
+
+            boto3.client("s3").put_object(
+                Bucket=s3_bucket,
+                Key=s3_key,
+                Body=cleaned_bytes,
+                ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            s3_synced = True
+        except Exception:
+            s3_synced = False
+
     reg = discover_templates(TEMPLATES_DIR)
     target_id = _slugify_key(target.stem)
     matched = next((s for s in reg.values() if s.filename.lower() == safe_name.lower()), reg.get(target_id))
@@ -423,6 +441,7 @@ async def upload_template(
         "display_name": matched.display_name if matched else target.stem,
         "sections": matched.sections if matched else [],
         "scrub_notes": scrub_notes,
+        "s3_synced": s3_synced,
         "templates": list_templates(TEMPLATES_DIR),
     }
 

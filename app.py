@@ -55,12 +55,7 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
 
 BEDROCK_MODEL_OPTIONS = [
-    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Recommended · $0.0009/note)"},
-    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Bedrock)"},
-    {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Fast Low Cost)"},
-    {"id": "us.amazon.nova-lite-v1:0", "label": "Amazon Nova Lite"},
-    {"id": "us.amazon.nova-micro-v1:0", "label": "Amazon Nova Micro (Ultra Low Cost)"},
-    {"id": "offline_fallback", "label": "Offline Rule-Based Fallback ($0)"},
+    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5"},
 ]
 
 def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> int:
@@ -333,7 +328,6 @@ async def transcribe_endpoint(
     rewrite_commands: bool = Form(True),
     normalize_dates: bool = Form(True),
     apply_lexicon: bool = Form(True),
-    initial_prompt: str = Form(""),
     allow_base_fallback: bool = Form(False),
     decode_mode: str = Form("accurate"),
     client: ApiClient = Depends(require_api_client),
@@ -369,7 +363,6 @@ async def transcribe_endpoint(
         result = engine.transcribe_file(
             tmp_path,
             doctor_id=eff_doctor,
-            initial_prompt=initial_prompt,
             apply_postprocess=apply_postprocess,
             rewrite_commands=rewrite_commands,
             normalize_dates=normalize_dates,

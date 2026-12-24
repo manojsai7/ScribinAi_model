@@ -514,7 +514,6 @@ class TranscriberEngine:
         loaded: _LoadedBackend,
         chunk_audio: np.ndarray,
         offset_sec: float = 0.0,
-        initial_prompt: str = "",
         beam_size: int = DEFAULT_BEAM_SIZE,
         word_timestamps: Optional[bool] = None,
     ) -> Tuple[str, List[WordToken]]:
@@ -544,8 +543,6 @@ class TranscriberEngine:
                 kw["compression_ratio_threshold"] = 2.6
             if "hotwords" in loaded.transcribe_params and loaded.backend == "ct2_base":
                 kw["hotwords"] = _build_clinical_hotwords()
-            if initial_prompt.strip():
-                kw["initial_prompt"] = initial_prompt.strip()
             try:
                 segs, _ = loaded.model.transcribe(chunk_audio, **kw)
                 seg_list = list(segs)
@@ -586,9 +583,6 @@ class TranscriberEngine:
         }
         if loaded.suppress_tokens:
             gen_kw["suppress_tokens"] = loaded.suppress_tokens
-        if initial_prompt.strip():
-            raw_pids = loaded.processor.get_prompt_ids(initial_prompt.strip(), return_tensors="pt")
-            gen_kw["prompt_ids"] = torch.as_tensor(raw_pids, dtype=torch.long, device=loaded.device).reshape(-1)
         with torch.inference_mode():
             pred_ids = loaded.model.generate(**gen_kw)
         return clean_ws(loaded.processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)[0]), []
@@ -597,7 +591,6 @@ class TranscriberEngine:
         self,
         loaded: _LoadedBackend,
         chunk_audio: np.ndarray,
-        initial_prompt: str = "",
         beam_size: int = DEFAULT_BEAM_SIZE,
         offset_sec: float = 0.0,
     ) -> str:
@@ -605,7 +598,6 @@ class TranscriberEngine:
             loaded,
             chunk_audio,
             offset_sec=offset_sec,
-            initial_prompt=initial_prompt,
             beam_size=beam_size,
         )
         return txt
@@ -614,7 +606,6 @@ class TranscriberEngine:
         self,
         loaded: _LoadedBackend,
         chunk_audio: np.ndarray,
-        initial_prompt: str = "",
         beam_size: int = DEFAULT_BEAM_SIZE,
         num_hypotheses: int = 3,
         encoder_output: Any = None,
@@ -650,11 +641,6 @@ class TranscriberEngine:
             ]
             if any(pid is None for pid in prompt_ids):
                 return []
-            if initial_prompt.strip():
-                sot_prev = tok.token_to_id("<|startofprev|>")
-                if sot_prev is not None:
-                    p_enc = tok.encode(f" {initial_prompt.strip()}", add_special_tokens=False).ids[-220:]
-                    prompt_ids = [sot_prev, *p_enc, *prompt_ids]
 
             res = fw.model.generate(
                 enc_out,
@@ -683,7 +669,6 @@ class TranscriberEngine:
         self,
         audio_path: str | Path,
         doctor_id: str = "DC-22248",
-        initial_prompt: str = "",
         apply_postprocess: bool = True,
         rewrite_commands: bool = True,
         normalize_dates: bool = True,
@@ -724,7 +709,6 @@ class TranscriberEngine:
                     loaded,
                     clip,
                     offset_sec=s_sec,
-                    initial_prompt=initial_prompt,
                     beam_size=beam_size,
                     word_timestamps=word_timestamps,
                 )
@@ -747,7 +731,6 @@ class TranscriberEngine:
                         a for a in self._extract_ct2_nbest(
                             loaded,
                             clip,
-                            initial_prompt=initial_prompt,
                             beam_size=beam_size,
                             num_hypotheses=3,
                             encoder_output=cached_enc,
@@ -878,7 +861,6 @@ def main() -> int:
     ap.add_argument("--audio", required=True, help="Path to audio file (.m4a, .wav, .mp3, .webm)")
     ap.add_argument("--doctor", default="DC-22248", help="Doctor ID")
     ap.add_argument("--models-root", default="models")
-    ap.add_argument("--initial-prompt", default="", help="Optional Whisper prompt (empty default for LoRA)")
     ap.add_argument("--allow-base-fallback", action="store_true", help="Fallback to base turbo if local adapter missing")
     args = ap.parse_args()
 
@@ -886,7 +868,6 @@ def main() -> int:
     result = engine.transcribe_file(
         args.audio,
         doctor_id=args.doctor,
-        initial_prompt=args.initial_prompt,
         allow_base_fallback=args.allow_base_fallback,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))

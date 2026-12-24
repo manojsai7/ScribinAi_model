@@ -53,17 +53,11 @@
 
       <audio id="audio-preview" class="audio-player hidden" controls></audio>
 
-      <div class="controls-grid">
-        <div class="field">
-          <label for="doctor-select">Doctor Model</label>
-          <select id="doctor-select">
-            <option value="DC-22089">Loading clinical models...</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="prompt-input">Optional Initial Prompt</label>
-          <input id="prompt-input" type="text" placeholder="Leave blank for fine-tuned models" />
-        </div>
+      <div class="field">
+        <label for="doctor-select">Doctor Model</label>
+        <select id="doctor-select">
+          <option value="DC-22089">Loading clinical models...</option>
+        </select>
       </div>
 
       <div class="toggles">
@@ -80,20 +74,11 @@
 
       <div class="divider"><span>2. TEMPLATE &amp; PRIOR DOCUMENT</span></div>
 
-      <div class="controls-grid">
-        <div class="field">
-          <label for="template-select">Output Document Template</label>
-          <select id="template-select">
-            <option value="connecticut_followup_tel">Connecticut Followup Telephone Note</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="bedrock-select">Structuring Engine (Stage 6B)</label>
-          <select id="bedrock-select">
-            <option value="us.anthropic.claude-haiku-5-5">Claude Haiku 5.5 (Recommended)</option>
-            <option value="offline_fallback">Offline Fallback ($0)</option>
-          </select>
-        </div>
+      <div class="field">
+        <label for="template-select">Output Document Template</label>
+        <select id="template-select">
+          <option value="connecticut_followup_tel">Connecticut Followup Telephone Note</option>
+        </select>
       </div>
 
       <div class="controls-grid">
@@ -210,6 +195,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=20261224a"></script>
+  <script src="/static/app.js?v=20261224c"></script>
 </body>
 </html>

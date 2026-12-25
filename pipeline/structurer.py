@@ -1092,6 +1092,7 @@ def _invoke_bedrock(
     max_tokens: int = 3072,
     endpoint_url: Optional[str] = None,
     additional_model_request_fields: Optional[Dict[str, Any]] = None,
+    temperature: Optional[float] = None,
 ) -> Tuple[dict, dict]:
     import boto3
     from botocore.config import Config as BotocoreConfig
@@ -1137,8 +1138,13 @@ def _invoke_bedrock(
                 _BEDROCK_CLIENT_CACHE[cache_key] = client
 
     inf_cfg: Dict[str, Any] = {"maxTokens": int(max_tokens)}
-    if "haiku-5" not in model_id.lower() and "sonnet-5" not in model_id.lower() and "claude-5" not in model_id.lower():
-        inf_cfg["temperature"] = 0.0
+    supports_explicit_temp = (
+        "haiku-5" not in model_id.lower()
+        and "sonnet-5" not in model_id.lower()
+        and "claude-5" not in model_id.lower()
+    )
+    if supports_explicit_temp:
+        inf_cfg["temperature"] = 0.0 if temperature is None else float(temperature)
 
     eff_tool_cfg = tool_cfg
     if isinstance(tool_cfg, dict) and "toolChoice" in tool_cfg and "sonnet-5" in model_id.lower():
@@ -1203,6 +1209,8 @@ def _invoke_bedrock(
     p_in, p_out = MODEL_PRICE_PER_1M.get(model_id, (0.0, 0.0))
     cost_usd = round((in_tok * p_in + out_tok * p_out) / 1_000_000.0, 6)
     usage = {
+        "model_id": model_id,
+        "temperature": inf_cfg["temperature"] if "temperature" in inf_cfg else "default",
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "latency_sec": latency_sec,

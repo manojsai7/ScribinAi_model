@@ -81,23 +81,6 @@
         </select>
       </div>
 
-      <div class="field">
-        <label for="bedrock-select">Bedrock LLM Model (Structuring &amp; Review)</label>
-        <select id="bedrock-select">
-          <option value="us.anthropic.claude-sonnet-5-5">Claude Sonnet 5.5 (Top Accuracy · Full Context)</option>
-          <option value="us.amazon.nova-pro-v1:0">Amazon Nova Pro (High Accuracy · AWS Native)</option>
-          <option value="us.anthropic.claude-sonnet-4-6">Claude Sonnet 4.6 (High Accuracy)</option>
-          <option value="us.anthropic.claude-sonnet-5-6">Claude Sonnet 5.6 (Bedrock)</option>
-          <option value="us.anthropic.claude-haiku-5-5">Claude Haiku 5.5 (Fast &amp; Low Cost)</option>
-          <option value="us.anthropic.claude-haiku-4-5-20251001-v1:0">Claude Haiku 4.5 (Fastest Claude)</option>
-          <option value="us.anthropic.claude-sonnet-5">Claude Sonnet 5 (Bedrock)</option>
-          <option value="us.amazon.nova-2-lite-v1:0">Amazon Nova 2 Lite (Fast Low Cost)</option>
-          <option value="us.amazon.nova-lite-v1:0">Amazon Nova Lite</option>
-          <option value="us.amazon.nova-micro-v1:0">Amazon Nova Micro (Ultra Low Cost)</option>
-          <option value="offline_fallback">Offline Rule-Based Fallback ($0)</option>
-        </select>
-      </div>
-
       <div class="controls-grid">
         <div class="field">
           <label for="meta-name">Patient Name (Chart / Override)</label>
@@ -115,9 +98,14 @@
           <input id="meta-dob" type="text" placeholder="MM/DD/YYYY" />
         </div>
         <div class="field">
-          <label for="meta-doi">Date of Injury / Visit</label>
+          <label for="meta-doi">Date of Injury</label>
           <input id="meta-doi" type="text" placeholder="MM/DD/YYYY" />
         </div>
+      </div>
+
+      <div class="field">
+        <label for="meta-visit-date">Date (Visit / Dictation)</label>
+        <input id="meta-visit-date" type="text" placeholder="MM/DD/YYYY" />
       </div>
 
       <div class="prior-box">
@@ -191,6 +179,7 @@
           </div>
         </div>
         <div id="repair-list" class="repair-list"></div>
+        <div id="repair-history" class="hidden" style="margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(148,163,184,0.2); font-size: 11px; color: #94a3b8; overflow-x: auto;"></div>
       </div>
 
       <div id="tab-clean" class="note-box empty-state" contenteditable="true">
@@ -211,6 +200,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=20261225a"></script>
+  <script src="/static/app.js?v=20261225d"></script>
 </body>
 </html>

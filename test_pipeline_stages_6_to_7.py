@@ -588,10 +588,8 @@ def test_bedrock_model_options_order_and_sonnet_nova_temperature(monkeypatch):
     models = r_h.json()["bedrock_models"]
     ids = [m["id"] for m in models]
 
-    assert ids[0] == "us.anthropic.claude-sonnet-5-5"
-    assert ids[1] == "us.amazon.nova-pro-v1:0"
-    assert "us.anthropic.claude-haiku-5-5" in ids
-    assert "offline_fallback" in ids
+    assert ids == ["us.anthropic.claude-sonnet-5-5"]
+    assert st_mod.DEFAULT_BEDROCK_MODEL == "us.anthropic.claude-haiku-5-5"
     assert all(not mid.startswith("global.") for mid in ids)
 
     # Verify pricing entries exist for both new top models
@@ -627,3 +625,33 @@ def test_bedrock_model_options_order_and_sonnet_nova_temperature(monkeypatch):
     assert seen_cfgs[1][1].get("temperature") == 0.0
     assert u_sonnet["estimated_cost_usd"] > 0
     assert u_nova["estimated_cost_usd"] > 0
+
+
+def test_filename_metadata_overrides_asr_header_without_mutating_transcript():
+    from pipeline.normalize import parse_audio_filename_metadata
+
+    fn = "DC-22380_ALEXIE-FONSECA_237450_F_42_07-31-1984_05-18-2026_11-16-2026_ONS001__2026-12-02T134653Z_.m4a"
+    fn_meta = parse_audio_filename_metadata(fn)
+    patient_meta = {k: v for k, v in fn_meta.items() if k != "doctor_id"}
+
+    # Simulated noisy ASR transcript with misspelled name & wrong date
+    noisy_tx = "Patient Name: Alexis Vonseka. Record #: 999999. Date: 01/01/2020. Chief Complaint: Neck pain."
+    doc = structure_clinical_transcript(
+        noisy_tx,
+        "connecticut_followup_tel",
+        patient_meta=patient_meta,
+        use_bedrock=False,
+        templates_dir=TEMPLATES_DIR,
+    )
+    assert doc.header["patient_name"] == "Alexie Fonseca"
+    assert doc.header["record_number"] == "237450"
+    assert doc.header["visit_date"] == "12/02/2026"
+    assert doc.header["dob"] == "07/31/1984"
+    assert doc.header["doi"] == "05/18/2026"
+    rendered = render_txt(doc, doctor_id="DC-22380", templates_dir=TEMPLATES_DIR)
+    assert "Alexie Fonseca" in rendered
+    assert "237450" in rendered
+    assert "12/02/2026" in rendered
+    assert "07/31/1984" in rendered
+    assert "05/18/2026" in rendered
+

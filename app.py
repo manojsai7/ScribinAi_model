@@ -32,6 +32,7 @@ from pipeline.api_auth import (
 )
 from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
+from pipeline.normalize import parse_audio_filename_metadata
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
 from pipeline.prior_docs import PriorDocStore, detect_macros_and_references
 from pipeline.structurer import DEFAULT_BEDROCK_MODEL, structure_clinical_transcript
@@ -55,17 +56,7 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
 
 BEDROCK_MODEL_OPTIONS = [
-    {"id": "us.anthropic.claude-sonnet-5-5", "label": "Claude Sonnet 5.5 (Top Accuracy · Full Context)"},
-    {"id": "us.amazon.nova-pro-v1:0", "label": "Amazon Nova Pro (High Accuracy · AWS Native)"},
-    {"id": "us.anthropic.claude-sonnet-4-6", "label": "Claude Sonnet 4.6 (High Accuracy)"},
-    {"id": "us.anthropic.claude-sonnet-5-6", "label": "Claude Sonnet 5.6 (Bedrock)"},
-    {"id": "us.anthropic.claude-haiku-5-5", "label": "Claude Haiku 5.5 (Fast & Low Cost)"},
-    {"id": "us.anthropic.claude-haiku-4-5-20251001-v1:0", "label": "Claude Haiku 4.5 (Fastest Claude)"},
-    {"id": "us.anthropic.claude-sonnet-5", "label": "Claude Sonnet 5 (Bedrock)"},
-    {"id": "us.amazon.nova-2-lite-v1:0", "label": "Amazon Nova 2 Lite (Fast Low Cost)"},
-    {"id": "us.amazon.nova-lite-v1:0", "label": "Amazon Nova Lite"},
-    {"id": "us.amazon.nova-micro-v1:0", "label": "Amazon Nova Micro (Ultra Low Cost)"},
-    {"id": "offline_fallback", "label": "Offline Rule-Based Fallback ($0)"},
+    {"id": "us.anthropic.claude-sonnet-5-5", "label": "Claude Sonnet 5.5"},
 ]
 
 def _purge_expired_generated(max_age_minutes: float = GENERATED_TTL_MINUTES) -> int:
@@ -280,7 +271,7 @@ class ProofreadTranscriptRequest(BaseModel):
     asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
     n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
-    bedrock_model_id: Optional[str] = None
+    bedrock_model_id: Optional[str] = "us.anthropic.claude-sonnet-5-5"
     min_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
     require_baa_ack: bool = False
     include_medical: bool = True
@@ -386,6 +377,7 @@ async def transcribe_endpoint(
             word_timestamps=use_wt,
         )
         result["filename"] = file.filename or f"mic_recording{suffix}"
+        result["filename_meta"] = parse_audio_filename_metadata(file.filename or "")
         result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))
         _log_api_event(client, "/api/transcribe", "POST", "ok")
         return result

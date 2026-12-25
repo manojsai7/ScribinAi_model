@@ -387,3 +387,36 @@ def test_medical_lexicon_contains_canonical_terms_and_no_hallucination_rules():
 
     for garbage in ("beating orcs", "rectal steroid", "velococin"):
         assert all(garbage not in k for k in cmap), f"Unexpected hallucination rule: {garbage}"
+
+
+def test_parse_audio_filename_metadata_exact_and_edge_cases():
+    from pipeline.normalize import parse_audio_filename_metadata
+
+    fn = "DC-22380_ALEXIE-FONSECA_237450_F_42_07-31-1984_05-18-2026_11-16-2026_ONS001__2026-12-02T134653Z_.m4a"
+    meta = parse_audio_filename_metadata(fn)
+    assert meta == {
+        "doctor_id": "DC-22380",
+        "patient_name": "Alexie Fonseca",
+        "record_number": "237450",
+        "dob": "07/31/1984",
+        "doi": "05/18/2026",
+        "visit_date": "12/02/2026",
+    }
+
+    # Null / empty slots cleanly excluded + apostrophe/multi-hyphen names
+    fn2 = "DC-22089_MARY-ANN-O'BRIEN_991122_M_50_null_01-02-2026_null_SITE__2026-12-20T090000Z_.wav"
+    meta2 = parse_audio_filename_metadata(fn2)
+    assert meta2 == {
+        "doctor_id": "DC-22089",
+        "patient_name": "Mary Ann O'Brien",
+        "record_number": "991122",
+        "doi": "01/02/2026",
+        "visit_date": "12/20/2026",
+    }
+    assert "dob" not in meta2
+
+    # Non-matching filenames return empty dict safely
+    assert parse_audio_filename_metadata("recording.webm") == {}
+    assert parse_audio_filename_metadata("sample_audio.m4a") == {}
+    assert parse_audio_filename_metadata("") == {}
+

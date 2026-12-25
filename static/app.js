@@ -18,15 +18,16 @@
 
   const templateSelect = document.getElementById("template-select");
   const templateFileInput = document.getElementById("template-file-input");
-  const bedrockSelect = document.getElementById("bedrock-select");
-  const DEFAULT_BEDROCK_MODEL_UI = "us.anthropic.claude-sonnet-5-5";
+  const SMART_REVIEW_MODEL = "us.anthropic.claude-sonnet-5-5";
+  const STRUCTURER_MODEL = "us.anthropic.claude-haiku-5-5";
   function getSelectedBedrockModel() {
-    return (bedrockSelect && bedrockSelect.value) ? bedrockSelect.value : DEFAULT_BEDROCK_MODEL_UI;
+    return SMART_REVIEW_MODEL;
   }
   const metaName = document.getElementById("meta-name");
   const metaRecord = document.getElementById("meta-record");
   const metaDob = document.getElementById("meta-dob");
   const metaDoi = document.getElementById("meta-doi");
+  const metaVisitDate = document.getElementById("meta-visit-date");
   const priorFileInput = document.getElementById("prior-file-input");
   const priorStatus = document.getElementById("prior-status");
   const chkTplDefaults = document.getElementById("chk-tpl-defaults");
@@ -54,6 +55,7 @@
   const repairPanel = document.getElementById("repair-panel");
   const repairSummary = document.getElementById("repair-summary");
   const repairList = document.getElementById("repair-list");
+  const repairHistory = document.getElementById("repair-history");
   const repairApplyAllBtn = document.getElementById("repair-apply-all-btn");
   const repairCloseBtn = document.getElementById("repair-close-btn");
   const copyBtn = document.getElementById("copy-btn");
@@ -73,6 +75,7 @@
   let lastGenerated = null;
   let pendingRepairs = [];
   let acceptedReviews = [];
+  let reviewRunHistory = [];
   let mediaRecorder = null;
   let audioChunks = [];
   let timerInterval = null;
@@ -144,20 +147,6 @@
         }
       }
 
-      if (bedrockSelect && Array.isArray(data.bedrock_models) && data.bedrock_models.length > 0) {
-        const prevModel = bedrockSelect.value;
-        bedrockSelect.innerHTML = "";
-        for (const bm of data.bedrock_models) {
-          const opt = document.createElement("option");
-          opt.value = bm.id;
-          opt.textContent = bm.label;
-          bedrockSelect.appendChild(opt);
-        }
-        if (prevModel && Array.from(bedrockSelect.options).some((o) => o.value === prevModel)) {
-          bedrockSelect.value = prevModel;
-        }
-      }
-
       const ttlMin = data.artifact_ttl_minutes || 60;
       priorStatus.textContent = `${data.prior_docs_count || 0} prior note(s) indexed`;
       if (statRetention) {
@@ -169,12 +158,77 @@
     }
   }
 
+  function parseAudioFilenameMeta(filename) {
+    if (!filename) return {};
+    const base = filename.replace(/\\/g, "/").split("/").pop().replace(/\.[A-Za-z0-9]{2,5}$/, "").trim();
+    if (!base.includes("_")) return {};
+    const nullTokens = new Set(["", "null", "none", "n/a", "na", "unknown"]);
+    const chunks = base.split("__");
+    const parts = chunks[0].split("_");
+    const tail = chunks.slice(1).join(" ");
+    if (parts.length < 3 || !/^[A-Z]{2,5}-\d{3,6}$/i.test(parts[0].trim())) return {};
+
+    const cleanSlot = (i) => {
+      if (i >= parts.length) return "";
+      const v = parts[i].trim();
+      return nullTokens.has(v.toLowerCase()) ? "" : v;
+    };
+    const normDate = (raw) => {
+      const m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+      if (!m) return "";
+      let [, mm, dd, yy] = m;
+      if (yy.length === 2) yy = (parseInt(yy, 10) >= 50 ? "19" : "20") + yy;
+      return `${mm.padStart(2, "0")}/${dd.padStart(2, "0")}/${yy}`;
+    };
+    const titleCaseName = (raw) =>
+      raw
+        .trim()
+        .split(/[\s\-]+/)
+        .filter(Boolean)
+        .map((p) => p.split("'").map((s) => (s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : "")).join("'"))
+        .join(" ");
+
+    const out = {};
+    const rawName = cleanSlot(1);
+    if (rawName && /[A-Za-z]/.test(rawName) && !/\d/.test(rawName)) out.patient_name = titleCaseName(rawName);
+    const rawRec = cleanSlot(2);
+    if (rawRec && /^[A-Za-z0-9\-]{3,20}$/.test(rawRec) && /\d/.test(rawRec)) out.record_number = rawRec;
+    // Slots 3 (sex), 4 (age), 7 (prior date), 8 (site code) intentionally excluded
+    const dob = normDate(cleanSlot(5));
+    if (dob) out.dob = dob;
+    const doi = normDate(cleanSlot(6));
+    if (doi) out.doi = doi;
+    const tsMatch = tail.match(/(?<!\d)(\d{4})-(\d{2})-(\d{2})T\d{6}Z?(?![A-Za-z0-9])/i) || base.match(/(?<!\d)(\d{4})-(\d{2})-(\d{2})T\d{6}Z?(?![A-Za-z0-9])/i);
+    if (tsMatch) out.visit_date = `${tsMatch[2]}/${tsMatch[3]}/${tsMatch[1]}`;
+    return out;
+  }
+
+  function applyFilenameMetaToInputs(meta, { resetFirst = false } = {}) {
+    if (resetFirst) {
+      metaName.value = "";
+      metaRecord.value = "";
+      metaDob.value = "";
+      metaDoi.value = "";
+      if (metaVisitDate) metaVisitDate.value = "";
+    }
+    if (meta.patient_name && (resetFirst || !metaName.value.trim())) metaName.value = meta.patient_name;
+    if (meta.record_number && (resetFirst || !metaRecord.value.trim())) metaRecord.value = meta.record_number;
+    if (meta.dob && (resetFirst || !metaDob.value.trim())) metaDob.value = meta.dob;
+    if (meta.doi && (resetFirst || !metaDoi.value.trim())) metaDoi.value = meta.doi;
+    if (metaVisitDate && meta.visit_date && (resetFirst || !metaVisitDate.value.trim())) {
+      metaVisitDate.value = meta.visit_date;
+    }
+  }
+
   function setAudioSelection(blob, filename) {
     selectedBlob = blob;
     selectedFilename = filename;
     dropTitle.textContent = `Selected: ${filename} (${(blob.size / 1024).toFixed(1)} KB)`;
     audioPreview.src = URL.createObjectURL(blob);
     audioPreview.classList.remove("hidden");
+    // Reset prior patient metadata on new upload to prevent cross-file PHI leakage; keep #doctor-select unchanged
+    const fnMeta = parseAudioFilenameMeta(filename);
+    applyFilenameMetaToInputs(fnMeta, { resetFirst: true });
     runBtn.disabled = false;
     errBanner.classList.add("hidden");
   }
@@ -394,10 +448,13 @@
       tabClean.textContent = data.clean_text || "(empty transcript)";
       tabRaw.textContent = data.raw_text || "(empty transcript)";
 
-      hdrName.textContent = data.header?.patient_name || "--";
-      hdrDate.textContent = data.header?.visit_date || "--";
+      // Keep clean transcript verbatim as transcribed; backfill only empty metadata inputs from filename_meta
+      if (data.filename_meta) {
+        applyFilenameMetaToInputs(data.filename_meta, { resetFirst: false });
+      }
+      hdrName.textContent = metaName.value.trim() || data.header?.patient_name || "--";
+      hdrDate.textContent = (metaVisitDate && metaVisitDate.value.trim()) || data.header?.visit_date || "--";
       hdrTag.textContent = data.header?.visit_tag || "--";
-      if (data.header?.patient_name && !metaName.value) metaName.value = data.header.patient_name;
 
       telBackend.textContent = `${data.backend} (${data.compute_type})`;
       telBackend.className = "pill pill-ok";
@@ -456,11 +513,7 @@
     genSpinner.classList.remove("hidden");
     genLabel.textContent = "Structuring & Validating...";
 
-    const patientMeta = {};
-    if (metaName.value.trim()) patientMeta.patient_name = metaName.value.trim();
-    if (metaRecord.value.trim()) patientMeta.record_number = metaRecord.value.trim();
-    if (metaDob.value.trim()) patientMeta.dob = metaDob.value.trim();
-    if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
+    const patientMeta = collectPatientMeta();
 
     try {
       const res = await fetch("/api/generate-document", {
@@ -473,8 +526,8 @@
           patient_meta: patientMeta,
           explicit_prior_doc_id: metaRecord.value.trim() || null,
           apply_template_defaults: chkTplDefaults.checked,
-          bedrock_model_id: getSelectedBedrockModel(),
-          use_bedrock: getSelectedBedrockModel() !== "offline_fallback",
+          bedrock_model_id: STRUCTURER_MODEL,
+          use_bedrock: true,
           asr_review_flags: lastResult?.review_flags || [],
           low_conf_spans: lastResult?.low_conf_spans || [],
         }),
@@ -570,11 +623,59 @@
 
     repairList.innerHTML = "";
     const u = data.usage || {};
+    const tempTag = (u.temperature !== undefined && u.temperature !== null) ? ` · temp ${u.temperature}` : "";
+    const latTag = (u.latency_sec != null) ? ` · ${Number(u.latency_sec).toFixed(2)}s` : "";
     const tokTag = (u.input_tokens || u.output_tokens)
       ? ` · ${u.input_tokens || 0} in / ${u.output_tokens || 0} out`
       : "";
     const costTag = (u.estimated_cost_usd != null) ? ` · $${Number(u.estimated_cost_usd).toFixed(4)}` : "";
-    repairSummary.textContent = `${titleLabel} (${modelLabel} · min conf ${minConfPct}%): ${pendingRepairs.length} patch(es) · ${abstained.length} abstained · ${rejected.length} blocked${tokTag}${costTag}`;
+    repairSummary.textContent = `${titleLabel} (${modelLabel}${tempTag} · min conf ${minConfPct}%): ${pendingRepairs.length} patch(es) · ${abstained.length} abstained · ${rejected.length} blocked${latTag}${tokTag}${costTag}`;
+    if (repairHistory) {
+      reviewRunHistory.unshift({
+        model: modelLabel,
+        temp: u.temperature !== undefined && u.temperature !== null ? String(u.temperature) : "--",
+        patches: pendingRepairs.length,
+        abstained: abstained.length,
+        blocked: rejected.length,
+        latency: u.latency_sec != null ? `${Number(u.latency_sec).toFixed(2)}s` : "--",
+        tokens: (u.input_tokens || u.output_tokens) ? `${u.input_tokens || 0}/${u.output_tokens || 0}` : "--",
+        cost: u.estimated_cost_usd != null ? `$${Number(u.estimated_cost_usd).toFixed(4)}` : "--",
+      });
+      if (reviewRunHistory.length > 6) reviewRunHistory.pop();
+      repairHistory.innerHTML = "";
+      if (reviewRunHistory.length >= 1) {
+        const hdr = document.createElement("div");
+        hdr.style.fontWeight = "600";
+        hdr.style.marginBottom = "4px";
+        hdr.textContent = "Model Comparison History (this session)";
+        repairHistory.appendChild(hdr);
+        const tbl = document.createElement("table");
+        tbl.style.width = "100%";
+        tbl.style.borderCollapse = "collapse";
+        tbl.style.fontFamily = "monospace";
+        const thead = document.createElement("tr");
+        ["Model", "Temp", "Patches", "Abst", "Blk", "Latency", "In/Out", "Est. Cost"].forEach((col) => {
+          const th = document.createElement("th");
+          th.style.textAlign = "left";
+          th.style.padding = "2px 6px 2px 0";
+          th.textContent = col;
+          thead.appendChild(th);
+        });
+        tbl.appendChild(thead);
+        for (const r of reviewRunHistory) {
+          const tr = document.createElement("tr");
+          [r.model, r.temp, r.patches, r.abstained, r.blocked, r.latency, r.tokens, r.cost].forEach((val) => {
+            const td = document.createElement("td");
+            td.style.padding = "2px 6px 2px 0";
+            td.textContent = String(val);
+            tr.appendChild(td);
+          });
+          tbl.appendChild(tr);
+        }
+        repairHistory.appendChild(tbl);
+        repairHistory.classList.remove("hidden");
+      }
+    }
     repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.length < 2);
 
     if (pendingRepairs.length === 0) {
@@ -799,6 +900,7 @@
     if (metaRecord.value.trim()) patientMeta.record_number = metaRecord.value.trim();
     if (metaDob.value.trim()) patientMeta.dob = metaDob.value.trim();
     if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
+    if (metaVisitDate && metaVisitDate.value.trim()) patientMeta.visit_date = metaVisitDate.value.trim();
     return patientMeta;
   }
 
@@ -810,11 +912,6 @@
 
   async function runTranscriptReview(endpoint, payload, triggerBtn, busyLabel, titleLabel) {
     if (!hasCleanTranscript()) return;
-    if (getSelectedBedrockModel() === "offline_fallback") {
-      errBanner.textContent = `Select a Bedrock LLM model (e.g., Claude Sonnet 5.5 or Amazon Nova Pro) for ${titleLabel.toLowerCase()}.`;
-      errBanner.classList.remove("hidden");
-      return;
-    }
     errBanner.classList.add("hidden");
     const oldLabel = triggerBtn.textContent;
     if (proofreadBtn) proofreadBtn.disabled = true;
@@ -923,8 +1020,18 @@
         telValidation.className = "pill pill-muted";
         if (repairPanel) repairPanel.classList.add("hidden");
         if (repairList) repairList.innerHTML = "";
+        if (repairHistory) {
+          repairHistory.innerHTML = "";
+          repairHistory.classList.add("hidden");
+        }
         pendingRepairs = [];
         acceptedReviews = [];
+        reviewRunHistory = [];
+        metaName.value = "";
+        metaRecord.value = "";
+        metaDob.value = "";
+        metaDoi.value = "";
+        if (metaVisitDate) metaVisitDate.value = "";
         if (statCost) statCost.textContent = "Bedrock: --";
         if (proofreadBtn) proofreadBtn.disabled = true;
         copyBtn.disabled = true;

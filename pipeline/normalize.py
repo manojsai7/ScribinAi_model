@@ -312,3 +312,88 @@ def normalize_clinical_numbers(
                 ))
 
     return out, audit
+
+
+_FILENAME_NULL_TOKENS = {"", "null", "none", "n/a", "na", "unknown"}
+_FILENAME_DOCTOR_RE = re.compile(r"^[A-Z]{2,5}-\d{3,6}$", re.IGNORECASE)
+_FILENAME_RECORD_RE = re.compile(r"^[A-Za-z0-9\-]{3,20}$")
+_FILENAME_ISO_TS_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})T\d{6}Z?(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def _titlecase_filename_name(raw: str) -> str:
+    """Convert 'ALEXIE-FONSECA' or 'MARY-ANN-O'BRIEN' into clean Title Case."""
+    parts = [p for p in re.split(r"[\s\-]+", raw.strip()) if p]
+    out: List[str] = []
+    for p in parts:
+        # Handle apostrophe names like O'BRIEN -> O'Brien
+        if "'" in p:
+            sub = [s.capitalize() for s in p.split("'")]
+            out.append("'".join(sub))
+        else:
+            out.append(p.capitalize())
+    return " ".join(out)
+
+
+def parse_audio_filename_metadata(filename: str) -> Dict[str, str]:
+    """Parse clinic header metadata from structured audio filenames while excluding null/ignored slots.
+
+    Verified format:
+      <doctor_id>_<patient_name>_<record_number>_<sex>_<age>_<dob>_<doi>_<prior_date>_<site>__<YYYY-MM-DDTHHMMSSZ>_.<ext>
+    Example:
+      DC-22380_ALEXIE-FONSECA_237450_F_42_07-31-1984_05-18-2026_11-16-2026_ONS001__2026-12-02T134653Z_.m4a
+      -> {doctor_id: 'DC-22380', patient_name: 'Alexie Fonseca', record_number: '237450',
+          dob: '07/31/1984', doi: '05/18/2026', visit_date: '12/02/2026'}
+    """
+    if not filename:
+        return {}
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", filename.replace("\\", "/").split("/")[-1]).strip()
+    if "_" not in stem:
+        return {}
+
+    meta: Dict[str, str] = {}
+    chunks = stem.split("__")
+    prefix_parts = chunks[0].split("_")
+    tail_str = " ".join(chunks[1:]) if len(chunks) > 1 else ""
+
+    # Require recognizable leading doctor_id + >= 3 prefix parts to avoid parsing arbitrary filenames
+    if len(prefix_parts) < 3 or not _FILENAME_DOCTOR_RE.fullmatch(prefix_parts[0].strip()):
+        return {}
+
+    def _clean_slot(idx: int) -> str:
+        if idx >= len(prefix_parts):
+            return ""
+        val = prefix_parts[idx].strip()
+        return "" if val.lower() in _FILENAME_NULL_TOKENS else val
+
+    meta["doctor_id"] = prefix_parts[0].strip().upper()
+
+    raw_name = _clean_slot(1)
+    if raw_name and re.search(r"[A-Za-z]", raw_name) and not re.search(r"\d", raw_name):
+        meta["patient_name"] = _titlecase_filename_name(raw_name)
+
+    raw_rec = _clean_slot(2)
+    if raw_rec and _FILENAME_RECORD_RE.fullmatch(raw_rec) and re.search(r"\d", raw_rec):
+        meta["record_number"] = raw_rec
+
+    # Slots 3 (sex), 4 (age), 7 (prior/extra date), 8 (site code) are intentionally excluded
+    raw_dob = _clean_slot(5)
+    if raw_dob:
+        norm_dob, ok_dob = normalize_header_date(raw_dob, prefer_past=True)
+        if ok_dob:
+            meta["dob"] = norm_dob
+
+    raw_doi = _clean_slot(6)
+    if raw_doi:
+        norm_doi, ok_doi = normalize_header_date(raw_doi, prefer_past=False)
+        if ok_doi:
+            meta["doi"] = norm_doi
+
+    ts_m = _FILENAME_ISO_TS_RE.search(tail_str) or _FILENAME_ISO_TS_RE.search(stem)
+    if ts_m:
+        iso_date = f"{ts_m.group(2)}/{ts_m.group(3)}/{ts_m.group(1)}"
+        norm_vd, ok_vd = normalize_header_date(iso_date, prefer_past=False)
+        if ok_vd:
+            meta["visit_date"] = norm_vd
+
+    return meta
+

@@ -308,6 +308,15 @@ def test_app_clinician_dedupe_flags_forwarding_bedrock_warning_and_ttl_purge(tmp
     assert "DC-22089_dora" in ui_ids and "DC-22089_lora" not in ui_ids
     assert any("Thomas F. Roush" in d["display_name"] for d in h["ui_doctors"])
 
+    # Verify v3_dora (ct2) supersedes clean_v2 (ct2) and older adapters in ui_doctors
+    _, ui_v3 = web_app._enrich_and_dedupe_doctors([
+        {"doctor_id": "GENERAL", "backends": ["ct2", "merged"]},
+        {"doctor_id": "DC-22089_clean_v2", "backends": ["ct2", "merged"]},
+        {"doctor_id": "DC-22089_v3_dora", "backends": ["ct2", "merged"]},
+        {"doctor_id": "DC-22089_dora", "backends": ["adapters"]},
+    ])
+    assert [d["doctor_id"] for d in ui_v3] == ["GENERAL", "DC-22089_v3_dora"]
+
     # Force Bedrock invocation failure -> must generate fallback doc AND expose bedrock_fallback_used + bedrock_error
     def boom(*args, **kwargs):
         raise RuntimeError("AccessDeniedException: simulated IAM failure")
@@ -342,3 +351,89 @@ def test_app_clinician_dedupe_flags_forwarding_bedrock_warning_and_ttl_purge(tmp
     assert r_del.status_code == 200
     assert r_del.json()["status"] == "cleared"
     assert not any(gen_dir.iterdir())
+
+
+def test_patient_group_handles_numeric_suffix_and_apostrophe():
+    import prepare_doctor_dataset as pdd
+
+    assert pdd.extract_patient_group("DC-22089_ALEXANDER-WILSON-3_224880_M_30_09-08-1995.m4a") == "pid_224880"
+    assert pdd.extract_patient_group("DC-22089_JANE-O'CONNOR-2_237456_F_41_01-01-1985.wav") == "pid_237456"
+    assert train_lora._patient_group("DC-22089_ALEXANDER-WILSON-3_224880_M_30.m4a") == "pid_224880"
+    assert train_lora._patient_group("DC-22089_JANE-O'CONNOR-2_237456_F_41.wav") == "pid_237456"
+
+
+def test_collect_sources_extensionless_docx_urgent_and_unique_pid_date(tmp_path):
+    s_mrr = tmp_path / "mrr"
+    s_aug = tmp_path / "aug"
+    s_mrr.mkdir()
+    s_aug.mkdir()
+
+    def make_docx(p, text):
+        d = docx.Document()
+        d.add_paragraph(text)
+        d.save(str(p))
+
+    # 1. Extensionless .docx ZIP + URGENT suffix mismatch
+    (s_mrr / "DC-22089_PAT-ONE_111111_F_50_01-01-1976_01-01-2025_03-23-2026_CSI001__2026URGENT.m4a").write_bytes(b"a")
+    make_docx(s_mrr / "DC-22089_PAT-ONE_111111_F_50_01-01-1976_01-01-2025_03-23-2026_CSI001__2026", "MRR content")
+
+    # 2. Unique 1-to-1 (PID, date) short-named doc inside same folder
+    (s_aug / "DC-22089_PAT-TWO-3_222222_M_30_01-01-1996_05-05-2025_08-06-2026_CSI001.m4a").write_bytes(b"a")
+    make_docx(s_aug / "222222_Pat-Two_2026-08-06_FOLLOWUP NOTE.docx", "Followup content")
+
+    # 3. Ambiguous same-day multi-visit docs MUST stay unmatched
+    (s_aug / "DC-22089_PAT-THREE-2_333333_M_40_01-01-1986_05-05-2025_08-17-2026_CSI001__1.m4a").write_bytes(b"a")
+    (s_aug / "DC-22089_PAT-THREE-2_333333_M_40_01-01-1986_05-05-2025_08-17-2026_CSI001__2.m4a").write_bytes(b"a")
+    make_docx(s_aug / "333333_Pat-Three_2026-08-17_NOTE1.docx", "Note 1")
+    make_docx(s_aug / "333333_Pat-Three_2026-08-17_NOTE2.docx", "Note 2")
+
+    qc = tmp_path / "qc"
+    df = rcd.collect_sources([str(s_mrr), str(s_aug)], "DC-22089", qc, recover_pid_date_matches=True)
+    rules = dict(zip(df["file_id"].map(lambda s: s.split("_")[2]), df["match_rule"]))
+    assert rules == {"111111": "urgent_suffix_norm", "222222": "unique_pid_date"}
+    assert "MRR content" in rcd._read_text_from_source(
+        __import__("pathlib").Path(df.loc[df["match_rule"] == "urgent_suffix_norm", "text_path"].iloc[0])
+    )
+
+
+def test_compute_clip_noise_stats_vad_snr_and_clipping():
+    sr = 16000
+    rng = np.random.default_rng(0)
+    # Clean clip: 1s quiet pause + 1s loud speech
+    pause_clean = rng.normal(0.0, 0.002, size=sr).astype(np.float32)
+    speech_clean = (0.1 * np.sin(2 * np.pi * 300 * np.arange(sr) / sr)).astype(np.float32)
+    clean_clip = np.concatenate([pause_clean, speech_clean])
+    st_clean = rcd.compute_clip_noise_stats(clean_clip, [{"start": sr, "end": 2 * sr}], 0, 2 * sr, sr=sr)
+    assert st_clean["snr_db"] is not None and st_clean["snr_db"] > 25.0
+    assert st_clean["clip_ratio"] == 0.0
+
+    # Noisy clip: 1s loud static + 1s speech barely above noise
+    pause_noisy = rng.normal(0.0, 0.08, size=sr).astype(np.float32)
+    speech_noisy = (0.1 * np.sin(2 * np.pi * 300 * np.arange(sr) / sr) + rng.normal(0.0, 0.08, size=sr)).astype(np.float32)
+    noisy_clip = np.concatenate([pause_noisy, speech_noisy])
+    st_noisy = rcd.compute_clip_noise_stats(noisy_clip, [{"start": sr, "end": 2 * sr}], 0, 2 * sr, sr=sr)
+    assert st_noisy["snr_db"] is not None and st_noisy["snr_db"] < 8.0
+
+    # Continuous speech (no pause): snr_db must be None (never falsely dropped!)
+    st_nopause = rcd.compute_clip_noise_stats(speech_clean, [{"start": 0, "end": sr}], 0, sr, sr=sr)
+    assert st_nopause["snr_db"] is None
+
+
+def test_assign_balanced_patient_splits_pins_test_groups():
+    import pandas as pd
+    import prepare_doctor_dataset as pdd
+
+    rows = [
+        {"patient_group": f"pid_{i}", "duration": 10.0}
+        for i in range(1, 21)
+    ]
+    df = pd.DataFrame(rows)
+    pinned = {"pid_1", "pid_2"}
+    out = pdd.assign_balanced_patient_splits(df, n_trials=20, pinned_test_groups=pinned)
+    test_pids = set(out.loc[out["split"] == "test", "patient_group"])
+    assert pinned.issubset(test_pids)
+    assert len(test_pids) == 2  # 10% of 20 == 2
+    assert not (test_pids & set(out.loc[out["split"] == "train", "patient_group"]))
+    assert not (test_pids & set(out.loc[out["split"] == "validation", "patient_group"]))
+
+

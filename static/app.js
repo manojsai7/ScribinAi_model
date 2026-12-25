@@ -8,10 +8,6 @@
   const dropTitle = document.getElementById("drop-title");
   const audioPreview = document.getElementById("audio-preview");
   const doctorSelect = document.getElementById("doctor-select");
-  const chkPost = document.getElementById("chk-postprocess");
-  const chkLexicon = document.getElementById("chk-lexicon");
-  const chkDates = document.getElementById("chk-dates");
-  const chkFallback = document.getElementById("chk-fallback");
   const runBtn = document.getElementById("run-btn");
   const runSpinner = document.getElementById("run-spinner");
   const runLabel = document.getElementById("run-label");
@@ -463,11 +459,11 @@
     const form = new FormData();
     form.append("file", selectedBlob, selectedFilename);
     form.append("doctor_id", doctorSelect.value);
-    form.append("apply_postprocess", chkPost.checked);
-    form.append("rewrite_commands", chkPost.checked);
-    form.append("normalize_dates", chkDates.checked);
-    form.append("apply_lexicon", chkLexicon.checked);
-    form.append("allow_base_fallback", chkFallback.checked);
+    form.append("apply_postprocess", "true");
+    form.append("rewrite_commands", "true");
+    form.append("normalize_dates", "true");
+    form.append("apply_lexicon", "true");
+    form.append("allow_base_fallback", "true");
 
     try {
       const res = await fetch("/api/transcribe", { method: "POST", body: form });

@@ -29,10 +29,12 @@ import ctypes
 import difflib
 import gc
 import hashlib
+import json
 import os
 import re
 import shutil
 import time
+import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -59,6 +61,10 @@ MIN_DUR = 1.0
 MIN_SPEECH_RATIO = 0.35
 MIN_RMS_DBFS = -50.0
 MIN_CPS, MAX_CPS = 1.5, 35.0
+MAX_CLIP_RATIO = 0.05
+DEFAULT_MIN_SNR_DB = 8.0
+DEFAULT_WARN_SNR_DB = 14.0
+MIN_NON_SPEECH_SEC_FOR_SNR = 0.30
 
 _HEADER_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     (
@@ -161,22 +167,55 @@ def _preload_cublas_if_needed() -> None:
                 return
 
 
+def _is_zip_docx(path: Path) -> bool:
+    """Return True if path is a valid .docx ZIP container (even with no file extension, e.g. Alex MRR)."""
+    try:
+        with path.open("rb") as fh:
+            if fh.read(4) != b"PK\x03\x04":
+                return False
+        with zipfile.ZipFile(path) as zf:
+            return "word/document.xml" in zf.namelist()
+    except Exception:
+        return False
+
+
 def _read_text_from_source(path: Path) -> str:
-    if path.suffix.lower() == ".docx":
+    if path.suffix.lower() == ".docx" or (path.suffix == "" and _is_zip_docx(path)):
         return pdd.extract_docx_text(str(path))
     return path.read_text(encoding="utf-8-sig", errors="ignore")
+
+
+def _extract_iso_dates(stem: str) -> set[str]:
+    mmdd = re.findall(r"(\d{2})-(\d{2})-(\d{4})", stem)
+    ymd = re.findall(r"(\d{4})-(\d{2})-(\d{2})", stem)
+    return {f"{y}-{m}-{d}" for m, d, y in mmdd} | {f"{y}-{m}-{d}" for y, m, d in ymd}
+
+
+def _extract_pid_any(stem: str) -> str:
+    g = pdd.extract_patient_group(stem)
+    if g.startswith("pid_"):
+        return g[4:]
+    m = re.match(r"^(\d{5,8})(?:_|$)", stem)
+    return m.group(1) if m else ""
+
+
+def _strip_urgent_token(stem: str) -> str:
+    return re.sub(r"_?URGENT$", "", stem.strip(), flags=re.I).rstrip("_")
 
 
 def collect_sources(
     source_dirs: List[str],
     doctor_id: str,
     qc_out_dir: Path,
+    *,
+    recover_pid_date_matches: bool = False,
 ) -> pd.DataFrame:
-    """Collect, deduplicate, and pair audio (.m4a/.wav) <-> text (.docx/.txt) across multiple folders."""
-    audio_map: Dict[str, Tuple[int, float, Path]] = {}
-    text_map: Dict[str, Tuple[int, float, Path]] = {}
+    """Collect, deduplicate, and pair audio (.m4a/.wav) <-> text (.docx/.txt/extensionless docx) across folders."""
+    audio_map: Dict[str, Tuple[int, float, Path, int]] = {}
+    text_map: Dict[str, Tuple[int, float, Path, int]] = {}
+    alt_text_map: Dict[str, Tuple[int, float, Path, int]] = {}  # non-prefixed docs inside same folder (e.g. <PID>_<NAME>_<YYYY-MM-DD>_*.docx)
 
-    for sdir in source_dirs:
+    for dir_idx, sdir in enumerate(source_dirs):
         root = Path(sdir)
         if not root.is_dir():
             raise FileNotFoundError(f"Source folder not found: {root}")
@@ -187,47 +226,155 @@ def collect_sources(
                 p = Path(dp) / fn
                 ext = p.suffix.lower()
                 stem = p.stem
-                if not stem.startswith(f"{doctor_id}_"):
-                    continue
                 st = p.stat()
-                rec = (st.st_size, st.st_mtime, p)
-                if ext in sd.AUDIO_EXTS:
-                    if stem not in audio_map or rec[:2] > audio_map[stem][:2]:
-                        audio_map[stem] = rec
-                elif ext in (".docx", ".txt"):
-                    # Prefer .docx if both exist with identical stem unless .txt is newer/larger
-                    if stem not in text_map or (ext == ".docx" and text_map[stem][2].suffix.lower() != ".docx") or rec[:2] > text_map[stem][:2]:
-                        text_map[stem] = rec
+                rec = (st.st_size, st.st_mtime, p, dir_idx)
 
-    matched_stems = sorted(set(audio_map) & set(text_map))
+                is_audio = ext in sd.AUDIO_EXTS
+                is_text = (ext in (".docx", ".txt")) or (ext == "" and _is_zip_docx(p))
+                if not is_audio and not is_text:
+                    continue
+
+                if stem.startswith(f"{doctor_id}_"):
+                    if is_audio:
+                        if stem not in audio_map or rec[:2] > audio_map[stem][:2]:
+                            audio_map[stem] = rec
+                    else:
+                        prev = text_map.get(stem)
+                        cur_is_docx = ext == ".docx" or ext == ""
+                        prev_is_docx = bool(prev and (prev[2].suffix.lower() == ".docx" or prev[2].suffix == ""))
+                        if prev is None or (cur_is_docx and not prev_is_docx) or rec[:2] > prev[:2]:
+                            text_map[stem] = rec
+                elif recover_pid_date_matches and is_text and _extract_pid_any(stem):
+                    if stem not in alt_text_map or rec[:2] > alt_text_map[stem][:2]:
+                        alt_text_map[stem] = rec
+
+    matched_pairs: List[Tuple[str, Tuple[int, float, Path, int], Tuple[int, float, Path, int], str]] = []
+    used_audio: set[str] = set()
+    used_text: set[str] = set()
+    used_alt_text: set[str] = set()
+
+    # Pass 1: exact filename stem match
+    for stem in sorted(set(audio_map) & set(text_map)):
+        matched_pairs.append((stem, audio_map[stem], text_map[stem], "exact_stem"))
+        used_audio.add(stem)
+        used_text.add(stem)
+
+    if recover_pid_date_matches:
+        # Pass 2: trailing URGENT suffix normalization within the same source folder
+        rem_t_norm: Dict[str, List[str]] = defaultdict(list)
+        for ts in sorted(set(text_map) - used_text):
+            rem_t_norm[(text_map[ts][3], _strip_urgent_token(ts))].append(ts)
+        for ast in sorted(set(audio_map) - used_audio):
+            key = (audio_map[ast][3], _strip_urgent_token(ast))
+            cands = rem_t_norm.get(key, [])
+            if len(cands) == 1 and cands[0] not in used_text:
+                ts = cands[0]
+                matched_pairs.append((ast, audio_map[ast], text_map[ts], "urgent_suffix_norm"))
+                used_audio.add(ast)
+                used_text.add(ts)
+
+        # Pass 3: strict 1-to-1 (source_dir, patient_id, iso_date) match for short-named docs (<PID>_<NAME>_<YYYY-MM-DD>_*.docx)
+        rem_a = sorted(set(audio_map) - used_audio)
+        rem_alt = sorted(set(alt_text_map) - used_alt_text)
+        pair_a_to_docs: Dict[str, List[str]] = defaultdict(list)
+        pair_d_to_auds: Dict[str, List[str]] = defaultdict(list)
+        for ast in rem_a:
+            apid = _extract_pid_any(ast)
+            adates = _extract_iso_dates(ast)
+            adir = audio_map[ast][3]
+            if not apid or not adates:
+                continue
+            for dst in rem_alt:
+                drec = alt_text_map[dst]
+                if drec[3] != adir or _extract_pid_any(dst) != apid:
+                    continue
+                if adates & _extract_iso_dates(dst):
+                    pair_a_to_docs[ast].append(dst)
+                    pair_d_to_auds[dst].append(ast)
+        for ast in rem_a:
+            dcands = pair_a_to_docs.get(ast, [])
+            if len(dcands) == 1:
+                dst = dcands[0]
+                if len(pair_d_to_auds.get(dst, [])) == 1 and dst not in used_alt_text:
+                    matched_pairs.append((ast, audio_map[ast], alt_text_map[dst], "unique_pid_date"))
+                    used_audio.add(ast)
+                    used_alt_text.add(dst)
+
     unmatched_rows: List[dict] = []
-    for s in sorted(set(audio_map) - set(text_map)):
-        pid_m = re.search(r"_(\d{5,7})_", s)
-        near = [d for d in text_map if pid_m and f"_{pid_m.group(1)}_" in d] if pid_m else []
+    for s in sorted(set(audio_map) - used_audio):
+        pid = _extract_pid_any(s)
+        near = [d for d in text_map if pid and f"_{pid}_" in d] if pid else []
         unmatched_rows.append({
             "kind": "audio_only",
             "file_id": s,
             "path": str(audio_map[s][2]),
             "same_pid_candidates": ";".join(near[:3]),
         })
-    for s in sorted(set(text_map) - set(audio_map)):
+    for s in sorted(set(text_map) - used_text):
         unmatched_rows.append({"kind": "doc_only", "file_id": s, "path": str(text_map[s][2]), "same_pid_candidates": ""})
+    for s in sorted(set(alt_text_map) - used_alt_text):
+        unmatched_rows.append({"kind": "alt_doc_unmatched", "file_id": s, "path": str(alt_text_map[s][2]), "same_pid_candidates": ""})
 
     qc_out_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(unmatched_rows, columns=["kind", "file_id", "path", "same_pid_candidates"]).to_csv(
         qc_out_dir / "unmatched_report.csv", index=False, encoding="utf-8"
     )
-    print(f"[{doctor_id}] Paired {len(matched_stems)} recordings across {len(source_dirs)} folder(s) | unmatched={len(unmatched_rows)}", flush=True)
+    rule_counts = Counter(r[3] for r in matched_pairs)
+    print(
+        f"[{doctor_id}] Paired {len(matched_pairs)} recordings across {len(source_dirs)} folder(s) "
+        f"(rules={dict(rule_counts)}) | unmatched={len(unmatched_rows)}",
+        flush=True,
+    )
 
     return pd.DataFrame([
         {
             "file_id": stem,
-            "filename": audio_map[stem][2].name,
-            "audio_path": str(audio_map[stem][2]),
-            "text_path": str(text_map[stem][2]),
+            "filename": arec[2].name,
+            "audio_path": str(arec[2]),
+            "text_path": str(trec[2]),
+            "match_rule": rule,
+            "source_dir_idx": arec[3],
         }
-        for stem in matched_stems
+        for stem, arec, trec, rule in sorted(matched_pairs, key=lambda x: x[0])
     ])
+
+
+def compute_clip_noise_stats(
+    clip: np.ndarray,
+    speech_ts: List[dict],
+    s_smp: int,
+    e_smp: int,
+    sr: int = TARGET_SR,
+) -> Dict[str, Optional[float]]:
+    """Compute true VAD-separated speech dBFS, non-speech noise floor dBFS, SNR, and clipping ratio."""
+    n = len(clip)
+    if n == 0:
+        return {"rms_dbfs": -99.0, "speech_dbfs": None, "noise_dbfs": None, "snr_db": None, "clip_ratio": 0.0, "non_speech_sec": 0.0}
+    rms = float(np.sqrt(np.mean(clip ** 2)))
+    rms_dbfs = round(float(20.0 * np.log10(max(rms, 1e-12))), 2)
+    clip_ratio = round(float(np.mean(np.abs(clip) >= 0.99)), 6)
+
+    sp_mask = np.zeros(n, dtype=bool)
+    for seg in speech_ts:
+        ls = max(0, int(seg["start"]) - s_smp)
+        le = min(n, int(seg["end"]) - s_smp)
+        if le > ls:
+            sp_mask[ls:le] = True
+
+    sp = clip[sp_mask]
+    ns = clip[~sp_mask]
+    ns_sec = len(ns) / float(sr)
+    sp_db = round(float(20.0 * np.log10(max(float(np.sqrt(np.mean(sp ** 2))), 1e-12))), 2) if len(sp) else None
+    ns_db = round(float(20.0 * np.log10(max(float(np.sqrt(np.mean(ns ** 2))), 1e-12))), 2) if len(ns) else None
+    snr_db = round(sp_db - ns_db, 2) if (sp_db is not None and ns_db is not None and ns_sec >= MIN_NON_SPEECH_SEC_FOR_SNR) else None
+    return {
+        "rms_dbfs": rms_dbfs,
+        "speech_dbfs": sp_db,
+        "noise_dbfs": ns_db,
+        "snr_db": snr_db,
+        "clip_ratio": clip_ratio,
+        "non_speech_sec": round(ns_sec, 2),
+    }
 
 
 def _norm_token_for_align(tok: str, asr_set: Optional[set[str]] = None) -> List[str]:
@@ -585,6 +732,10 @@ def rebuild_doctor_dataset(
     compute_type: Optional[str] = None,
     limit: int = 0,
     max_identical_clips: int = 5,
+    recover_pid_date_matches: bool = False,
+    min_snr_db: float = DEFAULT_MIN_SNR_DB,
+    warn_snr_db: float = DEFAULT_WARN_SNR_DB,
+    max_clip_ratio: float = MAX_CLIP_RATIO,
 ) -> Path:
     t0 = time.time()
     if device == "cuda":
@@ -597,7 +748,12 @@ def rebuild_doctor_dataset(
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
 
-    df_raw = collect_sources(source_dirs, doctor_id, qc_out_dir)
+    df_raw = collect_sources(
+        source_dirs,
+        doctor_id,
+        qc_out_dir,
+        recover_pid_date_matches=recover_pid_date_matches,
+    )
     if limit > 0:
         df_raw = df_raw.head(limit)
     if df_raw.empty:
@@ -617,6 +773,7 @@ def rebuild_doctor_dataset(
 
     kept_rows: List[dict] = []
     skipped_rows: List[dict] = []
+    noise_rows: List[dict] = []
     seen_md5: Dict[str, str] = {}
 
     for idx, row in df_raw.iterrows():
@@ -664,10 +821,22 @@ def rebuild_doctor_dataset(
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "too_long"})
                 continue
 
-            rms = float(np.sqrt(np.mean(clip ** 2))) if len(clip) else 0.0
-            rms_dbfs = 20.0 * np.log10(max(rms, 1e-12))
+            nstats = compute_clip_noise_stats(clip, speech_ts, s_smp, e_smp, sr=TARGET_SR)
+            rms_dbfs = float(nstats["rms_dbfs"] or -99.0)
+            clip_ratio = float(nstats["clip_ratio"] or 0.0)
+            snr_db = nstats["snr_db"]
+            noise_flag = "low_snr_warn" if (snr_db is not None and snr_db < warn_snr_db) else ""
             if rms_dbfs < MIN_RMS_DBFS:
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "low_rms_dbfs"})
+                noise_rows.append({"stem": f"{stem}_seg_{c_idx:04d}", "source_file": filename, "duration": round(dur, 2), **nstats, "noise_flag": noise_flag, "rejected_reason": "low_rms_dbfs"})
+                continue
+            if max_clip_ratio > 0 and clip_ratio > max_clip_ratio:
+                skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "severe_clipping"})
+                noise_rows.append({"stem": f"{stem}_seg_{c_idx:04d}", "source_file": filename, "duration": round(dur, 2), **nstats, "noise_flag": "clipping", "rejected_reason": "severe_clipping"})
+                continue
+            if min_snr_db > 0 and snr_db is not None and snr_db < min_snr_db:
+                skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "low_vad_snr"})
+                noise_rows.append({"stem": f"{stem}_seg_{c_idx:04d}", "source_file": filename, "duration": round(dur, 2), **nstats, "noise_flag": "low_snr_drop", "rejected_reason": "low_vad_snr"})
                 continue
 
             cps = len(text) / max(dur, 1e-6)
@@ -709,6 +878,14 @@ def rebuild_doctor_dataset(
                 continue
 
             seen_md5[md5] = clip_stem
+            noise_rows.append({
+                "stem": clip_stem,
+                "source_file": filename,
+                "duration": round(dur, 2),
+                **nstats,
+                "noise_flag": noise_flag,
+                "rejected_reason": "",
+            })
             kept_rows.append({
                 "file_name": f"{clip_stem}.wav",
                 "transcription": text,
@@ -746,8 +923,12 @@ def rebuild_doctor_dataset(
             df_split = df_split.drop(index=drop_idx).reset_index(drop=True)
 
     pd.DataFrame(skipped_rows, columns=["filename", "reason"]).to_csv(qc_out_dir / "skipped.csv", index=False, encoding="utf-8")
+    if noise_rows:
+        pd.DataFrame(noise_rows).to_csv(qc_out_dir / "clip_noise_report.csv", index=False, encoding="utf-8")
     print(f"[{doctor_id}] Skip counts: {Counter(r['reason'] for r in skipped_rows)}", flush=True)
 
+    split_summary: Dict[str, dict] = {}
+    split_pids: Dict[str, set] = {}
     for split in ("train", "validation", "test"):
         sp_dir = ds_root / split
         if sp_dir.exists():
@@ -766,7 +947,37 @@ def rebuild_doctor_dataset(
             })
         pd.DataFrame(meta_rows).to_csv(sp_dir / "metadata.csv", index=False, encoding="utf-8")
         mins = sub["duration"].sum() / 60.0
+        split_pids[split] = set(sub["patient_group"])
+        split_summary[split] = {
+            "clips": int(len(sub)),
+            "patients": int(sub["patient_group"].nunique()),
+            "sources": int(sub["source_file"].nunique()),
+            "minutes": round(float(mins), 2),
+            "hours": round(float(mins / 60.0), 3),
+        }
         print(f"  [{split:10s}] clips={len(sub):4d} | patients={sub['patient_group'].nunique():3d} | {mins:.2f} min ({mins / 60:.2f} hrs)", flush=True)
+
+    # Assert zero patient-ID leakage across splits
+    for a, b in (("train", "validation"), ("train", "test"), ("validation", "test")):
+        overlap = split_pids[a] & split_pids[b]
+        if overlap:
+            raise RuntimeError(f"Patient-ID leakage between {a} and {b}: {len(overlap)} shared IDs!")
+
+    audit = {
+        "doctor_id": doctor_id,
+        "batch_id": batch_id,
+        "asr_model": asr_model_name,
+        "recover_pid_date_matches": bool(recover_pid_date_matches),
+        "min_snr_db": min_snr_db,
+        "warn_snr_db": warn_snr_db,
+        "max_clip_ratio": max_clip_ratio,
+        "max_identical_clips": max_identical_clips,
+        "skip_counts": dict(Counter(r["reason"] for r in skipped_rows)),
+        "splits": split_summary,
+        "patient_leakage_count": 0,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    (qc_out_dir / "split_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
 
     shutil.rmtree(staging, ignore_errors=True)
     print(f"Done rebuilding {ds_root} in {time.time() - t0:.1f}s!")
@@ -788,6 +999,29 @@ def main() -> int:
         default=5,
         help="Max identical repeated clip transcripts kept in train/ to prevent macro overfitting (0=off)",
     )
+    ap.add_argument(
+        "--recover-pid-date-matches",
+        action="store_true",
+        help="Also match trailing URGENT suffixes and unique 1-to-1 (patient_id, date) short-named docs in same folder",
+    )
+    ap.add_argument(
+        "--min-snr-db",
+        type=float,
+        default=DEFAULT_MIN_SNR_DB,
+        help="Reject clips whose true VAD non-speech SNR is below this dB (0=off, default: 8.0)",
+    )
+    ap.add_argument(
+        "--warn-snr-db",
+        type=float,
+        default=DEFAULT_WARN_SNR_DB,
+        help="Flag clips in clip_noise_report.csv below this SNR dB (default: 14.0)",
+    )
+    ap.add_argument(
+        "--max-clip-ratio",
+        type=float,
+        default=MAX_CLIP_RATIO,
+        help="Reject clips with severe digital clipping above this ratio (default: 0.05)",
+    )
     args = ap.parse_args()
 
     rebuild_doctor_dataset(
@@ -799,6 +1033,10 @@ def main() -> int:
         compute_type=args.compute_type,
         limit=args.limit,
         max_identical_clips=args.max_identical_clips,
+        recover_pid_date_matches=args.recover_pid_date_matches,
+        min_snr_db=args.min_snr_db,
+        warn_snr_db=args.warn_snr_db,
+        max_clip_ratio=args.max_clip_ratio,
     )
     return 0
 

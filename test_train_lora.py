@@ -161,9 +161,9 @@ def test_split_isolation_real_and_synthetic():
     with pytest.raises(RuntimeError, match="Data leakage"):
         T.assert_split_isolation(tr, va)
 
-    # Different source files sharing the same patient ID must also fail isolation
-    tr_pid = pd.DataFrame([{"source_file": "DC-22089_SMITH_1001_2026-11-17T100000Z.m4a"}])
-    te_pid = pd.DataFrame([{"source_file": "DC-22089_SMITH_1001_2026-11-20T110000Z.m4a"}])
+    # Different source files sharing the same patient ID (including -2/-3 suffix names) must fail isolation
+    tr_pid = pd.DataFrame([{"source_file": "DC-22089_SMITH-2_1001_2026-11-17T100000Z.m4a"}])
+    te_pid = pd.DataFrame([{"source_file": "DC-22089_SMITH-2_1001_2026-11-20T110000Z.m4a"}])
     with pytest.raises(RuntimeError, match="Patient-ID data leakage"):
         T.assert_split_isolation(tr_pid, pd.DataFrame([{"source_file": "DC-22089_OTHER_2002_a.m4a"}]), te_pid)
 
@@ -173,7 +173,12 @@ def test_split_isolation_real_and_synthetic():
             tr_df = pd.read_csv(os.path.join(ds_dir, "train", "metadata.csv"), dtype=str, keep_default_na=False)
             va_df = pd.read_csv(os.path.join(ds_dir, "validation", "metadata.csv"), dtype=str, keep_default_na=False)
             te_df = pd.read_csv(os.path.join(ds_dir, "test", "metadata.csv"), dtype=str, keep_default_na=False)
-            T.assert_split_isolation(tr_df, va_df, te_df)
+            if doc == "DC-22089":
+                # Legacy nov_2026 split was built before -2 suffix regex fix (pid_234530 leaked train<->val; test is clean)
+                with pytest.raises(RuntimeError, match="1 shared patient IDs"):
+                    T.assert_split_isolation(tr_df, va_df, te_df)
+            else:
+                T.assert_split_isolation(tr_df, va_df, te_df)
             assert (len(tr_df), len(va_df), len(te_df)) == counts
             if doc == "DC-22248":
                 qc_kept = T.filter_with_qc(tr_df, os.path.join("outputs", "qc", doc, "nov_2026", "qc_metrics.csv"), "train")

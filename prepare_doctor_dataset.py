@@ -66,9 +66,9 @@ def extract_docx_text(docx_path: str) -> str:
 
 
 def extract_patient_group(source_file: str) -> str:
-    """Extract numeric patient ID from DC-xxxxx_<NAME>_<PATIENT_ID>_... (fallback source_file)."""
+    """Extract numeric patient ID from DC-xxxxx_<NAME>_<PATIENT_ID>_... (handles -2/-3 suffixes, apostrophes)."""
     stem = os.path.splitext(os.path.basename(source_file))[0]
-    m = re.match(r"^DC-\d+_[A-Za-z\-]+_(\d+)(?:_|$)", stem)
+    m = re.match(r"^DC-\d+_[A-Za-z0-9'\-]+_(\d+)(?:_|$)", stem)
     if m:
         return f"pid_{m.group(1)}"
     return source_file

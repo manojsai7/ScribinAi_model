@@ -75,7 +75,7 @@ def _audio_col(df: pd.DataFrame) -> str:
 
 def _patient_group(source_file: str) -> str:
     stem = Path(str(source_file)).stem
-    m = re.match(r"^DC-\d+_[A-Za-z\-]+_(\d+)(?:_|$)", stem)
+    m = re.match(r"^DC-\d+_[A-Za-z0-9'\-]+_(\d+)(?:_|$)", stem)
     return f"pid_{m.group(1)}" if m else str(source_file)
 
 

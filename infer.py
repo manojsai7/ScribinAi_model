@@ -313,7 +313,37 @@ class _LoadedBackend:
     suppress_tokens: Optional[List[int]] = None
     supports_word_timestamps: bool = False
     transcribe_params: Set[str] = field(default_factory=set)
+    decode_overrides: Dict[str, Any] = field(default_factory=dict)
     enc_local: Any = field(default_factory=threading.local)
+
+
+def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
+    """Read validated per-model CT2 decoding overrides (temperature, repetition_penalty) from scribinai_meta.json."""
+    p = Path(model_dir)
+    meta = p / "scribinai_meta.json" if p.is_dir() else None
+    if meta is None or not meta.is_file():
+        return {}
+    try:
+        raw = json.loads(meta.read_text(encoding="utf-8")).get("decode_overrides")
+    except Exception as exc:
+        logger.warning("Failed to read decode_overrides from %s: %s", meta, exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    if "temperature" in raw:
+        tv = raw["temperature"]
+        if isinstance(tv, (int, float)) and not isinstance(tv, bool) and 0.0 <= float(tv) <= 1.0:
+            out["temperature"] = float(tv)
+        elif isinstance(tv, (list, tuple)) and tv:
+            vals = [float(x) for x in tv if isinstance(x, (int, float)) and not isinstance(x, bool) and 0.0 <= float(x) <= 1.0]
+            if len(vals) == len(tv):
+                out["temperature"] = tuple(vals)
+    if "repetition_penalty" in raw:
+        rv = raw["repetition_penalty"]
+        if isinstance(rv, (int, float)) and not isinstance(rv, bool) and 1.0 <= float(rv) <= 2.0:
+            out["repetition_penalty"] = float(rv)
+    return out
 
 
 def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
@@ -427,6 +457,7 @@ class TranscriberEngine:
                     logger.debug("torch.cuda.empty_cache() skipped: %s", exc)
 
         date_style, name_case = _read_clinic_style(source)
+        decode_overrides = _read_decode_overrides(source)
 
         if backend in ("ct2", "ct2_base"):
             from faster_whisper import WhisperModel
@@ -459,7 +490,7 @@ class TranscriberEngine:
                 sig_params = set()
             loaded = _LoadedBackend(
                 backend, source, device, compute_type, fw_model, None,
-                date_style, name_case, suppress, supports_wt, sig_params,
+                date_style, name_case, suppress, supports_wt, sig_params, decode_overrides,
             )
             if hasattr(fw_model, "encode"):
                 _orig_encode = fw_model.encode
@@ -529,12 +560,13 @@ class TranscriberEngine:
                 "condition_on_previous_text": False,
                 "word_timestamps": use_wt,
             }
+            ov = loaded.decode_overrides or {}
             if "temperature" in loaded.transcribe_params:
-                kw["temperature"] = 0.0
+                kw["temperature"] = ov.get("temperature", 0.0)
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = 1.0
             if "repetition_penalty" in loaded.transcribe_params:
-                kw["repetition_penalty"] = 1.05
+                kw["repetition_penalty"] = ov.get("repetition_penalty", 1.05)
             if "no_speech_threshold" in loaded.transcribe_params:
                 kw["no_speech_threshold"] = 0.75
             if "log_prob_threshold" in loaded.transcribe_params:

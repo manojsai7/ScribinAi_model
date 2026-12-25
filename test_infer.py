@@ -414,3 +414,55 @@ def test_extract_ct2_nbest_skips_non_ct2_and_low_beam():
         model=None,
     )
     assert eng._extract_ct2_nbest(ct2_loaded, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=1) == []
+
+
+def test_decode_overrides_from_scribinai_meta(tmp_path):
+    import json
+
+    meta_dir = tmp_path / "DC-22089_v3_dora"
+    meta_dir.mkdir()
+    (meta_dir / "scribinai_meta.json").write_text(
+        json.dumps({
+            "doctor_id": "DC-22089",
+            "decode_overrides": {"temperature": [0.0, 0.2, 0.4], "repetition_penalty": 1.0, "ignored_key": 999},
+        }),
+        encoding="utf-8",
+    )
+    assert infer._read_decode_overrides(str(meta_dir)) == {
+        "temperature": (0.0, 0.2, 0.4),
+        "repetition_penalty": 1.0,
+    }
+
+    plain_dir = tmp_path / "GENERAL"
+    plain_dir.mkdir()
+    (plain_dir / "scribinai_meta.json").write_text(json.dumps({"doctor_id": "GENERAL"}), encoding="utf-8")
+    assert infer._read_decode_overrides(str(plain_dir)) == {}
+
+    seen_kw = {}
+
+    class FakeFW:
+        def transcribe(self, audio, temperature=0.0, patience=1.0, repetition_penalty=1.05, **kw):
+            seen_kw.update({"temperature": temperature, "repetition_penalty": repetition_penalty, **kw})
+            return [], None
+
+    eng = infer.TranscriberEngine(models_root=tmp_path)
+    params = {"temperature", "patience", "repetition_penalty", "no_speech_threshold", "log_prob_threshold", "compression_ratio_threshold"}
+
+    # With overrides (DC-22089_v3_dora)
+    loaded_v3 = infer._LoadedBackend(
+        backend="ct2", source=str(meta_dir), device="cpu", compute_type="float16", model=FakeFW(),
+        transcribe_params=params, decode_overrides=infer._read_decode_overrides(str(meta_dir)),
+    )
+    eng._transcribe_chunk_with_words(loaded_v3, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=5, word_timestamps=False)
+    assert seen_kw["temperature"] == (0.0, 0.2, 0.4)
+    assert seen_kw["repetition_penalty"] == 1.0
+
+    # Without overrides (GENERAL default unchanged)
+    seen_kw.clear()
+    loaded_gen = infer._LoadedBackend(
+        backend="ct2", source=str(plain_dir), device="cpu", compute_type="float16", model=FakeFW(),
+        transcribe_params=params, decode_overrides={},
+    )
+    eng._transcribe_chunk_with_words(loaded_gen, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=5, word_timestamps=False)
+    assert seen_kw["temperature"] == 0.0
+    assert seen_kw["repetition_penalty"] == 1.05

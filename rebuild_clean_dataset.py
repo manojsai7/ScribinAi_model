@@ -503,13 +503,23 @@ def align_spoken_sentences(
     }
     if suppress_tokens:
         t_kw["suppress_tokens"] = suppress_tokens
-    segs, _ = asr_model.transcribe(audio, **t_kw)
-    asr_words: List[Tuple[str, float, float]] = []
-    for s in segs:
-        for w in (s.words or []):
-            tok = re.sub(r"[^a-z0-9]", "", w.word.lower())
-            if tok:
-                asr_words.append((tok, float(w.start), float(w.end)))
+    def _collect_asr_words(vad_on: bool) -> List[Tuple[str, float, float]]:
+        kw = dict(t_kw)
+        kw["vad_filter"] = vad_on
+        segs, _ = asr_model.transcribe(audio, **kw)
+        words_out: List[Tuple[str, float, float]] = []
+        for s in segs:
+            for w in (s.words or []):
+                tok = re.sub(r"[^a-z0-9]", "", w.word.lower())
+                if tok:
+                    words_out.append((tok, float(w.start), float(w.end)))
+        return words_out
+
+    try:
+        asr_words = _collect_asr_words(True)
+    except IndexError:
+        # faster-whisper find_alignment can raise IndexError on zero-length VAD chunks; retry without vad_filter
+        asr_words = _collect_asr_words(False)
     if not asr_words or not units:
         return [], asr_words, []
 
@@ -797,9 +807,14 @@ def rebuild_doctor_dataset(
             skipped_rows.append({"filename": filename, "reason": "too_short"})
             continue
 
-        sent_units, asr_words, speech_ts = align_spoken_sentences(
-            audio, units, asr_model, vad_model, total_dur, suppress_tokens=align_suppress
-        )
+        try:
+            sent_units, asr_words, speech_ts = align_spoken_sentences(
+                audio, units, asr_model, vad_model, total_dur, suppress_tokens=align_suppress
+            )
+        except Exception as exc:
+            print(f"[warn] align failed on rec {idx + 1}/{len(df_raw)}: {type(exc).__name__}: {exc}", flush=True)
+            skipped_rows.append({"filename": filename, "reason": f"align_failed:{type(exc).__name__}"})
+            continue
         if not sent_units:
             skipped_rows.append({"filename": filename, "reason": "no_spoken_sentences"})
             continue

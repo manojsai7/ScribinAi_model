@@ -308,6 +308,15 @@ def test_app_clinician_dedupe_flags_forwarding_bedrock_warning_and_ttl_purge(tmp
     assert "DC-22089_dora" in ui_ids and "DC-22089_lora" not in ui_ids
     assert any("Thomas F. Roush" in d["display_name"] for d in h["ui_doctors"])
 
+    # Verify v3_dora (ct2) supersedes clean_v2 (ct2) and older adapters in ui_doctors
+    _, ui_v3 = web_app._enrich_and_dedupe_doctors([
+        {"doctor_id": "GENERAL", "backends": ["ct2", "merged"]},
+        {"doctor_id": "DC-22089_clean_v2", "backends": ["ct2", "merged"]},
+        {"doctor_id": "DC-22089_v3_dora", "backends": ["ct2", "merged"]},
+        {"doctor_id": "DC-22089_dora", "backends": ["adapters"]},
+    ])
+    assert [d["doctor_id"] for d in ui_v3] == ["GENERAL", "DC-22089_v3_dora"]
+
     # Force Bedrock invocation failure -> must generate fallback doc AND expose bedrock_fallback_used + bedrock_error
     def boom(*args, **kwargs):
         raise RuntimeError("AccessDeniedException: simulated IAM failure")

@@ -152,16 +152,21 @@ def _doctor_variant_rank(doc: Dict[str, Any]) -> tuple:
     did = str(doc.get("doctor_id", ""))
     backends = set(doc.get("backends", []))
     backend_score = 3 if "ct2" in backends else (2 if "merged" in backends else 1)
+    v_match = re.search(r"_v(\d+)(?:_|$)", did, re.I)
     if did == "GENERAL":
-        version_score = 5
+        version_score = (10, 0)
+    elif v_match:
+        version_num = int(v_match.group(1))
+        sub = 2 if "dora" in did.lower() else 1
+        version_score = (4 + version_num, sub)
     elif did.endswith("_clean_v2"):
-        version_score = 4
+        version_score = (5, 0)
     elif "_" not in did.replace("DC-", "", 1):
-        version_score = 3
+        version_score = (3, 0)
     elif did.endswith("_dora"):
-        version_score = 2
+        version_score = (2, 0)
     else:
-        version_score = 1
+        version_score = (1, 0)
     return (version_score, backend_score)
 
 

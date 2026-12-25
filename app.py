@@ -48,8 +48,8 @@ from pipeline.templates_registry import (
 )
 from pipeline.validator import validate_structured_document
 
-STATIC_DIR = Path(__file__).parent / "static"
-GENERATED_DIR = Path("generated_docs")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+GENERATED_DIR = Path(__file__).resolve().parent / "generated_docs"
 ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4"}
 ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -258,11 +258,12 @@ class RepairTermsRequest(BaseModel):
     asr_review_flags: List[Dict[str, Any]] = Field(default_factory=list)
     n_best_hypotheses: List[Dict[str, Any]] = Field(default_factory=list)
     patient_meta: Dict[str, str] = Field(default_factory=dict)
-    bedrock_model_id: Optional[str] = None
-    min_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    bedrock_model_id: Optional[str] = "us.anthropic.claude-sonnet-5-5"
+    min_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     require_baa_ack: bool = False
     mode: str = "suggest"
     context_window: int = 1
+    scope: str = "flagged"
 
 
 class ProofreadTranscriptRequest(BaseModel):
@@ -597,6 +598,7 @@ def repair_terms_endpoint(
             mode=req.mode,
             context_window=req.context_window,
             n_best_hypotheses=req.n_best_hypotheses,
+            scope=req.scope,
         )
         _log_api_event(client, "/api/repair-terms", "POST", "ok")
         return res

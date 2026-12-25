@@ -655,3 +655,58 @@ def test_filename_metadata_overrides_asr_header_without_mutating_transcript():
     assert "07/31/1984" in rendered
     assert "05/18/2026" in rendered
 
+
+def test_subheading_guidance_negative_boundaries_and_non_canonical_slots():
+    import pipeline.structurer as st_mod
+    from pipeline.templates_registry import TemplateFieldSlot, TemplateSpec
+
+    spec = TemplateSpec(
+        template_id="custom_ortho_eval",
+        display_name="Custom Ortho Eval",
+        title="CUSTOM ORTHO EVAL",
+        filename="custom.docx",
+        kind="soap",
+        default_doctor_id="GENERAL",
+        assessment_heading="Diagnostic Impression",
+        header_fields={"patient_name": "Patient Name:", "visit_date": "Date:"},
+        sections=[
+            "chief_complaint", "hpi", "pmh", "psh", "medications",
+            "physical_exam", "imaging", "diagnostic_assessment",
+            "work_status", "future_medical_care", "causation",
+            "impairment_rating", "follow_up", "treatment_plan",
+        ],
+        field_slots=[
+            TemplateFieldSlot(key="medications", label="Medications:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="psh", label="Past Surgical History:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="physical_exam", label="Physical Exam:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="imaging", label="Imaging:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="work_status", label="Work Status:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="future_medical_care", label="Future Medical Care:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="causation", label="Causation:", slot_type="text", is_list=False, format_hint="State mechanism clearly."),
+            TemplateFieldSlot(key="impairment_rating", label="Impairment Rating:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="follow_up", label="Follow-Up:", slot_type="text", is_list=False),
+            TemplateFieldSlot(key="treatment_plan", label="Treatment/Plan:", slot_type="text", is_list=False),
+        ],
+        ros_defaults={},
+    )
+    tool_cfg = st_mod._build_tool_schema(spec)
+    sec_props = tool_cfg["tools"][0]["toolSpec"]["inputSchema"]["json"]["properties"]["sections"]["properties"]
+
+    assert "newly prescribed" in sec_props["medications"]["description"].lower()
+    assert "future surgery" in sec_props["psh"]["description"].lower()
+    assert "mri/x-ray/ct" in sec_props["physical_exam"]["description"].lower()
+    assert "bedside exam" in sec_props["imaging"]["description"].lower()
+    assert "light/modified duty" in sec_props["work_status"]["description"].lower()
+    assert "dollar figures" in sec_props["future_medical_care"]["description"].lower()
+    assert "never infer causation" in sec_props["causation"]["description"].lower()
+    assert "state mechanism clearly." in sec_props["causation"]["description"].lower()
+    assert "percentage" in sec_props["impairment_rating"]["description"].lower()
+    tp_desc = sec_props["treatment_plan"]["description"]
+    assert "Work Status/Restrictions" in tp_desc
+    assert "Follow-Up" in tp_desc
+    assert "Future Medical Care" in tp_desc
+
+    sys_p, _ = st_mod._build_prompts(spec, "Subjective: neck pain.", [], False)
+    assert "do not duplicate the same sentence across two slots" in sys_p.lower()
+
+

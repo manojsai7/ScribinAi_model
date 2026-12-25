@@ -134,13 +134,45 @@
       if (Array.isArray(data.templates) && data.templates.length > 0) {
         const prevTpl = templateSelect.value;
         templateSelect.innerHTML = "";
+        const groups = {
+          new_patient: { label: "New Patient Evaluation", items: [] },
+          followup: { label: "Follow-Up", items: [] },
+          cost_letter: { label: "Cost Letters", items: [] },
+        };
+        const categorizeTemplate = (tpl) => {
+          const hay = `${tpl.template_id || ""} ${tpl.display_name || ""} ${tpl.title || ""}`.toLowerCase();
+          const secs = Array.isArray(tpl.sections) ? tpl.sections : [];
+          if (
+            tpl.kind === "cost_letter" ||
+            /cost|future[\s_-]*treatment|letter/.test(hay) ||
+            secs.includes("salutation") ||
+            secs.includes("recommendation_and_cost") ||
+            secs.includes("below_is_your_estimated_future_treatment")
+          ) {
+            return "cost_letter";
+          }
+          if (/new[\s_-]*patient|patient\s+evaluation|initial[\s_-]*eval|consult/.test(hay)) {
+            return "new_patient";
+          }
+          return "followup";
+        };
         for (const tpl of data.templates) {
           if (!tpl.available) continue;
-          const opt = document.createElement("option");
-          opt.value = tpl.template_id;
-          const secTag = tpl.dynamic ? ` [${(tpl.sections || []).length} fields]` : "";
-          opt.textContent = `${tpl.display_name}${secTag}`;
-          templateSelect.appendChild(opt);
+          groups[categorizeTemplate(tpl)].items.push(tpl);
+        }
+        for (const key of ["new_patient", "followup", "cost_letter"]) {
+          const grp = groups[key];
+          if (grp.items.length === 0) continue;
+          const og = document.createElement("optgroup");
+          og.label = grp.label;
+          for (const tpl of grp.items) {
+            const opt = document.createElement("option");
+            opt.value = tpl.template_id;
+            const secTag = tpl.dynamic ? ` [${(tpl.sections || []).length} fields]` : "";
+            opt.textContent = `${tpl.display_name}${secTag}`;
+            og.appendChild(opt);
+          }
+          templateSelect.appendChild(og);
         }
         if (prevTpl && Array.from(templateSelect.options).some((o) => o.value === prevTpl)) {
           templateSelect.value = prevTpl;

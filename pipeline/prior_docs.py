@@ -30,7 +30,8 @@ from typing import Dict, List, Optional, Tuple
 
 import docx
 
-DEFAULT_PRIOR_DIR = Path("prior_docs")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PRIOR_DIR = _REPO_ROOT / "prior_docs"
 
 _SECTION_KEYS: List[Tuple[str, re.Pattern[str]]] = [
     ("chief_complaint", re.compile(r"^Chief\s+Complaint\s*:\s*(.*)$", re.I)),

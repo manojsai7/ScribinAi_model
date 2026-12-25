@@ -25,7 +25,8 @@ import docx
 
 logger = logging.getLogger(__name__)
 
-TEMPLATES_DIR = Path("templates")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES_DIR = _REPO_ROOT / "templates"
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-DEFAULT_AUDIT_LOG_PATH = Path("outputs/logs/phi_audit.jsonl")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_AUDIT_LOG_PATH = _REPO_ROOT / "outputs" / "logs" / "phi_audit.jsonl"
 DEFAULT_TTL_ENV_VAR = "SCRIBIN_PHI_VAULT_TTL_SEC"
 DEFAULT_TTL_SEC = 3600.0
 
@@ -110,6 +111,7 @@ class PhiAuditLogger:
         "SESSION_CREATE",
         "REDACT",
         "BEDROCK_REQUEST",
+        "BEDROCK_BLOCKED_PHI",
         "REHYDRATE",
         "PURGE_EXPIRED",
         "PURGE_EXPLICIT",

@@ -27,8 +27,9 @@ from rapidfuzz.distance import Levenshtein
 
 from pipeline import AuditEntry
 
-DEFAULT_LEXICON_PATH = Path("lexicon/medical_lexicon.json")
-ENGLISH_DICT_PATH = Path("lexicon/english_words_50k.txt.gz")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_LEXICON_PATH = _REPO_ROOT / "lexicon" / "medical_lexicon.json"
+ENGLISH_DICT_PATH = _REPO_ROOT / "lexicon" / "english_words_50k.txt.gz"
 
 PROTECTED_CLINICAL_WORDS: Set[str] = {
     "left", "right", "bilateral", "bilaterally", "unilateral", "unilaterally",
@@ -247,14 +248,6 @@ def _compiled_lexicon_index_cached(
             multi_by_len.setdefault(wc, []).append(mk)
 
     return vocab_keys, single_terms, strict_map, loose_map, vocab_by_len, conf_rx, conf_lookup, multi_by_len, multi_phrases
-
-
-def _compiled_lexicon_index(path: str):
-    p = Path(path)
-    if not p.is_file():
-        return [], {}, {}, {}, {}, None, {}, {}, {}
-    st = p.stat()
-    return _compiled_lexicon_index_cached(str(p.resolve()), st.st_mtime_ns, st.st_size)
 
 
 _SURGICAL_SUFFIXES: Tuple[str, ...] = ("ectomy", "otomy", "plasty", "pathy", "scopy", "desis")

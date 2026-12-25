@@ -324,8 +324,8 @@ def _read_clinic_style(model_dir: str) -> Tuple[str, str]:
             try:
                 data = json.loads(meta.read_text(encoding="utf-8"))
                 return data.get("date_style", "mdyy"), data.get("name_case", "title")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to parse %s: %s", meta, exc)
     return "mdyy", "title"
 
 
@@ -423,8 +423,8 @@ class TranscriberEngine:
             if has_cuda:
                 try:
                     torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("torch.cuda.empty_cache() skipped: %s", exc)
 
         date_style, name_case = _read_clinic_style(source)
 
@@ -440,8 +440,8 @@ class TranscriberEngine:
                             (src_dir / "preprocessor_config.json").write_text(json.dumps(fe, indent=2), encoding="utf-8")
                     except OSError as exc:
                         logger.warning("Read-only CT2 dir %s; skipping preprocessor_config.json patch: %s", src_dir, exc)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Could not patch preprocessor_config.json in %s: %s", src_dir, exc)
             if backend == "ct2" and src_dir.is_dir():
                 try:
                     ensure_ct2_alignment_heads(src_dir, self.models_root / "merged" / doctor_id)

@@ -13,9 +13,10 @@ import logging
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, List, Optional, Set
+from typing import Any, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Keep standard clinical/typographic symbols; suppress all other non-ASCII tokens.
 ALLOWED_NON_ASCII_CHARS: Set[str] = set("°µ–—’‘“”±×÷≤≥•")
@@ -119,7 +120,8 @@ def get_ct2_suppress_tokens(model_dir_or_id: str) -> List[int]:
                     tok_json = sib_tok
                     break
     if tok_json is None:
-        for fallback in sorted(Path("models/adapters").glob("*/tokenizer.json")) if Path("models/adapters").is_dir() else []:
+        adapters_dir = _REPO_ROOT / "models" / "adapters"
+        for fallback in sorted(adapters_dir.glob("*/tokenizer.json")) if adapters_dir.is_dir() else []:
             tok_json = fallback
             logger.warning(
                 "No sibling tokenizer.json found for %s; falling back to %s (verify vocab match).",

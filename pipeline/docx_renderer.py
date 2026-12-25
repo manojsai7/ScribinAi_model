@@ -204,13 +204,6 @@ def _apply_rpr_to_run(run, rpr: Optional[OxmlElement], *, bold: Optional[bool] =
         run.bold = bold
 
 
-def _capture_first_font(para) -> Tuple[Optional[str], Optional[object]]:
-    if para.runs:
-        f0 = para.runs[0].font
-        return f0.name, f0.size
-    return None, None
-
-
 def _set_label_value_para(
     para,
     label: str,

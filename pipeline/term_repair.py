@@ -34,7 +34,7 @@ from pipeline.lexicon import (
     strip_key,
 )
 from pipeline.phi_vault import PhiAuditLogger, PhiVault, VAULT_TOKEN_RE, detect_residual_phi
-from pipeline.structurer import DEFAULT_BEDROCK_MODEL, _invoke_bedrock
+from pipeline.structurer import _invoke_bedrock
 
 SYSTEM_PROMPT = """You are a clinical transcription term-repair assistant.
 Your ONLY job is to fix clear ASR spelling/phonetic errors in the flagged medical spans using the provided 1-sentence context, candidate list from a verified US medical lexicon, and optional acoustic N-best alternatives.
@@ -651,24 +651,49 @@ def repair_flagged_medical_terms(
     region_name: str = "us-east-1",
     profile_name: Optional[str] = None,
     endpoint_url: Optional[str] = None,
-    min_confidence: float = 0.85,
+    min_confidence: Optional[float] = None,
     lexicon_path: Path | str = DEFAULT_LEXICON_PATH,
     require_baa_ack: bool = False,
     mode: str = "suggest",
     context_window: int = 1,
     enable_context_triggers: bool = True,
     n_best_hypotheses: Optional[List[dict]] = None,
+    scope: str = "flagged",
 ) -> Dict[str, Any]:
-    """Run HIPAA Minimum-Necessary, context-aware medical-term review via AWS Bedrock."""
+    """Run HIPAA Minimum-Necessary (scope='flagged') or full PHI-redacted (scope='full') term review via AWS Bedrock."""
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode '{mode}'. Expected one of {VALID_MODES}.")
+    if scope not in ("flagged", "full"):
+        raise ValueError(f"Invalid scope '{scope}'. Expected 'flagged' or 'full'.")
+    # Data-proven defaults: 0.70 for suggest (100% prec, catches crossroad @0.80/0.82), 0.85 for unattended auto_conservative.
+    eff_min_confidence = (0.85 if mode == "auto_conservative" else 0.70) if min_confidence is None else float(min_confidence)
+    if scope == "full":
+        if mode != "suggest":
+            raise ValueError("scope='full' only supports mode='suggest'.")
+        return proofread_transcript(
+            cleaned_transcript,
+            low_conf_spans=low_conf_spans,
+            asr_review_flags=asr_review_flags,
+            patient_meta=patient_meta,
+            phi_vault=phi_vault,
+            bedrock_model_id=bedrock_model_id,
+            region_name=region_name,
+            profile_name=profile_name,
+            endpoint_url=endpoint_url,
+            min_confidence=eff_min_confidence,
+            lexicon_path=lexicon_path,
+            require_baa_ack=require_baa_ack,
+            mode="suggest",
+            include_medical=True,
+            n_best_hypotheses=n_best_hypotheses,
+        )
     if require_baa_ack and os.environ.get("SCRIBIN_AWS_BAA_CONFIRMED", "").strip().lower() not in ("1", "true", "yes"):
         raise RuntimeError(
             "AWS BAA confirmation required: set SCRIBIN_AWS_BAA_CONFIRMED=true before calling external Bedrock APIs."
         )
 
+    min_confidence = eff_min_confidence
     eff_model_id = get_term_repair_model(bedrock_model_id)
-    eng_vocab = load_english_vocab()
     lex_path = Path(lexicon_path)
     lex_data = load_medical_lexicon(str(lex_path))
     lex_single_raw = lex_data.get("single_terms", {})
@@ -797,8 +822,9 @@ def repair_flagged_medical_terms(
             }
 
         user_prompt = build_user_payload(flagged_items, acoustic_alternatives=acoustic_alts)
+        # Allow full Sonnet 5.5 reasoning (verified: completes 'cross-arm' -> 'cross-arm adduction' with 100% precision)
         req_fields: Optional[Dict[str, Any]] = None
-        if any(k in eff_model_id.lower() for k in ("haiku-5", "sonnet-5", "claude-5")):
+        if "haiku-5" in eff_model_id.lower():
             req_fields = {"output_config": {"effort": "low"}}
 
         vault.audit_logger.log_event(
@@ -1130,7 +1156,7 @@ def proofread_transcript(
                 }
             except Exception:
                 lex_vocab_low = set()
-            english_vocab = load_english_vocab()
+            english_vocab = eng_vocab
             flagged_terms, _ = _collect_flagged_terms(
                 low_conf_spans,
                 asr_review_flags,

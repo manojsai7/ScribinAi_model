@@ -477,7 +477,7 @@ def test_system_prompt_payload_schema_null_abstention_and_low_effort(tmp_path, m
         mode="suggest",
     )
     assert seen_calls[0]["sys"] == tr_mod.SYSTEM_PROMPT
-    assert seen_calls[0]["kw"]["additional_model_request_fields"] == {"output_config": {"effort": "low"}}
+    assert "additional_model_request_fields" not in seen_calls[0]["kw"]
     assert res["repaired_text"] == "Patient was started on proctofoam hc twice daily. Also mentions ambigdrug."
     assert len(res["suggestions"]) == 1
     assert res["suggestions"][0]["corrected"] == "proctofoam-hc"
@@ -485,6 +485,19 @@ def test_system_prompt_payload_schema_null_abstention_and_low_effort(tmp_path, m
     assert res["abstained_reviews"][0]["original"] == "ambigdrug"
     assert res["abstained_reviews"][0]["corrected"] is None
     assert res["status"] == "NEEDS_REVIEW"
+
+    # Haiku 5.x still keeps explicit effort="low"
+    tr_mod.repair_flagged_medical_terms(
+        "Patient was started on proctofoam hc twice daily. Also mentions ambigdrug.",
+        asr_review_flags=[
+            {"action": "flagged", "original": "proctofoam hc", "details": {"candidates": ["proctofoam-hc", "proctocort"]}},
+        ],
+        bedrock_model_id="us.anthropic.claude-haiku-5-5",
+        lexicon_path=temp_lex,
+        phi_vault=PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit_haiku.jsonl")),
+        mode="suggest",
+    )
+    assert seen_calls[1]["kw"]["additional_model_request_fields"] == {"output_config": {"effort": "low"}}
 
 
 def test_get_term_repair_model_reads_env_at_call_time(monkeypatch):
@@ -1173,6 +1186,55 @@ def test_smart_review_context_edge_cases_and_seen_origs_fix(tmp_path, monkeypatc
         [{"original": "solid bags", "corrected": "airbags"}],
     )
     assert patched_upper == "AIRBAGS deployed. Airbags checked."
+
+
+def test_repair_terms_scope_and_threshold_defaults(tmp_path, monkeypatch):
+    from pipeline.lexicon import DEFAULT_LEXICON_PATH, ENGLISH_DICT_PATH
+
+    assert DEFAULT_LEXICON_PATH.is_absolute()
+    assert ENGLISH_DICT_PATH.is_absolute()
+
+    seen_kw = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        seen_kw.append(kw)
+        return (
+            {
+                "corrections": [
+                    {
+                        "id": 1,
+                        "original": "crossroad",
+                        "corrected": "cross-arm adduction",
+                        "confidence": 0.82,
+                        "reason": "shoulder_exam",
+                    }
+                ]
+            },
+            {"input_tokens": 50, "output_tokens": 20, "latency_sec": 0.1, "estimated_cost_usd": 0.0005},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    vault = PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl"))
+    tx = "Shoulder exam: positive crossroad test on the right shoulder."
+
+    # Suggest mode defaults to 0.70 (keeps 0.82 fix) and does NOT force effort=low on Sonnet 5.5
+    res_s = tr_mod.repair_flagged_medical_terms(tx, mode="suggest", phi_vault=vault)
+    assert res_s["min_confidence"] == 0.70
+    assert len(res_s["suggestions"]) == 1
+    assert res_s["suggestions"][0]["corrected"] == "cross-arm adduction"
+    assert "additional_model_request_fields" not in seen_kw[-1]
+
+    # auto_conservative keeps stricter 0.85 default
+    res_a = tr_mod.repair_flagged_medical_terms(tx, mode="auto_conservative", phi_vault=vault)
+    assert res_a["min_confidence"] == 0.85
+    assert res_a["applied_repairs"] == []
+
+    # scope='full' delegates to full PHI-redacted proofread_transcript
+    res_f = tr_mod.repair_flagged_medical_terms(tx, mode="suggest", scope="full", phi_vault=vault)
+    assert res_f["min_confidence"] == 0.70
+    assert res_f["include_medical"] is True
+    assert res_f["model_id"] == "us.anthropic.claude-sonnet-5-5"
+
 
 
 

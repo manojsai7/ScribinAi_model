@@ -136,16 +136,22 @@ def _cleanup_expired_session_artifacts() -> Dict[str, int]:
 
 
 def _clinician_display_name(doctor_id: str) -> str:
-    m = re.match(r"^(DC-\d+|GENERAL)(?=$|[^A-Za-z0-9])", doctor_id.strip(), re.I)
-    base_id = m.group(1).upper() if m else doctor_id.strip()
+    did = doctor_id.strip()
+    m = re.match(r"^(DC-\d+|GENERAL)(.*)$", did, re.I)
+    base_id = m.group(1).upper() if m else did
+    suffix = (m.group(2) or "").lstrip("_").strip() if m else ""
     if base_id == "GENERAL":
         return "GENERAL — Multi-Doctor Spine & Ortho"
+    tag = ""
+    if suffix:
+        pretty = suffix.replace("_", " ").replace("dora", "DoRA").replace("lora", "LoRA")
+        tag = f" ({pretty})"
     sig = DOCTOR_SIGNATURES.get(base_id)
     if sig and sig.name_line and sig.name_line != "Attending Physician":
-        return f"{base_id} — {sig.name_line}"
+        return f"{base_id}{tag} — {sig.name_line}"
     if base_id == "DC-22248":
-        return "DC-22248 — Clinic Physician"
-    return base_id
+        return f"DC-22248{tag} — Clinic Physician"
+    return f"{base_id}{tag}"
 
 
 def _doctor_variant_rank(doc: Dict[str, Any]) -> tuple:

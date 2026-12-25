@@ -360,8 +360,17 @@ def split_and_qc_recordings(
     return pd.DataFrame(kept_rows)
 
 
-def assign_balanced_patient_splits(df: pd.DataFrame, n_trials: int = 100) -> pd.DataFrame:
-    """Partition groups (patient_id) into 80/10/10 train/validation/test balanced by duration."""
+def assign_balanced_patient_splits(
+    df: pd.DataFrame,
+    n_trials: int = 100,
+    pinned_test_groups: set[str] | None = None,
+) -> pd.DataFrame:
+    """Partition groups (patient_id) into 80/10/10 train/validation/test balanced by duration.
+
+    When pinned_test_groups is provided (e.g. from a prior batch's test/metadata.csv),
+    those patient groups are locked into test/ so cross-batch benchmarks remain leak-free
+    and apples-to-apples.
+    """
     groups = sorted(df["patient_group"].unique())
     if len(groups) < 3:
         raise RuntimeError(f"Need at least 3 patient groups for 3 splits, got {len(groups)}")
@@ -371,16 +380,24 @@ def assign_balanced_patient_splits(df: pd.DataFrame, n_trials: int = 100) -> pd.
     n_val = max(1, round(0.10 * len(groups)))
     n_test = max(1, round(0.10 * len(groups)))
 
+    pinned = set(groups) & set(pinned_test_groups or ())
+    free_groups = [g for g in groups if g not in pinned]
+    extra_test = max(0, n_test - len(pinned))
+    if len(free_groups) < extra_test + n_val + 1:
+        raise RuntimeError(
+            f"Not enough unpinned patient groups ({len(free_groups)}) for extra_test={extra_test} + val={n_val}"
+        )
+
     best_score = float("inf")
     best_assign: Dict[str, str] = {}
 
     for seed in range(n_trials):
         rng = random.Random(42 + seed)
-        shuffled = list(groups)
+        shuffled = list(free_groups)
         rng.shuffle(shuffled)
-        test_g = set(shuffled[:n_test])
-        val_g = set(shuffled[n_test : n_test + n_val])
-        train_g = set(shuffled[n_test + n_val :])
+        test_g = pinned | set(shuffled[:extra_test])
+        val_g = set(shuffled[extra_test : extra_test + n_val])
+        train_g = set(shuffled[extra_test + n_val :])
 
         d_tr = sum(grp_dur[g] for g in train_g) / total_dur
         d_va = sum(grp_dur[g] for g in val_g) / total_dur

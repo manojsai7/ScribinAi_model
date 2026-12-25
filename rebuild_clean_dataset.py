@@ -736,6 +736,7 @@ def rebuild_doctor_dataset(
     min_snr_db: float = DEFAULT_MIN_SNR_DB,
     warn_snr_db: float = DEFAULT_WARN_SNR_DB,
     max_clip_ratio: float = MAX_CLIP_RATIO,
+    pin_test_pids_from: Optional[str] = None,
 ) -> Path:
     t0 = time.time()
     if device == "cuda":
@@ -905,8 +906,19 @@ def rebuild_doctor_dataset(
     if not kept_rows:
         raise RuntimeError(f"No valid clips produced for {doctor_id}/{batch_id}.")
 
+    pinned_test_groups: set[str] = set()
+    if pin_test_pids_from:
+        pin_path = Path(pin_test_pids_from)
+        if not pin_path.is_file():
+            raise FileNotFoundError(f"--pin-test-pids-from not found: {pin_path}")
+        pdf = pd.read_csv(pin_path, dtype=str, keep_default_na=False)
+        if "source_file" not in pdf.columns:
+            raise ValueError(f"{pin_path} missing required 'source_file' column")
+        pinned_test_groups = {pdd.extract_patient_group(s) for s in pdf["source_file"]}
+        print(f"[{doctor_id}] Pinning {len(pinned_test_groups)} prior test patient group(s) from {pin_path}", flush=True)
+
     df_clips = pd.DataFrame(kept_rows)
-    df_split = pdd.assign_balanced_patient_splits(df_clips, n_trials=200)
+    df_split = pdd.assign_balanced_patient_splits(df_clips, n_trials=200, pinned_test_groups=pinned_test_groups or None)
 
     # Cap over-represented exact repeated boilerplate texts in train split only to avoid overfitting
     if max_identical_clips > 0:
@@ -1022,6 +1034,11 @@ def main() -> int:
         default=MAX_CLIP_RATIO,
         help="Reject clips with severe digital clipping above this ratio (default: 0.05)",
     )
+    ap.add_argument(
+        "--pin-test-pids-from",
+        default=None,
+        help="Optional prior test/metadata.csv whose patient IDs are locked into test/ for apples-to-apples eval",
+    )
     args = ap.parse_args()
 
     rebuild_doctor_dataset(
@@ -1037,6 +1054,7 @@ def main() -> int:
         min_snr_db=args.min_snr_db,
         warn_snr_db=args.warn_snr_db,
         max_clip_ratio=args.max_clip_ratio,
+        pin_test_pids_from=args.pin_test_pids_from,
     )
     return 0
 

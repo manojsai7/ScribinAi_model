@@ -409,3 +409,22 @@ def test_compute_clip_noise_stats_vad_snr_and_clipping():
     st_nopause = rcd.compute_clip_noise_stats(speech_clean, [{"start": 0, "end": sr}], 0, sr, sr=sr)
     assert st_nopause["snr_db"] is None
 
+
+def test_assign_balanced_patient_splits_pins_test_groups():
+    import pandas as pd
+    import prepare_doctor_dataset as pdd
+
+    rows = [
+        {"patient_group": f"pid_{i}", "duration": 10.0}
+        for i in range(1, 21)
+    ]
+    df = pd.DataFrame(rows)
+    pinned = {"pid_1", "pid_2"}
+    out = pdd.assign_balanced_patient_splits(df, n_trials=20, pinned_test_groups=pinned)
+    test_pids = set(out.loc[out["split"] == "test", "patient_group"])
+    assert pinned.issubset(test_pids)
+    assert len(test_pids) == 2  # 10% of 20 == 2
+    assert not (test_pids & set(out.loc[out["split"] == "train", "patient_group"]))
+    assert not (test_pids & set(out.loc[out["split"] == "validation", "patient_group"]))
+
+

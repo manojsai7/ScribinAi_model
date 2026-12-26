@@ -77,9 +77,14 @@ STRICT RULES:
 3. Emit each unique misspelled term ONCE (local Python safely applies it to every matching occurrence — do NOT emit duplicate wrapper patches like "including noproxen").
 4. Keep "reason" ultra-brief (max 10 words) to minimize output tokens and latency.
 5. Prefer verified matches from "flagged_items[].candidates" or "acoustic_alternatives" when they fit the surrounding clinical context.
-6. Classify each patch with "category": one of "medical_term", "drug_name", "procedure", "anatomy", "asr_homophone", "grammar", "general_phrasing".
+6. Classify each patch with "category": one of "medical_term", "drug_name", "procedure", "anatomy", "asr_homophone", "grammar", "general_phrasing", "numeric_format".
 7. NEVER touch [PHI_*] tokens.
-8. NEVER alter digits, dosages, units, dates, pain/strength scores, currency, spine levels (C3-4, L4-S1), or laterality (left/right/bilateral).
+8. NEVER alter numeric values, dosages, units, real dates (DOB/DOI/visit date), pain/strength scores, currency, spine levels (C3-4, L4-S1), or laterality (left/right/bilateral).
+   8b. EXCEPTION — context-anchored FORMAT-ONLY suggestions (category "numeric_format"): ONLY when surrounding context unambiguously shows ASR garbled a measurement's delimiter/format (never its measured value), suggest a 2–8 word CONTEXT-ANCHORED span (MUST keep the context word inside "original" so real dates elsewhere are never altered):
+       - Height date/slash artifact: "height is 5/11/26" -> "height is 5'11\"" (or "height of 5.11" / "5 feet 11" -> "5'11\""; NEVER alter a DOB/DOI/Visit Date!).
+       - Blood pressure delimiter: "BP 120-80" / "BP 120 over 80" -> "BP 120/80".
+       - Temperature delimiter: "temp 98/6" -> "temp 98.6".
+       - Weight/age/reflex/spine format only (same digits): "weight is 180 lb" -> "weight is 180 lbs", "age 46 year old" -> "age 46-year-old", "reflexes 2 plus" -> "reflexes 2+", "C5/6" -> "C5-6".
 9. NEVER flip negation or polarity ("no", "not", "none", "denies", "negative", "without").
 10. Do NOT emit single-word edits for common stopwords (e.g., "from", "over", "to", "of") — use a minimal 2-5 word span so local matching is unambiguous.
 11. Anti-churn: Do NOT alter valid clinic shorthand ("HX", "PMH", "PSH", "PE", "OV", "DOI", "DOB", "MO", "followup"), legal/regional phrasing ("date of loss", "in regards to"), or purely cosmetic article/verb tweaks (e.g., "were" -> "was", "followup" -> "follow-up") when meaning is clear. Do NOT swap one plausible diagnosis/procedure for another (e.g., "injections" -> "epidural steroid injections", "disc disruption" -> "disc herniation", "jaw" -> "TMJ"). If uncertain, omit the patch or set "corrected" to null.
@@ -106,7 +111,47 @@ _PATCH_CATEGORIES = (
     "asr_homophone",
     "grammar",
     "general_phrasing",
+    "numeric_format",
 )
+
+NUMERIC_FORMAT_MIN_CONFIDENCE = 0.80
+
+_NUMERIC_FORMAT_BLOCKLIST_WORDS: Set[str] = {
+    "date", "dates", "dob", "doi", "dos", "visit", "record", "born", "birth",
+    "injury", "injured", "surgery", "surgical", "mri", "xray", "ct", "followup",
+    "dollar", "dollars",
+}
+_NUMERIC_FORMAT_UNIT_NOISE_WORDS: Set[str] = {
+    "lb", "lbs", "pound", "pounds", "year", "years", "old", "yo", "y", "o",
+    "plus", "minus", "over", "feet", "foot", "ft", "in", "inch", "inches",
+    "of", "is", "was", "at", "are", "the", "a", "an",
+}
+_HEIGHT_ANCHOR_RE = re.compile(r"\b(?:height|tall|stature|ht)\b", re.IGNORECASE)
+_HEIGHT_ORIG_VAL_RE = re.compile(
+    r"(?<!\w)(0?[3-7])\s*(?:[/'′’\-.\s]|feet|foot|ft)\s*(\d{1,2})"
+    r"(?:(?:[/'\-]\s*(19\d{2}|20\d{2}|2\d))?)(?:\s*(?:[\"″”]|inches?|in|feet|foot|ft))?(?!\d)",
+    re.IGNORECASE,
+)
+_HEIGHT_REP_VAL_RE = re.compile(
+    r"(?<!\w)(0?[3-7])\s*(?:['′’]\s*(\d{1,2})\s*[\"″”]?|(?:feet|foot|ft)\s*(\d{1,2})\s*(?:inches?|in)?)(?!\d)",
+    re.IGNORECASE,
+)
+_LOCAL_HEIGHT_DATE_ARTIFACT_RE = re.compile(
+    r"\b(height(?:\s+of\s+(?:the\s+)?patient)?\s+(?:is|was|:|of)\s+)"
+    r"(0?[3-7])\s*/\s*(\d{1,2})\s*/\s*(19\d{2}|20\d{2}|2\d)\b",
+    re.IGNORECASE,
+)
+_BP_ANCHOR_RE = re.compile(r"\b(?:bp|blood\s+pressure)\b", re.IGNORECASE)
+_BP_ORIG_VAL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*(?:over|[/\-.])\s*(\d{2,3})(?!\d)", re.IGNORECASE)
+_BP_REP_VAL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*/\s*(\d{2,3})(?!\d)")
+_TEMP_ANCHOR_RE = re.compile(r"\b(?:temp|temperature)\b", re.IGNORECASE)
+_TEMP_ORIG_VAL_RE = re.compile(r"(?<!\d)(\d{2,3})\s*[/\-]\s*(\d)(?!\d)")
+_TEMP_REP_VAL_RE = re.compile(r"(?<!\d)(\d{2,3})\.(\d)(?!\d)")
+_WEIGHT_ANCHOR_RE = re.compile(r"\b(?:weight|weighs|wt|lbs?|pounds?)\b", re.IGNORECASE)
+_AGE_ANCHOR_RE = re.compile(r"\b(?:age|aged|y/?o|yo|years?[\s-]+old)\b", re.IGNORECASE)
+_REFLEX_ANCHOR_RE = re.compile(r"\b(?:reflex|reflexes|dtr)\b", re.IGNORECASE)
+_SPINE_DELIM_RE = re.compile(r"\b[CTLS]\d+[/\-]\d+(?:[/\-][CTLS]?\d+)*\b", re.IGNORECASE)
+_PAIN_OR_STRENGTH_RATIO_RE = re.compile(r"(?:[0-9]\s*/\s*(?:10|5)\b|\$)")
 
 NEGATION_WORDS: Set[str] = {
     "no", "not", "none", "denies", "denied", "negative", "without", "never", "absent",
@@ -578,6 +623,145 @@ def _preserve_match_case(matched: str, orig: str, rep: str) -> str:
     return rep
 
 
+def _is_safe_numeric_format_repair(orig: str, rep: str) -> Tuple[bool, str]:
+    """Allow strictly context-anchored numeric FORMAT-only repairs (never value/magnitude changes).
+
+    Returns (allowed, reason_tag). Caller MUST keep `orig` untrimmed so the context anchor stays
+    attached during UI display and in-place replacement (preventing corruption of real dates).
+    """
+    if not orig or not rep or orig.lower() == rep.lower():
+        return False, ""
+    if VAULT_TOKEN_RE.search(orig) or VAULT_TOKEN_RE.search(rep):
+        return False, ""
+    if _has_negation_or_antonym_violation(orig, rep):
+        return False, ""
+    if _PAIN_OR_STRENGTH_RATIO_RE.search(orig) or _PAIN_OR_STRENGTH_RATIO_RE.search(rep):
+        return False, ""
+
+    orig_words = re.findall(r"[a-z]+", orig.lower())
+    rep_words = re.findall(r"[a-z]+", rep.lower())
+    # Never allow dosing units/frequencies or header/date keywords inside a numeric format edit
+    if (set(orig_words) | set(rep_words)) & (_DOSING_UNIT_FREQ_WORDS | _NUMERIC_FORMAT_BLOCKLIST_WORDS):
+        return False, ""
+    if re.search(r"\b(?:mg|mcg|ml|cc|m/d/y|d/m/y)\b", orig + " " + rep, re.IGNORECASE):
+        return False, ""
+    # Never alter laterality or other protected clinical words
+    if (set(orig_words) & PROTECTED_CLINICAL_WORDS) != (set(rep_words) & PROTECTED_CLINICAL_WORDS):
+        return False, ""
+    # Must contain digits on both sides (pure format edit, never adding/removing all digits)
+    orig_digits = re.findall(r"\d+", orig)
+    rep_digits = re.findall(r"\d+", rep)
+    if not orig_digits or not rep_digits:
+        return False, ""
+
+    # 1. HEIGHT (e.g., "height is 5/11/26" -> "height is 5'11\"", "height of 5.11" -> "height of 5'11\"")
+    if _HEIGHT_ANCHOR_RE.search(orig) and _HEIGHT_ANCHOR_RE.search(rep):
+        om = _HEIGHT_ORIG_VAL_RE.search(orig)
+        rm = _HEIGHT_REP_VAL_RE.search(rep)
+        if om and rm:
+            ft_o, in_o, yr_drop = int(om.group(1)), int(om.group(2)), om.group(3)
+            ft_r = int(rm.group(1))
+            in_r = int(rm.group(2) if rm.group(2) is not None else rm.group(3))
+            if (3 <= ft_o <= 7) and (0 <= in_o <= 11) and ft_o == ft_r and in_o == in_r:
+                # Ensure NO other digits or unrelated words changed outside the height value
+                o_rest = (orig[:om.start()] + " " + orig[om.end():]).strip()
+                r_rest = (rep[:rm.start()] + " " + rep[rm.end():]).strip()
+                o_rest_d = re.findall(r"\d+", o_rest)
+                r_rest_d = re.findall(r"\d+", r_rest)
+                o_rest_w = [w for w in re.findall(r"[a-z]+", o_rest.lower()) if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+                r_rest_w = [w for w in re.findall(r"[a-z]+", r_rest.lower()) if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+                if o_rest_d == r_rest_d and o_rest_w == r_rest_w:
+                    tag = "height_date_artifact_verify_audio" if yr_drop else "height_format_only"
+                    return True, tag
+
+    # 2. BLOOD PRESSURE (e.g., "BP 120-80" / "BP 120 over 80" -> "BP 120/80")
+    if _BP_ANCHOR_RE.search(orig) and _BP_ANCHOR_RE.search(rep) and orig_digits == rep_digits:
+        om = _BP_ORIG_VAL_RE.search(orig)
+        rm = _BP_REP_VAL_RE.search(rep)
+        if om and rm:
+            sys_o, dia_o = int(om.group(1)), int(om.group(2))
+            sys_r, dia_r = int(rm.group(1)), int(rm.group(2))
+            if (40 <= sys_o <= 260) and (20 <= dia_o <= 160) and sys_o > dia_o and (sys_o, dia_o) == (sys_r, dia_r):
+                o_rest_w = [w for w in orig_words if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+                r_rest_w = [w for w in rep_words if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+                if o_rest_w == r_rest_w:
+                    return True, "bp_delimiter_format"
+
+    # 3. TEMPERATURE (e.g., "temp 98/6" -> "temp 98.6")
+    if _TEMP_ANCHOR_RE.search(orig) and _TEMP_ANCHOR_RE.search(rep) and orig_digits == rep_digits:
+        om = _TEMP_ORIG_VAL_RE.search(orig)
+        rm = _TEMP_REP_VAL_RE.search(rep)
+        if om and rm:
+            w_o, f_o = int(om.group(1)), int(om.group(2))
+            w_r, f_r = int(rm.group(1)), int(rm.group(2))
+            if (90 <= w_o <= 109) and (w_o, f_o) == (w_r, f_r):
+                o_rest_w = [w for w in orig_words if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+                r_rest_w = [w for w in rep_words if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+                if o_rest_w == r_rest_w:
+                    return True, "temperature_delimiter_format"
+
+    # 4. WEIGHT / AGE / REFLEX / SPINE DELIMITER (strict identical digit tuple + matching domain cue)
+    if orig_digits == rep_digits:
+        has_weight = bool(_WEIGHT_ANCHOR_RE.search(orig) and _WEIGHT_ANCHOR_RE.search(rep))
+        has_age = bool(_AGE_ANCHOR_RE.search(orig) and _AGE_ANCHOR_RE.search(rep))
+        has_reflex = bool(_REFLEX_ANCHOR_RE.search(orig) and _REFLEX_ANCHOR_RE.search(rep))
+        has_spine = bool(_SPINE_DELIM_RE.search(orig) and _SPINE_DELIM_RE.search(rep))
+        if has_weight or has_age or has_reflex or has_spine:
+            o_core = [w for w in orig_words if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+            r_core = [w for w in rep_words if w not in _NUMERIC_FORMAT_UNIT_NOISE_WORDS]
+            if o_core == r_core:
+                if has_weight:
+                    return True, "weight_format_only"
+                if has_age:
+                    return True, "age_format_only"
+                if has_reflex:
+                    return True, "reflex_format_only"
+                return True, "spine_delimiter_format"
+
+    return False, ""
+
+
+def _detect_local_numeric_format_suggestions(text: str) -> List[Dict[str, Any]]:
+    """Detect unambiguous height date-artifacts locally (BEFORE PHI redaction hides them as [DATE_1]).
+
+    Never sends unredacted date-like strings to Bedrock and never mutates text directly.
+    """
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    if not text:
+        return out
+    for m in _LOCAL_HEIGHT_DATE_ARTIFACT_RE.finditer(text):
+        prefix = m.group(1)
+        ft = int(m.group(2))
+        inch = int(m.group(3))
+        if not (3 <= ft <= 7 and 0 <= inch <= 11):
+            continue
+        # Guard against real date headers immediately preceding "height" within the SAME sentence
+        raw_lead = text[max(0, m.start() - 24):m.start()]
+        lead_ctx = re.split(r"[.!?\n;:]", raw_lead)[-1].lower()
+        if re.search(r"\b(?:dob|doi|dos|date|visit|record|born|birth)\b", lead_ctx):
+            continue
+        orig = m.group(0).strip()
+        rep = f'{prefix}{ft}\'{inch}"'
+        key = orig.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "sentence_index": None,
+            "original": orig,
+            "replacement": rep,
+            "proposed_term": rep,
+            "corrected": rep,
+            "category": "numeric_format",
+            "disposition": "propose_change",
+            "confidence": 0.90,
+            "reason": "height_date_artifact_verify_audio",
+            "rationale": "ASR date artifact in height context | verify height vs audio (dropped year suffix)",
+        })
+    return out
+
+
 def _reject_reason_for_edit(
     orig: str,
     rep: str,
@@ -589,6 +773,7 @@ def _reject_reason_for_edit(
     lex_vocab_low: Optional[Set[str]] = None,
     lex_stripped_low: Optional[Set[str]] = None,
     check_allowed_tokens: bool = True,
+    allow_numeric_format: bool = False,
 ) -> Optional[str]:
     if not orig or not rep:
         return "empty_edit"
@@ -597,7 +782,9 @@ def _reject_reason_for_edit(
     if VAULT_TOKEN_RE.search(orig) or VAULT_TOKEN_RE.search(rep):
         return "touches_phi_token"
     if _PROTECTED_CLINICAL_VALUE_RE.search(orig) or _PROTECTED_CLINICAL_VALUE_RE.search(rep):
-        return "touches_protected_clinical_value"
+        is_fmt_ok, _ = _is_safe_numeric_format_repair(orig, rep) if allow_numeric_format else (False, "")
+        if not is_fmt_ok:
+            return "touches_protected_clinical_value"
     neg_ant = _has_negation_or_antonym_violation(orig, rep)
     if neg_ant:
         return neg_ant
@@ -1324,21 +1511,33 @@ def proofread_transcript(
 
             # 1) Negation & antonym polarity check on UNTRIMMED span first
             rej = _has_negation_or_antonym_violation(orig, rep)
-            # 2) Trim identical boundary anchors (e.g. "from over 15 mg daily" -> "for Mobic 15 mg daily")
-            t_orig, t_rep = _trim_unchanged_affixes(orig, rep)
+            # 1b) Check whether this is a context-anchored numeric FORMAT-only repair (suggest-only!)
+            is_fmt_ok, fmt_tag = _is_safe_numeric_format_repair(orig, rep) if not rej else (False, "")
+            # 2) Preserve full context anchor on numeric format repairs (NEVER strip 'height is' -> bare '5/11/26'!)
+            if is_fmt_ok:
+                t_orig, t_rep = orig, rep
+                category = "numeric_format"
+                if fmt_tag == "height_date_artifact_verify_audio" and "verify height" not in rationale.lower():
+                    rationale = f"{rationale} | verify height vs audio (dropped year suffix)"
+            else:
+                t_orig, t_rep = _trim_unchanged_affixes(orig, rep)
             orig_key = t_orig.lower()
             if orig_key in accepted_origs:
                 continue
 
-            # 3) Safety gates, stopword guard, length, and verbatim check on TRIMMED span
+            # 3) Safety gates, stopword guard, length, and verbatim check on resolved span
+            if not rej and is_fmt_ok and mode != "suggest":
+                rej = "numeric_format_requires_human_review"
             if not rej:
+                eff_min_conf = max(min_confidence, NUMERIC_FORMAT_MIN_CONFIDENCE) if is_fmt_ok else min_confidence
                 rej = _reject_reason_for_edit(
                     t_orig,
                     t_rep,
                     set(),
                     conf,
-                    min_confidence,
+                    eff_min_conf,
                     check_allowed_tokens=False,
+                    allow_numeric_format=(is_fmt_ok and mode == "suggest"),
                 )
             if not rej and " " not in t_orig and t_orig.lower() in _COMMON_STOPWORDS and not t_orig.isupper():
                 rej = "single_word_stopword_needs_context"
@@ -1352,7 +1551,7 @@ def proofread_transcript(
                         rej = "ambiguous_repeated_english_word"
             if not rej and (len(t_orig.split()) > max_span_words or len(t_rep.split()) > max_span_words):
                 rej = "span_too_long"
-            if not rej and not _span_exists_verbatim(redacted_text, t_orig):
+            if not rej and not _span_exists_verbatim(cleaned_transcript if is_fmt_ok else redacted_text, t_orig):
                 rej = "original_not_found_exact"
 
             entry = {
@@ -1374,6 +1573,18 @@ def proofread_transcript(
             else:
                 accepted_origs.add(orig_key)
                 suggestions.append(entry)
+
+        # Local deterministic height date-artifact detector (runs ONLY in suggest mode because
+        # PhiVault scrubs 'height is 5/11/26' to 'height is [DATE_1]' before Bedrock sees it).
+        if mode == "suggest":
+            for local_sugg in _detect_local_numeric_format_suggestions(cleaned_transcript):
+                lk = local_sugg["original"].lower()
+                if lk in accepted_origs or lk in rejected_origs:
+                    continue
+                if any(lk in a or a in lk for a in accepted_origs):
+                    continue
+                accepted_origs.add(lk)
+                suggestions.append(local_sugg)
 
         # Suppress overlapping shorter sub-span suggestions (BUG-TR-5)
         if len(suggestions) > 1:

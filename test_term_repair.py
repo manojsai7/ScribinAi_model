@@ -1236,5 +1236,176 @@ def test_repair_terms_scope_and_threshold_defaults(tmp_path, monkeypatch):
     assert res_f["model_id"] == "us.anthropic.claude-sonnet-5-5"
 
 
+@pytest.mark.parametrize(
+    "orig,rep,expected_ok",
+    [
+        # Positive: height artifacts & formats
+        ("height is 5/11/26", 'height is 5\'11"', True),
+        ("the height of the patient is 5/11/26", 'the height of the patient is 5\'11"', True),
+        ("height is 5/11/2026", 'height is 5\'11"', True),
+        ("height is 5/11", 'height is 5\'11"', True),
+        ("height of 5.11", 'height of 5\'11"', True),
+        ("height is 5 feet 11", 'height is 5\'11"', True),
+        ("height is 5 11", 'height is 5\'11"', True),
+        ("height is 6/0/26", 'height is 6\'0"', True),
+        # Positive: BP, temp, weight, age, reflex, spine delimiter
+        ("BP 120-80", "BP 120/80", True),
+        ("blood pressure 120 over 80", "blood pressure 120/80", True),
+        ("temp 98/6", "temp 98.6", True),
+        ("temperature 99-1", "temperature 99.1", True),
+        ("weight is 180 lb", "weight is 180 lbs", True),
+        ("weight 180 pounds", "weight 180 lbs", True),
+        ("age 46 year old", "age 46-year-old", True),
+        ("age 46 y/o", "age 46-year-old", True),
+        ("reflexes 2 plus", "reflexes 2+", True),
+        ("C5/6", "C5-6", True),
+        # Negative: real dates / unanchored / wrong direction / magnitude / unit / safety
+        ("5/11/26", '5\'11"', False),  # bare unanchored date token MUST be blocked
+        ("DOB: 05/11/26", 'DOB: 5\'11"', False),
+        ("Visit Date: 05/11/26", 'Visit Date: 5\'11"', False),
+        ("DOI: 05/11/26", 'DOI: 5\'11"', False),
+        ("height is 5'11\"", "height is 5/11/26", False),  # wrong direction
+        ("height is 5/11/26", 'height is 5\'10"', False),  # value changed!
+        ("height is 9/11/26", 'height is 9\'11"', False),  # impossible feet > 7
+        ("height is 5/12/26", 'height is 5\'12"', False),  # invalid inches >= 12
+        ("BP 120-80", "BP 130/80", False),  # systolic changed
+        ("BP 80-120", "BP 80/120", False),  # inverted BP
+        ("temp 98/6", "temp 99.6", False),  # temp value changed
+        ("weight is 180 lb", "weight is 190 lbs", False),  # weight changed
+        ("weight is 180 lbs", "weight is 180 kg", False),  # lb->kg dangerous unit swap!
+        ("age 46 year old", "age 47-year-old", False),  # age changed
+        ("C5/6", "C6-7", False),  # spine level changed
+        ("C5/6", "L5-6", False),  # spine region changed
+        ("5 mg", "50 mg", False),  # dose changed
+        ("15 mg daily", "15 mg bid", False),  # frequency changed
+        ("pain 5/10", "pain 7/10", False),  # pain score changed
+        ("strength 5/5", "strength 4/5", False),  # strength changed
+        ("$180,000", "$18,000", False),  # currency changed
+        ("left height is 5/11/26", 'right height is 5\'11"', False),  # laterality flip
+        ("denies height is 5/11/26", 'height is 5\'11"', False),  # negation drop
+        ("[PATIENT_NAME] height is 5/11/26", 'Jane height is 5\'11"', False),  # PHI touch
+    ],
+)
+def test_numeric_format_repair_matrix(orig, rep, expected_ok):
+    ok, _ = tr_mod._is_safe_numeric_format_repair(orig, rep)
+    assert ok is expected_ok, f"Expected {expected_ok} for {orig!r} -> {rep!r}, got {ok}"
+
+
+def test_numeric_format_repair_anchor_preservation_suggest_only_and_conf_floor(tmp_path, monkeypatch):
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        return (
+            {
+                "corrections": [
+                    {
+                        "id": 1,
+                        "original": "height is 5/11/26",
+                        "corrected": 'height is 5\'11"',
+                        "category": "numeric_format",
+                        "confidence": 0.92,
+                        "reason": "height_format",
+                    },
+                    {
+                        "id": 2,
+                        "original": "BP 120-80",
+                        "corrected": "BP 120/80",
+                        "category": "numeric_format",
+                        "confidence": 0.75,  # below 0.80 numeric_format floor!
+                        "reason": "bp_delim",
+                    },
+                    {
+                        "id": 3,
+                        "original": "weight is 180 lb",
+                        "corrected": "weight is 190 lbs",  # magnitude change -> MUST reject
+                        "category": "numeric_format",
+                        "confidence": 0.99,
+                        "reason": "bad_weight_edit",
+                    },
+                    {
+                        "id": 4,
+                        "original": "DOB: 05/11/26",
+                        "corrected": 'DOB: 5\'11"',  # real date -> MUST reject
+                        "category": "numeric_format",
+                        "confidence": 0.99,
+                        "reason": "bad_date_edit",
+                    },
+                    {
+                        "id": 5,
+                        "original": "temp 98/6",
+                        "corrected": "temp 98.6",
+                        "category": "numeric_format",
+                        "confidence": 0.91,
+                        "reason": "temp_delim",
+                    },
+                ]
+            },
+            {"input_tokens": 110, "output_tokens": 90, "latency_sec": 0.3, "estimated_cost_usd": 0.001},
+        )
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    tx = (
+        "DOB: 05/11/26. Visit Date: 05/11/26. "
+        "The patient height is 5/11/26 and weight is 180 lb. "
+        "Vitals: BP 120-80, temp 98/6."
+    )
+    vault = PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl"))
+
+    # 1. suggest mode: keeps anchor intact, never touches Visit Date or DOB, blocks 0.75 BP & bad weight/date
+    res_s = tr_mod.proofread_transcript(tx, mode="suggest", min_confidence=0.70, phi_vault=vault)
+    assert res_s["repaired_text"] == tx  # never mutates original text
+    sugg_map = {s["original"]: s for s in res_s["suggestions"]}
+    assert "height is 5/11/26" in sugg_map  # anchor NOT trimmed to bare 5/11/26!
+    assert sugg_map["height is 5/11/26"]["category"] == "numeric_format"
+    assert "verify height vs audio" in sugg_map["height is 5/11/26"]["rationale"].lower()
+    assert "temp 98/6" in sugg_map
+    assert "BP 120-80" not in sugg_map  # 0.75 < 0.80 floor!
+    assert 'height is 5\'11"' in res_s["patched_preview"]
+    assert "temp 98.6" in res_s["patched_preview"]
+    assert "Visit Date: 05/11/26" in res_s["patched_preview"]  # UNTOUCHED!
+    assert "DOB: 05/11/26" in res_s["patched_preview"]  # UNTOUCHED!
+    assert "weight is 180 lb" in res_s["patched_preview"]  # UNTOUCHED!
+
+    rej_map = {r["original"]: r["reason"] for r in res_s["rejected_repairs"]}
+    assert rej_map["BP 120-80"] == "below_confidence_threshold"
+    assert rej_map["weight is 180 lb"] == "touches_protected_clinical_value"
+    assert rej_map["DOB: 05/11/26"] == "touches_protected_clinical_value"
+
+    # 2. apply_patches mode: numeric_format edits MUST be rejected (human review required!)
+    res_a = tr_mod.proofread_transcript(tx, mode="apply_patches", min_confidence=0.70, phi_vault=vault)
+    assert res_a["applied_repairs"] == []
+    assert res_a["repaired_text"] == tx
+    assert any(r["reason"] == "numeric_format_requires_human_review" for r in res_a["rejected_repairs"])
+
+    # 3. repair_flagged_medical_terms (default allow_numeric_format=False): stays 100% locked!
+    assert tr_mod._reject_reason_for_edit("height is 5/11/26", 'height is 5\'11"', {"height", "is", "5/11/26"}, 0.99, 0.70) == "touches_protected_clinical_value"
+
+
+def test_local_height_date_artifact_detected_even_when_phivault_masks_date(tmp_path, monkeypatch):
+    seen_prompts = []
+
+    def fake_invoke(model_id, sys_p, usr_p, tool_cfg, **kw):
+        seen_prompts.append(usr_p)
+        return ({"corrections": []}, {"input_tokens": 40, "output_tokens": 10, "latency_sec": 0.1, "estimated_cost_usd": 0.0002})
+
+    monkeypatch.setattr(tr_mod, "_invoke_bedrock", fake_invoke)
+    tx = "DOB: 05/11/26. Visit Date: 05/11/26. The height of the patient is 5/11/26."
+    vault = PhiVault(audit_logger=PhiAuditLogger(log_path=tmp_path / "phi_audit.jsonl"))
+    res = tr_mod.proofread_transcript(tx, mode="suggest", phi_vault=vault)
+
+    # HIPAA preserved: Bedrock NEVER saw the unredacted date-like string!
+    assert "5/11/26" not in seen_prompts[0]
+    assert "05/11/26" not in seen_prompts[0]
+    # Local detector still surfaced the anchored suggestion cleanly
+    assert len(res["suggestions"]) == 1
+    s = res["suggestions"][0]
+    assert s["original"] == "height of the patient is 5/11/26"
+    assert s["replacement"] == 'height of the patient is 5\'11"'
+    assert s["category"] == "numeric_format"
+    assert "DOB: 05/11/26." in res["patched_preview"]
+    assert "Visit Date: 05/11/26." in res["patched_preview"]
+    assert 'height of the patient is 5\'11".' in res["patched_preview"]
+    assert res["repaired_text"] == tx  # suggest mode never mutates
+
+
+
 
 

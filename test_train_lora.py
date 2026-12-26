@@ -222,3 +222,80 @@ def test_cli_help_needs_no_gpu():
     with pytest.raises(SystemExit) as e:
         T.main(["--help"])
     assert e.value.code == 0
+
+
+def test_resolve_eval_schedule_fractional_and_defaults():
+    assert T._resolve_eval_schedule(160, 0.5, dry_run=False, patience=3) == {
+        "strategy": "steps",
+        "eval_steps": 80,
+        "save_steps": 80,
+        "save_total_limit": 5,
+    }
+    assert T._resolve_eval_schedule(160, 1.0, dry_run=False, patience=2) == {
+        "strategy": "epoch",
+        "eval_steps": 1,
+        "save_steps": 1,
+        "save_total_limit": 4,
+    }
+    assert T._resolve_eval_schedule(160, 0.5, dry_run=True, patience=3) == {
+        "strategy": "steps",
+        "eval_steps": 1,
+        "save_steps": 1,
+        "save_total_limit": 3,
+    }
+    with pytest.raises(ValueError, match="> 0"):
+        T._resolve_eval_schedule(160, 0.0, dry_run=False, patience=3)
+
+
+def test_analyze_training_history_fractional_overfit_and_baseline(tmp_path):
+    import json
+
+    logs = [
+        {"epoch": 0.45, "loss": 0.90, "step": 72},
+        {"epoch": 0.50, "eval_loss": 0.55, "eval_wer_lexical": 30.0, "eval_wer_strict": 32.0, "eval_cer": 21.0, "eval_medical_acc": 58.0, "step": 80},
+        {"epoch": 0.95, "loss": 0.65, "step": 152},
+        {"epoch": 1.00, "eval_loss": 0.42, "eval_wer_lexical": 24.5, "eval_wer_strict": 26.2, "eval_cer": 18.0, "eval_medical_acc": 66.0, "step": 160},
+        {"epoch": 1.45, "loss": 0.50, "step": 232},
+        # Transient bump at 1.5 followed by a new best at 2.0 must NOT trigger final overfit_detected
+        {"epoch": 1.50, "eval_loss": 0.44, "eval_wer_lexical": 25.0, "eval_wer_strict": 26.8, "eval_cer": 18.4, "eval_medical_acc": 65.0, "step": 240},
+        {"epoch": 1.95, "loss": 0.40, "step": 312},
+        {"epoch": 2.00, "eval_loss": 0.39, "eval_wer_lexical": 22.0, "eval_wer_strict": 23.8, "eval_cer": 16.5, "eval_medical_acc": 72.0, "step": 320},
+        {"epoch": 2.45, "loss": 0.28, "step": 392},
+        {"epoch": 2.50, "eval_loss": 0.46, "eval_wer_lexical": 23.4, "eval_wer_strict": 25.1, "eval_cer": 17.2, "eval_medical_acc": 70.0, "step": 400},
+    ]
+    res = T.analyze_training_history(logs, select_metric="wer_lexical", baseline_wer=45.0)
+    assert len(res["epochs"]) == 5
+    assert [r["epoch"] for r in res["epochs"]] == [0.5, 1.0, 1.5, 2.0, 2.5]
+    assert res["best_epoch"] == 2.0
+    assert res["best_metric"] == 22.0
+    assert res["overfit_detected"] is True
+    assert res["epochs"][-1]["status"] == "OVERFITTING"
+    assert res["delta_vs_baseline"] == -23.0
+    assert "Strong gain" in res["ceiling_note"]
+
+    # Transient bump without post-best degradation must report overfit_detected=False
+    res_no_overfit = T.analyze_training_history(logs[:-2], select_metric="wer_lexical", baseline_wer=23.0)
+    assert res_no_overfit["best_epoch"] == 2.0
+    assert res_no_overfit["overfit_detected"] is False
+    assert "Near baseline" in res_no_overfit["ceiling_note"]
+
+    # Verify _load_baseline_metrics parses baseline_eval.py schema cleanly
+    mpath = tmp_path / "metrics.json"
+    mpath.write_text(json.dumps({
+        "model_id": "openai/whisper-large-v3-turbo",
+        "adapter": None,
+        "splits": {
+            "validation": {
+                "raw": {
+                    "wer_lexical_pct": 44.5,
+                    "wer_strict_pct": 47.0,
+                    "cer_lexical_pct": 33.2,
+                    "medical_term_acc_pct": 42.0,
+                    "numbers_acc_pct": 60.0,
+                }
+            }
+        },
+    }), encoding="utf-8")
+    loaded = T._load_baseline_metrics(str(mpath), "wer_lexical")
+    assert loaded["wer_lexical"] == 44.5
+    assert loaded["selected_metric_value"] == 44.5

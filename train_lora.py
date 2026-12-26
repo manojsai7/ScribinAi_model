@@ -120,35 +120,160 @@ def detect_clinic_style(df: pd.DataFrame) -> Dict[str, str]:
     return {"date_style": date_style, "name_case": name_case}
 
 
-def summarize_overfit_history(log_history: List[dict]) -> List[dict]:
-    """Build per-epoch train vs validation summary and flag overfitting symptoms."""
-    by_epoch: Dict[int, dict] = {}
-    for item in log_history:
-        if "epoch" not in item:
-            continue
-        ep = max(1, int(round(float(item["epoch"]))))
-        rec = by_epoch.setdefault(ep, {"epoch": ep})
-        if "loss" in item:
-            rec["train_loss"] = round(float(item["loss"]), 4)
-        if "eval_loss" in item:
-            for k in (
-                "eval_loss", "eval_wer_strict", "eval_wer_lexical",
-                "eval_name_exact", "eval_name_cer", "eval_date_value",
-            ):
-                if k in item:
-                    v = float(item[k])
-                    rec[k] = None if math.isnan(v) else round(v, 3)
+def _resolve_eval_schedule(
+    steps_per_epoch: int,
+    eval_every_epochs: float,
+    dry_run: bool,
+    patience: int,
+) -> Dict[str, Any]:
+    """Compute eval/save strategy & step interval supporting fractional epochs (e.g. 0.5)."""
+    if dry_run:
+        return {"strategy": "steps", "eval_steps": 1, "save_steps": 1, "save_total_limit": 3}
+    if eval_every_epochs <= 0:
+        raise ValueError(f"--eval-every-epochs must be > 0, got {eval_every_epochs}")
+    limit = max(3, int(patience) + 2)
+    if abs(eval_every_epochs - 1.0) < 1e-6:
+        return {"strategy": "epoch", "eval_steps": 1, "save_steps": 1, "save_total_limit": limit}
+    interval = max(1, int(round(max(1, steps_per_epoch) * float(eval_every_epochs))))
+    return {"strategy": "steps", "eval_steps": interval, "save_steps": interval, "save_total_limit": limit}
 
-    rows = [by_epoch[e] for e in sorted(by_epoch) if "eval_loss" in by_epoch[e]]
+
+def _load_baseline_metrics(metrics_json_path: str, select_metric: str) -> Dict[str, Any]:
+    """Extract zero-shot validation baseline metrics from a baseline_eval.py metrics.json file."""
+    p = Path(metrics_json_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"--baseline-metrics-json not found: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    val_raw = (((data.get("splits") or {}).get("validation") or {}).get("raw")) or {}
+    if not val_raw:
+        raise ValueError(f"No splits.validation.raw metrics found in {p}")
+    metric_col = SELECT_METRICS.get(select_metric, "wer_lexical_pct")
+    return {
+        "source": str(p),
+        "model_id": data.get("model_id"),
+        "adapter": data.get("adapter"),
+        "wer_lexical": val_raw.get("wer_lexical_pct"),
+        "wer_strict": val_raw.get("wer_strict_pct"),
+        "cer": val_raw.get("cer_lexical_pct"),
+        "medical_acc": val_raw.get("medical_term_acc_pct"),
+        "numbers_acc": val_raw.get("numbers_acc_pct"),
+        "selected_metric_name": select_metric,
+        "selected_metric_value": val_raw.get(metric_col),
+    }
+
+
+def analyze_training_history(
+    log_history: List[dict],
+    *,
+    select_metric: str = "wer_lexical",
+    baseline_wer: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Analyze eval steps vs. most recent train loss, flag overfitting, and compare to zero-shot baseline."""
+    eval_key = "eval_loss" if select_metric == "eval_loss" else f"eval_{select_metric}"
+    last_train_loss: Optional[float] = None
+    rows: List[dict] = []
+    best_val: Optional[float] = None
+    best_epoch: Optional[float] = None
+    prev_tr_loss: Optional[float] = None
+    overfit_detected = False
+
+    for item in log_history:
+        if "loss" in item and "eval_loss" not in item:
+            lv = float(item["loss"])
+            if math.isfinite(lv):
+                last_train_loss = round(lv, 4)
+            continue
+        if "eval_loss" not in item or "epoch" not in item:
+            continue
+
+        ep = round(float(item["epoch"]), 2)
+        rec: dict = {"epoch": ep, "train_loss": last_train_loss}
+        if "step" in item:
+            rec["step"] = int(item["step"])
+        for k in (
+            "eval_loss", "eval_wer_strict", "eval_wer_lexical", "eval_cer",
+            "eval_medical_acc", "eval_name_exact", "eval_name_cer", "eval_date_value",
+        ):
+            if k in item:
+                v = float(item[k])
+                rec[k] = None if not math.isfinite(v) else round(v, 3)
+
+        cur_metric = rec.get(eval_key)
+        status = "UNKNOWN"
+        if cur_metric is not None and math.isfinite(cur_metric):
+            if best_val is None or cur_metric < best_val:
+                best_val = cur_metric
+                best_epoch = ep
+                status = "BEST"
+            elif (
+                prev_tr_loss is not None
+                and last_train_loss is not None
+                and last_train_loss < prev_tr_loss
+                and cur_metric > best_val
+            ):
+                status = "OVERFITTING"
+                overfit_detected = True
+            else:
+                status = "STALLED"
+        rec["status"] = status
+        if last_train_loss is not None:
+            prev_tr_loss = last_train_loss
+        rows.append(rec)
+
+    overfit_detected = (
+        best_epoch is not None
+        and any(r["status"] == "OVERFITTING" and r["epoch"] > best_epoch for r in rows)
+    )
+
+    delta_vs_baseline: Optional[float] = None
+    ceiling_note: Optional[str] = None
+    if baseline_wer is not None and best_val is not None and select_metric != "eval_loss":
+        delta_vs_baseline = round(best_val - float(baseline_wer), 2)
+        if delta_vs_baseline <= -5.0:
+            ceiling_note = f"Strong gain vs zero-shot baseline ({baseline_wer:.2f}% -> {best_val:.2f}%, {delta_vs_baseline:+.2f} pts)."
+        elif delta_vs_baseline < -1.0:
+            ceiling_note = f"Moderate gain vs zero-shot baseline ({baseline_wer:.2f}% -> {best_val:.2f}%, {delta_vs_baseline:+.2f} pts)."
+        else:
+            ceiling_note = f"Near baseline/ceiling ({baseline_wer:.2f}% -> {best_val:.2f}%, {delta_vs_baseline:+.2f} pts); check label quality."
+
     if rows:
-        print("\nEpoch generalization check:")
+        print(f"\nEvaluation generalization check (select_metric={select_metric}):")
         for r in rows:
             print(
-                f"  ep={r['epoch']} | tr_loss={r.get('train_loss')} | val_loss={r.get('eval_loss')} | "
-                f"wer_strict={r.get('eval_wer_strict')} | wer_lex={r.get('eval_wer_lexical')} | "
-                f"name_exact={r.get('eval_name_exact')} | name_cer={r.get('eval_name_cer')} | date_val={r.get('eval_date_value')}"
+                f"  ep={r['epoch']:>4.2f} [{r['status']:11s}] | tr_loss={r.get('train_loss')} | "
+                f"val_loss={r.get('eval_loss')} | wer_lex={r.get('eval_wer_lexical')} | "
+                f"wer_strict={r.get('eval_wer_strict')} | cer={r.get('eval_cer')} | "
+                f"med_acc={r.get('eval_medical_acc')} | date_val={r.get('eval_date_value')}"
             )
-    return rows
+        if best_epoch is not None and best_val is not None:
+            print(f"  -> Best checkpoint at ep={best_epoch:.2f} ({select_metric}={best_val:.3f}) | overfit_detected={overfit_detected}")
+        if ceiling_note:
+            print(f"  -> {ceiling_note}")
+
+    return {
+        "epochs": rows,
+        "select_metric": select_metric,
+        "best_epoch": best_epoch,
+        "best_metric": best_val,
+        "overfit_detected": overfit_detected,
+        "baseline_wer": float(baseline_wer) if baseline_wer is not None else None,
+        "delta_vs_baseline": delta_vs_baseline,
+        "ceiling_note": ceiling_note,
+    }
+
+
+def summarize_overfit_history(
+    log_history: List[dict],
+    *,
+    select_metric: str = "wer_lexical",
+    baseline_wer: Optional[float] = None,
+) -> List[dict]:
+    """Backward-compatible wrapper returning per-eval summary rows with overfitting status."""
+    return analyze_training_history(
+        log_history,
+        select_metric=select_metric,
+        baseline_wer=baseline_wer,
+    )["epochs"]
 
 
 def select_doctor(df: pd.DataFrame, doctor_id: str, split: str) -> pd.DataFrame:
@@ -348,8 +473,40 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=["q_proj", "k_proj", "v_proj", "out_proj"],
         help="LoRA target modules (attention-only default protects rare name/number priors)",
     )
-    ap.add_argument("--select-metric", choices=list(SELECT_METRICS), default="wer_strict")
-    ap.add_argument("--patience", type=int, default=2, help="Early stopping patience in epochs (0=off)")
+    ap.add_argument(
+        "--select-metric",
+        choices=list(SELECT_METRICS),
+        default="wer_lexical",
+        help="Validation metric for best checkpoint & early stopping (default: wer_lexical)",
+    )
+    ap.add_argument(
+        "--eval-every-epochs",
+        type=float,
+        default=0.5,
+        help="Evaluate & checkpoint every N epochs (e.g., 0.5 or 1.0; default: 0.5)",
+    )
+    ap.add_argument(
+        "--patience",
+        type=int,
+        default=3,
+        help="Early stopping patience in evaluation steps (0=off; default: 3 = 1.5 epochs at 0.5 eval)",
+    )
+    ap.add_argument(
+        "--early-stopping-threshold",
+        type=float,
+        default=0.0,
+        help="Minimum improvement in --select-metric required to reset early stopping patience",
+    )
+    ap.add_argument(
+        "--baseline-metrics-json",
+        default=None,
+        help="Optional baseline_eval.py metrics.json path to compare validation WER against zero-shot",
+    )
+    ap.add_argument(
+        "--eval-baseline-first",
+        action="store_true",
+        help="Measure zero-shot base model WER on validation split before training starts",
+    )
     ap.add_argument("--generation-max-length", type=int, default=384, help="Max validation decode tokens")
     ap.add_argument("--num-workers", type=int, default=0, help="DataLoader workers (0 avoids duplicating in-memory audio across forks)")
     ap.add_argument("--no-spec-augment", action="store_true", help="Disable Whisper SpecAugment during training")
@@ -522,8 +679,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         include_decoder_input_ids=(args.label_smoothing > 0),
     )
 
-    strategy = "steps" if args.dry_run else "epoch"
     steps_per_epoch = max(1, math.ceil(len(train_ds) / (args.batch_size * args.grad_accum)))
+    sched = _resolve_eval_schedule(steps_per_epoch, args.eval_every_epochs, args.dry_run, args.patience)
+    strategy = sched["strategy"]
     warmup_steps = 1 if args.dry_run else max(1, int(steps_per_epoch * args.epochs * args.warmup_ratio))
 
     kw = dict(
@@ -542,8 +700,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         fp16=use_fp16,
         seed=args.seed,
         save_strategy=strategy,
-        save_steps=1,
-        save_total_limit=3,
+        save_steps=sched["save_steps"],
+        save_total_limit=sched["save_total_limit"],
         load_best_model_at_end=True,
         metric_for_best_model=args.select_metric,
         greater_is_better=False,
@@ -565,7 +723,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         kw["evaluation_strategy"] = strategy
     if "gradient_checkpointing_kwargs" in targs_sig and grad_ckpt:
         kw["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-    kw["eval_steps"] = 1
+    kw["eval_steps"] = sched["eval_steps"]
     targs = Seq2SeqTrainingArguments(**kw)
 
     trainer_kw = dict(
@@ -575,7 +733,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         eval_dataset=val_ds,
         data_collator=collator,
         compute_metrics=make_compute_metrics(processor.tokenizer, names, abbrev, keywords),
-        callbacks=[EarlyStoppingCallback(args.patience)] if (args.patience and not args.dry_run) else [],
+        callbacks=[],
     )
     if "processing_class" in inspect.signature(Seq2SeqTrainer.__init__).parameters:
         trainer_kw["processing_class"] = processor.feature_extractor
@@ -583,11 +741,73 @@ def main(argv: Optional[List[str]] = None) -> int:
         trainer_kw["tokenizer"] = processor.feature_extractor
     trainer = Seq2SeqTrainer(**trainer_kw)
 
+    baseline_zero_shot: Optional[Dict[str, Any]] = None
+    if args.baseline_metrics_json:
+        baseline_zero_shot = _load_baseline_metrics(args.baseline_metrics_json, args.select_metric)
+        print(
+            f"Loaded zero-shot baseline ({baseline_zero_shot['model_id']}): "
+            f"wer_lex={baseline_zero_shot['wer_lexical']} | wer_strict={baseline_zero_shot['wer_strict']} | "
+            f"cer={baseline_zero_shot['cer']}"
+        )
+    elif args.eval_baseline_first and not args.dry_run and not args.init_adapter:
+        prev_spec_aug = getattr(base.config, "apply_spec_augment", False)
+        if hasattr(base.config, "apply_spec_augment"):
+            base.config.apply_spec_augment = False
+        try:
+            with model.disable_adapter():
+                b_metrics = trainer.evaluate()
+        finally:
+            if hasattr(base.config, "apply_spec_augment"):
+                base.config.apply_spec_augment = prev_spec_aug
+            # Keep pre-train baseline pass completely isolated from training history & best-checkpoint state
+            trainer.state.log_history.clear()
+            trainer.state.best_metric = None
+            trainer.state.best_model_checkpoint = None
+        baseline_zero_shot = {
+            "source": "pre_train_disable_adapter",
+            "model_id": args.model_id,
+            "adapter": None,
+            "wer_lexical": b_metrics.get("eval_wer_lexical"),
+            "wer_strict": b_metrics.get("eval_wer_strict"),
+            "cer": b_metrics.get("eval_cer"),
+            "medical_acc": b_metrics.get("eval_medical_acc"),
+            "numbers_acc": b_metrics.get("eval_numbers_acc"),
+            "selected_metric_name": args.select_metric,
+            "selected_metric_value": b_metrics.get(f"eval_{args.select_metric}"),
+        }
+        print(
+            f"Zero-shot validation baseline ({args.model_id}): "
+            f"wer_lex={baseline_zero_shot['wer_lexical']} | wer_strict={baseline_zero_shot['wer_strict']} | "
+            f"cer={baseline_zero_shot['cer']}"
+        )
+
+    # Register EarlyStoppingCallback strictly AFTER any pre-train baseline evaluation
+    if args.patience and not args.dry_run:
+        trainer.add_callback(
+            EarlyStoppingCallback(
+                early_stopping_patience=args.patience,
+                early_stopping_threshold=args.early_stopping_threshold,
+            )
+        )
+
+    print(
+        f"Eval schedule: strategy={strategy} | every={args.eval_every_epochs} ep "
+        f"(eval_steps={sched['eval_steps']}, save_steps={sched['save_steps']}, "
+        f"patience={args.patience}, threshold={args.early_stopping_threshold}, metric={args.select_metric})"
+    )
     trainer.train()
+    # Snapshot training eval history BEFORE re-evaluating the restored best checkpoint
+    pre_final_logs = list(trainer.state.log_history)
     if hasattr(base.config, "apply_spec_augment"):
         base.config.apply_spec_augment = False
     final_val = trainer.evaluate()
-    epoch_summary = summarize_overfit_history(trainer.state.log_history)
+    baseline_val = baseline_zero_shot.get("selected_metric_value") if baseline_zero_shot else None
+    history_analysis = analyze_training_history(
+        pre_final_logs,
+        select_metric=args.select_metric,
+        baseline_wer=baseline_val,
+    )
+    epoch_summary = history_analysis["epochs"]
 
     meta_payload = {
         "doctor_id": args.doctor,
@@ -616,11 +836,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         "val_clips": len(val_ds),
         "best_checkpoint": trainer.state.best_model_checkpoint,
         "best_metric": trainer.state.best_metric,
+        "best_epoch": history_analysis["best_epoch"],
+        "overfit_detected": history_analysis["overfit_detected"],
+        "baseline_zero_shot": baseline_zero_shot,
+        "delta_vs_baseline": history_analysis["delta_vs_baseline"],
+        "ceiling_note": history_analysis["ceiling_note"],
         "val_metrics_best_checkpoint": final_val,
         "epoch_summary": epoch_summary,
         "adapter_size_mb": round(size_mb, 2),
         "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
-        "log_history": trainer.state.log_history,
+        "log_history": pre_final_logs,
     }
     with open(adapter_out / "training_info.json", "w", encoding="utf-8") as fh:
         json.dump(info, fh, indent=2, default=str)

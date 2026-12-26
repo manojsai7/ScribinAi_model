@@ -375,7 +375,8 @@ async def transcribe_endpoint(
         elif mode == "balanced":
             beam_size, use_wt = 2, True
         else:
-            beam_size, use_wt = 5, True
+            # Honor per-model decode_overrides.beam_size (defaults to DEFAULT_BEAM_SIZE=5)
+            beam_size, use_wt = None, True
 
         result = engine.transcribe_file(
             tmp_path,

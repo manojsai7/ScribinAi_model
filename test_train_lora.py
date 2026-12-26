@@ -299,3 +299,30 @@ def test_analyze_training_history_fractional_overfit_and_baseline(tmp_path):
     loaded = T._load_baseline_metrics(str(mpath), "wer_lexical")
     assert loaded["wer_lexical"] == 44.5
     assert loaded["selected_metric_value"] == 44.5
+
+
+def test_strict_overfit_monitor_gates():
+    # Healthy v4-like curve (falling val_loss, gap <= 0.16) must NOT trigger stop
+    m_ok = T.StrictOverfitMonitor(val_loss_rise_patience=2, max_loss_gap=0.35, min_epoch=2.0)
+    for ep, tr, vl in [(1.0, 1.63, 1.67), (2.0, 1.43, 1.41), (4.0, 1.19, 1.27), (5.5, 1.10, 1.25), (6.0, 1.08, 1.24)]:
+        m_ok.record_train_loss(tr)
+        assert m_ok.check_eval(epoch=ep, eval_loss=vl) is None
+    assert m_ok.peak_loss_gap == 0.16
+
+    # True memorization: val_loss rises 2 consecutive evals while train_loss falls (post ep>=2.0)
+    m_rise = T.StrictOverfitMonitor(val_loss_rise_patience=2, max_loss_gap=0.35, min_epoch=2.0)
+    m_rise.record_train_loss(1.20)
+    assert m_rise.check_eval(epoch=2.0, eval_loss=1.25) is None
+    m_rise.record_train_loss(1.10)
+    assert m_rise.check_eval(epoch=2.5, eval_loss=1.30) is None
+    m_rise.record_train_loss(1.00)
+    reason = m_rise.check_eval(epoch=3.0, eval_loss=1.35)
+    assert reason is not None and "val_loss_rising_2" in reason
+
+    # Gap cap: (val_loss - train_loss) > 0.35 for 2 consecutive evals stops cleanly
+    m_gap = T.StrictOverfitMonitor(val_loss_rise_patience=5, max_loss_gap=0.35, gap_patience=2, min_epoch=2.0)
+    m_gap.record_train_loss(0.80)
+    assert m_gap.check_eval(epoch=2.5, eval_loss=1.25) is None
+    m_gap.record_train_loss(0.75)
+    reason_gap = m_gap.check_eval(epoch=3.0, eval_loss=1.20)
+    assert reason_gap is not None and "loss_gap_exceeded_0.35" in reason_gap

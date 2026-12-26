@@ -199,6 +199,8 @@ def analyze_training_history(
                 rec[k] = None if not math.isfinite(v) else round(v, 3)
 
         cur_metric = rec.get(eval_key)
+        if last_train_loss is not None and rec.get("eval_loss") is not None:
+            rec["loss_gap"] = round(float(rec["eval_loss"]) - float(last_train_loss), 4)
         status = "UNKNOWN"
         if cur_metric is not None and math.isfinite(cur_metric):
             if best_val is None or cur_metric < best_val:
@@ -250,16 +252,93 @@ def analyze_training_history(
         if ceiling_note:
             print(f"  -> {ceiling_note}")
 
+    gaps = [float(r["loss_gap"]) for r in rows if r.get("loss_gap") is not None]
+    peak_loss_gap = round(max(gaps), 4) if gaps else None
+
     return {
         "epochs": rows,
         "select_metric": select_metric,
         "best_epoch": best_epoch,
         "best_metric": best_val,
         "overfit_detected": overfit_detected,
+        "peak_loss_gap": peak_loss_gap,
         "baseline_wer": float(baseline_wer) if baseline_wer is not None else None,
         "delta_vs_baseline": delta_vs_baseline,
         "ceiling_note": ceiling_note,
     }
+
+
+class StrictOverfitMonitor:
+    """Stateful dual-gate overfitting detector used inside training callbacks (pure Python, torch-free)."""
+
+    def __init__(
+        self,
+        *,
+        val_loss_rise_patience: int = 2,
+        max_loss_gap: float = 0.35,
+        gap_patience: int = 2,
+        min_epoch: float = 2.0,
+    ) -> None:
+        self.val_loss_rise_patience = max(0, int(val_loss_rise_patience))
+        self.max_loss_gap = float(max_loss_gap)
+        self.gap_patience = max(1, int(gap_patience))
+        self.min_epoch = float(min_epoch)
+        self.last_train_loss: Optional[float] = None
+        self.prev_train_loss_at_eval: Optional[float] = None
+        self.prev_val_loss: Optional[float] = None
+        self.rise_streak: int = 0
+        self.gap_streak: int = 0
+        self.peak_loss_gap: Optional[float] = None
+        self.stop_reason: Optional[str] = None
+
+    def record_train_loss(self, loss_val: float) -> None:
+        lv = float(loss_val)
+        if math.isfinite(lv):
+            self.last_train_loss = lv
+
+    def check_eval(self, *, epoch: float, eval_loss: float) -> Optional[str]:
+        vl = float(eval_loss)
+        if not math.isfinite(vl):
+            return None
+        tl = self.last_train_loss
+        gap = (vl - tl) if tl is not None else None
+        if gap is not None:
+            if self.peak_loss_gap is None or gap > self.peak_loss_gap:
+                self.peak_loss_gap = round(gap, 4)
+
+        if epoch >= self.min_epoch:
+            if (
+                self.val_loss_rise_patience > 0
+                and self.prev_val_loss is not None
+                and self.prev_train_loss_at_eval is not None
+                and tl is not None
+                and vl > self.prev_val_loss
+                and tl < self.prev_train_loss_at_eval
+            ):
+                self.rise_streak += 1
+            else:
+                self.rise_streak = 0
+
+            if self.max_loss_gap > 0 and gap is not None and gap > self.max_loss_gap:
+                self.gap_streak += 1
+            else:
+                self.gap_streak = 0
+
+            if self.val_loss_rise_patience > 0 and self.rise_streak >= self.val_loss_rise_patience:
+                self.stop_reason = (
+                    f"val_loss_rising_{self.rise_streak}_evals_while_train_loss_falls"
+                    f"_ep={epoch:.2f}"
+                )
+            elif self.max_loss_gap > 0 and self.gap_streak >= self.gap_patience:
+                self.stop_reason = (
+                    f"loss_gap_exceeded_{self.max_loss_gap:.2f}_for_{self.gap_streak}_evals"
+                    f"_gap={gap:.3f}_ep={epoch:.2f}"
+                )
+
+        self.prev_val_loss = vl
+        if tl is not None:
+            self.prev_train_loss_at_eval = tl
+        return self.stop_reason
 
 
 def summarize_overfit_history(
@@ -460,7 +539,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps (eff batch=16)")
     ap.add_argument("--lr", type=float, default=1.5e-4, help="Peak learning rate (default: 1.5e-4)")
     ap.add_argument("--warmup-ratio", type=float, default=0.1)
-    ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW L2 weight decay")
+    ap.add_argument("--weight-decay", type=float, default=0.02, help="AdamW L2 weight decay (default: 0.02)")
     ap.add_argument("--label-smoothing", type=float, default=0.05, help="Label smoothing factor")
     ap.add_argument("--max-grad-norm", type=float, default=1.0, help="Gradient clipping norm")
     ap.add_argument("--lora-r", type=int, default=16, help="LoRA/DoRA rank (default: 16)")
@@ -496,6 +575,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         type=float,
         default=0.0,
         help="Minimum improvement in --select-metric required to reset early stopping patience",
+    )
+    ap.add_argument(
+        "--val-loss-rise-patience",
+        type=int,
+        default=2,
+        help="Stop early if eval_loss rises N consecutive evals while train_loss falls after ep>=2.0 (0=off; default: 2)",
+    )
+    ap.add_argument(
+        "--max-loss-gap",
+        type=float,
+        default=0.35,
+        help="Stop early if (eval_loss - train_loss) exceeds cap for 2 consecutive evals after ep>=2.0 (0=off; default: 0.35)",
     )
     ap.add_argument(
         "--baseline-metrics-json",
@@ -668,6 +759,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     train_ds = ClipDataset(train_records)
     val_ds = ClipDataset(val_records)
     print(f"train clips: {len(train_ds)} | val clips: {len(val_ds)} | mel_bins: {expected_mel_bins}")
+    if len(train_ds) < 1000 and args.lora_dropout < 0.15:
+        print(
+            f"OVERFIT TIP: small train set ({len(train_ds)} clips < 1000); "
+            "consider --lora-dropout 0.15 --weight-decay 0.02 for stronger regularization."
+        )
 
     collator = SpeechSeq2SeqCollator(
         processor=processor,
@@ -781,7 +877,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"cer={baseline_zero_shot['cer']}"
         )
 
-    # Register EarlyStoppingCallback strictly AFTER any pre-train baseline evaluation
+    # Register EarlyStoppingCallback + StrictOverfitStoppingCallback strictly AFTER any pre-train baseline evaluation
+    overfit_monitor = StrictOverfitMonitor(
+        val_loss_rise_patience=args.val_loss_rise_patience,
+        max_loss_gap=args.max_loss_gap,
+    )
     if args.patience and not args.dry_run:
         trainer.add_callback(
             EarlyStoppingCallback(
@@ -789,11 +889,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                 early_stopping_threshold=args.early_stopping_threshold,
             )
         )
+    if (args.val_loss_rise_patience > 0 or args.max_loss_gap > 0) and not args.dry_run:
+        from transformers import TrainerCallback
+
+        class _StrictOverfitStoppingCallback(TrainerCallback):
+            def on_log(self, _args, state, control, logs=None, **_kw):
+                if logs and "loss" in logs and "eval_loss" not in logs:
+                    overfit_monitor.record_train_loss(logs["loss"])
+
+            def on_evaluate(self, _args, state, control, metrics=None, **_kw):
+                if not metrics or "eval_loss" not in metrics:
+                    return
+                reason = overfit_monitor.check_eval(
+                    epoch=float(state.epoch or 0.0),
+                    eval_loss=float(metrics["eval_loss"]),
+                )
+                if reason:
+                    print(f"[STRICT_OVERFIT_STOP] {reason} -> halting and restoring lowest-val-WER checkpoint.")
+                    control.should_training_stop = True
+
+        trainer.add_callback(_StrictOverfitStoppingCallback())
 
     print(
         f"Eval schedule: strategy={strategy} | every={args.eval_every_epochs} ep "
         f"(eval_steps={sched['eval_steps']}, save_steps={sched['save_steps']}, "
-        f"patience={args.patience}, threshold={args.early_stopping_threshold}, metric={args.select_metric})"
+        f"patience={args.patience}, threshold={args.early_stopping_threshold}, metric={args.select_metric}, "
+        f"val_loss_rise_patience={args.val_loss_rise_patience}, max_loss_gap={args.max_loss_gap}, wd={args.weight_decay})"
     )
     trainer.train()
     # Snapshot training eval history BEFORE re-evaluating the restored best checkpoint
@@ -838,6 +959,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "best_metric": trainer.state.best_metric,
         "best_epoch": history_analysis["best_epoch"],
         "overfit_detected": history_analysis["overfit_detected"],
+        "peak_loss_gap": overfit_monitor.peak_loss_gap if overfit_monitor.peak_loss_gap is not None else history_analysis["peak_loss_gap"],
+        "stop_reason": overfit_monitor.stop_reason or "completed_or_wer_early_stop",
         "baseline_zero_shot": baseline_zero_shot,
         "delta_vs_baseline": history_analysis["delta_vs_baseline"],
         "ceiling_note": history_analysis["ceiling_note"],

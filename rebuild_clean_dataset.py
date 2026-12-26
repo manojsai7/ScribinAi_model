@@ -31,6 +31,7 @@ import gc
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import time
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import docx
+import jiwer
 import numpy as np
 import pandas as pd
 import soundfile as sf
@@ -49,6 +51,7 @@ from silero_vad import get_speech_timestamps, load_silero_vad
 
 import prepare_doctor_dataset as pdd
 import split_dataset as sd
+from eval_metrics import normalize_lexical
 from infer import decode_audio_16k
 from pipeline.english_guard import build_us_english_suppress_tokens, has_foreign_script
 from postprocess import clean_ws
@@ -63,6 +66,116 @@ MIN_RMS_DBFS = -50.0
 MIN_CPS, MAX_CPS = 1.5, 35.0
 MAX_CLIP_RATIO = 0.05
 DEFAULT_MIN_SNR_DB = 8.0
+CHUNK_WER_FLAG_THRESHOLD = 0.45
+CHUNK_WER_HARD_DROP_THRESHOLD = 0.85
+MAX_SAFETY_CLIPS_DEFAULT = 40
+
+_NKDA_CLIP_RE = re.compile(r"^allergies\s*:\s*(?:the patient has )?(?:no known (?:drug )?allergies|nkda)\.?$", re.I)
+_ALG_START_RE = re.compile(r"^allergies\s*:", re.I)
+_HDR_STRAT_RE = re.compile(r"(patient name\s*:|record\s*#\s*:|date of birth\s*:|date of injury\s*:)", re.I)
+_SAFETY_PHRASE_RE = re.compile(
+    r"^(?:allergies\s*:.*(?:no known|nkda|denies|none)|the patient denies\b|denies any\b|no known drug allergies\b)",
+    re.I,
+)
+_KEEP_UPPER_ACRONYMS = {
+    "MRI", "CT", "EMG", "NCV", "ACDF", "NKDA", "HEENT", "PERRLA", "EOMI",
+    "MVA", "PMH", "PSH", "ROS", "HPI", "DOB", "DOI", "PRN", "BID", "TID", "QID",
+    "IV", "IM", "PO", "NSAID", "NSAIDS", "PT", "OT", "BP", "HR", "SLR", "FABER",
+}
+
+
+def _is_clinical_safety_phrase(text: str) -> bool:
+    """Return True for short clinically critical negation/allergy lines exempt from tight boilerplate capping."""
+    t = clean_ws(text or "")
+    return bool(t and len(t.split()) <= 16 and _SAFETY_PHRASE_RE.search(t))
+
+
+def _is_all_caps_label(text: str) -> bool:
+    alpha = [c for c in (text or "") if c.isalpha()]
+    return len(alpha) >= 10 and (text or "") == (text or "").upper()
+
+
+def _normalize_all_caps_text(text: str) -> str:
+    """Convert pure ALL-CAPS transcripts to readable sentence case while preserving clinical acronyms & spine levels."""
+    if not _is_all_caps_label(text):
+        return text
+    out_words: List[str] = []
+    cap_next = True
+    for raw_w in text.split():
+        core = raw_w.strip(".,;:!?()[]{}\"'")
+        core_u = core.upper()
+        if core_u in _KEEP_UPPER_ACRONYMS or re.fullmatch(r"[CTLS]\d+(?:-[CTLS]?\d+)*", core_u):
+            w_out = raw_w
+        else:
+            wl = raw_w.lower()
+            if cap_next:
+                w_out = wl[0].upper() + wl[1:] if wl else wl
+            else:
+                w_out = wl
+        out_words.append(w_out)
+        cap_next = raw_w.endswith((".", "!", "?", ":"))
+    return " ".join(out_words)
+
+
+def _score_chunk_wer(ref_text: str, asr_words: List[str]) -> Tuple[Optional[float], float]:
+    """Compute lexical chunk WER and word-length ratio between reference label and alignment ASR window."""
+    norm_ref = normalize_lexical(ref_text)
+    norm_asr = normalize_lexical(" ".join(asr_words))
+    rw = len(norm_ref.split())
+    aw = len(norm_asr.split())
+    ratio = round(aw / rw, 3) if rw > 0 else 0.0
+    if rw == 0:
+        return None, ratio
+    wer_val = float(jiwer.wer(norm_ref, norm_asr)) if aw > 0 else 1.0
+    return round(wer_val, 4), ratio
+
+
+def stratify_patient_splits(df_clips: pd.DataFrame, *, seed: int = 42) -> pd.DataFrame:
+    """Assign patient-ID-disjoint 80/10/10 splits stratified across nkda, alg_other, hdr, and body strata."""
+    rng = random.Random(seed)
+    pid_groups: Dict[str, List[int]] = defaultdict(list)
+    for idx, row in df_clips.iterrows():
+        pid_groups[str(row["patient_group"])].append(int(idx))
+
+    strata: Dict[str, List[str]] = defaultdict(list)
+    for pg, idxs in sorted(pid_groups.items()):
+        texts = [str(df_clips.at[i, "transcription"]).strip() for i in idxs]
+        if any(_NKDA_CLIP_RE.search(t) for t in texts):
+            strata["nkda"].append(pg)
+        elif any(_ALG_START_RE.search(t) for t in texts):
+            strata["alg_other"].append(pg)
+        elif any(_HDR_STRAT_RE.search(t) for t in texts):
+            strata["hdr"].append(pg)
+        else:
+            strata["body"].append(pg)
+
+    split_map: Dict[int, str] = {}
+    for st_name in ("nkda", "alg_other", "hdr", "body"):
+        grp = list(strata[st_name])
+        rng.shuffle(grp)
+        n = len(grp)
+        if n >= 10:
+            n_val = max(1, round(n * 0.10))
+            n_test = max(1, round(n * 0.10))
+        elif n >= 3:
+            n_val = 1
+            n_test = 1
+        else:
+            n_val = 0
+            n_test = 0
+        for pg in grp[:n_val]:
+            for i in pid_groups[pg]:
+                split_map[i] = "validation"
+        for pg in grp[n_val : n_val + n_test]:
+            for i in pid_groups[pg]:
+                split_map[i] = "test"
+        for pg in grp[n_val + n_test :]:
+            for i in pid_groups[pg]:
+                split_map[i] = "train"
+
+    out = df_clips.copy()
+    out["split"] = [split_map[int(i)] for i in out.index]
+    return out
 DEFAULT_WARN_SNR_DB = 14.0
 MIN_NON_SPEECH_SEC_FOR_SNR = 0.30
 
@@ -209,6 +322,7 @@ def collect_sources(
     qc_out_dir: Path,
     *,
     recover_pid_date_matches: bool = False,
+    allow_unprefixed: bool = False,
 ) -> pd.DataFrame:
     """Collect, deduplicate, and pair audio (.m4a/.wav) <-> text (.docx/.txt/extensionless docx) across folders."""
     audio_map: Dict[str, Tuple[int, float, Path, int]] = {}
@@ -234,7 +348,7 @@ def collect_sources(
                 if not is_audio and not is_text:
                     continue
 
-                if stem.startswith(f"{doctor_id}_"):
+                if stem.startswith(f"{doctor_id}_") or allow_unprefixed:
                     if is_audio:
                         if stem not in audio_map or rec[:2] > audio_map[stem][:2]:
                             audio_map[stem] = rec
@@ -742,11 +856,17 @@ def rebuild_doctor_dataset(
     compute_type: Optional[str] = None,
     limit: int = 0,
     max_identical_clips: int = 5,
+    max_safety_clips: int = MAX_SAFETY_CLIPS_DEFAULT,
     recover_pid_date_matches: bool = False,
+    allow_unprefixed: bool = False,
     min_snr_db: float = DEFAULT_MIN_SNR_DB,
     warn_snr_db: float = DEFAULT_WARN_SNR_DB,
     max_clip_ratio: float = MAX_CLIP_RATIO,
     pin_test_pids_from: Optional[str] = None,
+    stratify: bool = True,
+    normalize_all_caps: bool = False,
+    chunk_wer_hard_drop: float = CHUNK_WER_HARD_DROP_THRESHOLD,
+    chunk_wer_flag: float = CHUNK_WER_FLAG_THRESHOLD,
 ) -> Path:
     t0 = time.time()
     if device == "cuda":
@@ -764,6 +884,7 @@ def rebuild_doctor_dataset(
         doctor_id,
         qc_out_dir,
         recover_pid_date_matches=recover_pid_date_matches,
+        allow_unprefixed=allow_unprefixed,
     )
     if limit > 0:
         df_raw = df_raw.head(limit)
@@ -785,6 +906,7 @@ def rebuild_doctor_dataset(
     kept_rows: List[dict] = []
     skipped_rows: List[dict] = []
     noise_rows: List[dict] = []
+    chunk_wer_rows: List[dict] = []
     seen_md5: Dict[str, str] = {}
 
     for idx, row in df_raw.iterrows():
@@ -880,11 +1002,40 @@ def rebuild_doctor_dataset(
             ov = matched_cnt / max(len(ch_toks), 1)
             ref_w_cnt = len(text.split())
             len_ratio = len(win_asr) / max(ref_w_cnt, 1)
+            chunk_wer, wer_len_ratio = _score_chunk_wer(text, win_asr)
+            clip_stem = f"{stem}_seg_{c_idx:04d}"
+            wer_flags: List[str] = []
+            if chunk_wer is not None and chunk_wer >= chunk_wer_flag:
+                wer_flags.append("high_chunk_wer")
+            extreme_wer_mismatch = (
+                chunk_wer is not None
+                and chunk_wer >= chunk_wer_hard_drop
+                and ref_w_cnt >= 6
+                and (wer_len_ratio < 0.45 or wer_len_ratio > 2.2)
+            )
+            if extreme_wer_mismatch:
+                wer_flags.append("extreme_wer_alignment_drop")
+            chunk_wer_rows.append({
+                "stem": clip_stem,
+                "source_file": filename,
+                "duration_sec": round(dur, 2),
+                "wer": chunk_wer if chunk_wer is not None else "",
+                "length_ratio": wer_len_ratio,
+                "flags": ";".join(wer_flags),
+                "rejected": bool(extreme_wer_mismatch or len(win_asr) < 2 or ov < 0.32 or (ref_w_cnt >= 4 and (len_ratio < 0.40 or len_ratio > 2.2))),
+                "reference": text,
+                "asr_text": " ".join(win_asr),
+            })
             if len(win_asr) < 2 or ov < 0.32 or (ref_w_cnt >= 4 and (len_ratio < 0.40 or len_ratio > 2.2)):
                 skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "acoustic_mismatch_or_macro"})
                 continue
+            if extreme_wer_mismatch:
+                skipped_rows.append({"filename": f"{filename}#seg{c_idx}", "reason": "extreme_wer_alignment_drop"})
+                continue
 
-            clip_stem = f"{stem}_seg_{c_idx:04d}"
+            if normalize_all_caps and _is_all_caps_label(text):
+                text = _normalize_all_caps_text(text)
+
             wav_path = staging / f"{clip_stem}.wav"
             sf.write(str(wav_path), clip, TARGET_SR, subtype="PCM_16")
             md5 = hashlib.md5(wav_path.read_bytes()).hexdigest()
@@ -933,25 +1084,34 @@ def rebuild_doctor_dataset(
         print(f"[{doctor_id}] Pinning {len(pinned_test_groups)} prior test patient group(s) from {pin_path}", flush=True)
 
     df_clips = pd.DataFrame(kept_rows)
-    df_split = pdd.assign_balanced_patient_splits(df_clips, n_trials=200, pinned_test_groups=pinned_test_groups or None)
+    if stratify and not pinned_test_groups:
+        df_split = stratify_patient_splits(df_clips, seed=42)
+    else:
+        df_split = pdd.assign_balanced_patient_splits(df_clips, n_trials=200, pinned_test_groups=pinned_test_groups or None)
 
-    # Cap over-represented exact repeated boilerplate texts in train split only to avoid overfitting
+    # Cap over-represented exact repeated boilerplate texts in train split ONLY,
+    # while exempting short clinically critical safety phrases (NKDA / Allergies / Denies).
     if max_identical_clips > 0:
         tr_seen: Counter = Counter()
         drop_idx: List[int] = []
         for row_idx, r in df_split[df_split["split"] == "train"].iterrows():
-            key = clean_ws(str(r["transcription"])).lower()
+            txt = str(r["transcription"])
+            key = clean_ws(txt).lower()
             tr_seen[key] += 1
-            if tr_seen[key] > max_identical_clips:
+            cap = max_safety_clips if _is_clinical_safety_phrase(txt) else max_identical_clips
+            if cap > 0 and tr_seen[key] > cap:
                 drop_idx.append(row_idx)
                 Path(str(r["staging_wav"])).unlink(missing_ok=True)
                 skipped_rows.append({"filename": str(r["file_name"]), "reason": "overrepresented_boilerplate"})
         if drop_idx:
             df_split = df_split.drop(index=drop_idx).reset_index(drop=True)
 
+    qc_out_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(skipped_rows, columns=["filename", "reason"]).to_csv(qc_out_dir / "skipped.csv", index=False, encoding="utf-8")
     if noise_rows:
         pd.DataFrame(noise_rows).to_csv(qc_out_dir / "clip_noise_report.csv", index=False, encoding="utf-8")
+    if chunk_wer_rows:
+        pd.DataFrame(chunk_wer_rows).to_csv(qc_out_dir / "chunk_wer_report.csv", index=False, encoding="utf-8")
     print(f"[{doctor_id}] Skip counts: {Counter(r['reason'] for r in skipped_rows)}", flush=True)
 
     split_summary: Dict[str, dict] = {}
@@ -975,13 +1135,17 @@ def rebuild_doctor_dataset(
         pd.DataFrame(meta_rows).to_csv(sp_dir / "metadata.csv", index=False, encoding="utf-8")
         mins = sub["duration"].sum() / 60.0
         split_pids[split] = set(sub["patient_group"])
+        all_caps_n = sum(1 for t in sub["transcription"].astype(str) if _is_all_caps_label(t))
         split_summary[split] = {
             "clips": int(len(sub)),
             "patients": int(sub["patient_group"].nunique()),
             "sources": int(sub["source_file"].nunique()),
             "minutes": round(float(mins), 2),
             "hours": round(float(mins / 60.0), 3),
+            "all_caps_clips": int(all_caps_n),
         }
+        if all_caps_n:
+            print(f"  WARNING [{split}]: {all_caps_n} ALL-CAPS label(s) (pass --normalize-all-caps to convert).", flush=True)
         print(f"  [{split:10s}] clips={len(sub):4d} | patients={sub['patient_group'].nunique():3d} | {mins:.2f} min ({mins / 60:.2f} hrs)", flush=True)
 
     # Assert zero patient-ID leakage across splits
@@ -999,6 +1163,11 @@ def rebuild_doctor_dataset(
         "warn_snr_db": warn_snr_db,
         "max_clip_ratio": max_clip_ratio,
         "max_identical_clips": max_identical_clips,
+        "max_safety_clips": max_safety_clips,
+        "stratify": bool(stratify and not pinned_test_groups),
+        "normalize_all_caps": bool(normalize_all_caps),
+        "chunk_wer_hard_drop": chunk_wer_hard_drop,
+        "chunk_wer_flag": chunk_wer_flag,
         "skip_counts": dict(Counter(r["reason"] for r in skipped_rows)),
         "splits": split_summary,
         "patient_leakage_count": 0,
@@ -1032,6 +1201,11 @@ def main() -> int:
         help="Also match trailing URGENT suffixes and unique 1-to-1 (patient_id, date) short-named docs in same folder",
     )
     ap.add_argument(
+        "--allow-unprefixed",
+        action="store_true",
+        help="Allow matching audio/text pairs that do not start with '<doctor_id>_' (use only for single-doctor folders)",
+    )
+    ap.add_argument(
         "--min-snr-db",
         type=float,
         default=DEFAULT_MIN_SNR_DB,
@@ -1050,6 +1224,34 @@ def main() -> int:
         help="Reject clips with severe digital clipping above this ratio (default: 0.05)",
     )
     ap.add_argument(
+        "--max-safety-clips",
+        type=int,
+        default=MAX_SAFETY_CLIPS_DEFAULT,
+        help="Separate higher train cap for short clinical safety/allergy phrases (NKDA/Denies; default: 40, 0=uncapped)",
+    )
+    ap.add_argument(
+        "--no-stratify",
+        action="store_true",
+        help="Disable 4-stratum patient-ID-disjoint splitting (nkda, alg_other, hdr, body)",
+    )
+    ap.add_argument(
+        "--normalize-all-caps",
+        action="store_true",
+        help="Convert pure ALL-CAPS transcripts to sentence case while preserving clinical acronyms",
+    )
+    ap.add_argument(
+        "--chunk-wer-hard-drop",
+        type=float,
+        default=CHUNK_WER_HARD_DROP_THRESHOLD,
+        help="Hard-drop chunk only if WER >= threshold AND length_ratio is extreme (<0.45 or >2.2; default: 0.85)",
+    )
+    ap.add_argument(
+        "--chunk-wer-flag",
+        type=float,
+        default=CHUNK_WER_FLAG_THRESHOLD,
+        help="Flag chunk in chunk_wer_report.csv when WER >= threshold (default: 0.45)",
+    )
+    ap.add_argument(
         "--pin-test-pids-from",
         default=None,
         help="Optional prior test/metadata.csv whose patient IDs are locked into test/ for apples-to-apples eval",
@@ -1065,11 +1267,17 @@ def main() -> int:
         compute_type=args.compute_type,
         limit=args.limit,
         max_identical_clips=args.max_identical_clips,
+        max_safety_clips=args.max_safety_clips,
         recover_pid_date_matches=args.recover_pid_date_matches,
+        allow_unprefixed=args.allow_unprefixed,
         min_snr_db=args.min_snr_db,
         warn_snr_db=args.warn_snr_db,
         max_clip_ratio=args.max_clip_ratio,
         pin_test_pids_from=args.pin_test_pids_from,
+        stratify=not args.no_stratify,
+        normalize_all_caps=args.normalize_all_caps,
+        chunk_wer_hard_drop=args.chunk_wer_hard_drop,
+        chunk_wer_flag=args.chunk_wer_flag,
     )
     return 0
 

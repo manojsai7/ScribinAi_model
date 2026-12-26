@@ -41,6 +41,7 @@ from pipeline.english_guard import (
     ensure_ct2_alignment_heads,
     get_ct2_suppress_tokens,
 )
+from pipeline.lexicon import DEFAULT_LEXICON_PATH
 from pipeline.runner import process_asr_segments
 from postprocess import clean_ws
 
@@ -122,7 +123,7 @@ def _build_clinical_hotwords_cached(path_str: str, mtime_ns: int, size: int, max
         return CLINICAL_HOTWORDS
 
 
-def _build_clinical_hotwords(lexicon_path: Path | str = Path("lexicon/medical_lexicon.json"), max_terms: int = 120) -> str:
+def _build_clinical_hotwords(lexicon_path: Path | str = DEFAULT_LEXICON_PATH, max_terms: int = 120) -> str:
     """Dynamically build balanced multi-specialty ASR hotwords from the built clinical lexicon."""
     p = Path(lexicon_path)
     if not p.is_file():
@@ -318,7 +319,7 @@ class _LoadedBackend:
 
 
 def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
-    """Read validated per-model CT2 decoding overrides (temperature, repetition_penalty) from scribinai_meta.json."""
+    """Read validated per-model CT2 decoding overrides from scribinai_meta.json."""
     p = Path(model_dir)
     meta = p / "scribinai_meta.json" if p.is_dir() else None
     if meta is None or not meta.is_file():
@@ -343,6 +344,22 @@ def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
         rv = raw["repetition_penalty"]
         if isinstance(rv, (int, float)) and not isinstance(rv, bool) and 1.0 <= float(rv) <= 2.0:
             out["repetition_penalty"] = float(rv)
+    if "beam_size" in raw:
+        bv = raw["beam_size"]
+        if isinstance(bv, int) and not isinstance(bv, bool) and 1 <= bv <= 10:
+            out["beam_size"] = int(bv)
+    if "compute_type" in raw:
+        cv = raw["compute_type"]
+        if isinstance(cv, str) and cv in ("float16", "int8_float16", "int8", "bfloat16", "float32"):
+            out["compute_type"] = cv
+    if "patience" in raw:
+        pv = raw["patience"]
+        if isinstance(pv, (int, float)) and not isinstance(pv, bool) and 0.5 <= float(pv) <= 3.0:
+            out["patience"] = float(pv)
+    if "no_repeat_ngram_size" in raw:
+        nv = raw["no_repeat_ngram_size"]
+        if isinstance(nv, int) and not isinstance(nv, bool) and 0 <= nv <= 10:
+            out["no_repeat_ngram_size"] = int(nv)
     return out
 
 
@@ -481,7 +498,7 @@ class TranscriberEngine:
                 supports_wt = ct2_has_alignment_heads(src_dir)
             else:
                 supports_wt = True
-            compute_type = "float16" if has_cuda else "int8"
+            compute_type = decode_overrides.get("compute_type", "float16") if has_cuda else "int8"
             fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
             suppress = [] if backend == "ct2" else get_ct2_suppress_tokens(source)
             try:
@@ -545,26 +562,27 @@ class TranscriberEngine:
         loaded: _LoadedBackend,
         chunk_audio: np.ndarray,
         offset_sec: float = 0.0,
-        beam_size: int = DEFAULT_BEAM_SIZE,
+        beam_size: Optional[int] = None,
         word_timestamps: Optional[bool] = None,
     ) -> Tuple[str, List[WordToken]]:
+        ov = loaded.decode_overrides or {}
+        eff_beam = max(1, int(beam_size if beam_size is not None else ov.get("beam_size", DEFAULT_BEAM_SIZE)))
         if loaded.backend in ("ct2", "ct2_base"):
             use_wt = bool(loaded.supports_word_timestamps) if word_timestamps is None else bool(word_timestamps and loaded.supports_word_timestamps)
             kw: Dict[str, Any] = {
                 "language": "en",
                 "task": "transcribe",
-                "beam_size": max(1, int(beam_size)),
+                "beam_size": eff_beam,
                 "vad_filter": False,
-                "no_repeat_ngram_size": 5,
+                "no_repeat_ngram_size": int(ov.get("no_repeat_ngram_size", 5)),
                 "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
                 "condition_on_previous_text": False,
                 "word_timestamps": use_wt,
             }
-            ov = loaded.decode_overrides or {}
             if "temperature" in loaded.transcribe_params:
                 kw["temperature"] = ov.get("temperature", 0.0)
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
-                kw["patience"] = 1.0
+                kw["patience"] = float(ov.get("patience", 1.0))
             if "repetition_penalty" in loaded.transcribe_params:
                 kw["repetition_penalty"] = ov.get("repetition_penalty", 1.05)
             if "no_speech_threshold" in loaded.transcribe_params:
@@ -606,12 +624,12 @@ class TranscriberEngine:
         feats = feats.to(device=loaded.device, dtype=dtype)
         gen_kw: Dict[str, Any] = {
             "input_features": feats,
-            "num_beams": max(1, int(beam_size)),
+            "num_beams": eff_beam,
             "max_new_tokens": 448,
             "language": "en",
             "task": "transcribe",
-            "no_repeat_ngram_size": 5,
-            "repetition_penalty": 1.05,
+            "no_repeat_ngram_size": int(ov.get("no_repeat_ngram_size", 5)),
+            "repetition_penalty": float(ov.get("repetition_penalty", 1.05)),
         }
         if loaded.suppress_tokens:
             gen_kw["suppress_tokens"] = loaded.suppress_tokens
@@ -706,7 +724,7 @@ class TranscriberEngine:
         normalize_dates: bool = True,
         apply_lexicon: bool = True,
         allow_base_fallback: bool = False,
-        beam_size: int = DEFAULT_BEAM_SIZE,
+        beam_size: Optional[int] = None,
         word_timestamps: Optional[bool] = None,
     ) -> Dict[str, Any]:
         t0 = time.time()
@@ -716,6 +734,7 @@ class TranscriberEngine:
         chunks = vad_chunk_audio(audio, vad_model=vad_model)
 
         loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
+        eff_beam = max(1, int(beam_size if beam_size is not None else (loaded.decode_overrides or {}).get("beam_size", DEFAULT_BEAM_SIZE)))
         raw_segments = []
         n_best_segments: List[Dict[str, Any]] = []
         for idx, (s_sec, e_sec) in enumerate(chunks):
@@ -728,7 +747,7 @@ class TranscriberEngine:
             enc_local = getattr(loaded, "enc_local", None)
             capture_enc = (
                 enc_local is not None
-                and beam_size >= 2
+                and eff_beam >= 2
                 and loaded.backend in ("ct2", "ct2_base")
                 and len(clip) <= 30 * SR
             )
@@ -741,7 +760,7 @@ class TranscriberEngine:
                     loaded,
                     clip,
                     offset_sec=s_sec,
-                    beam_size=beam_size,
+                    beam_size=eff_beam,
                     word_timestamps=word_timestamps,
                 )
                 cached_enc = (
@@ -757,13 +776,13 @@ class TranscriberEngine:
             avg_conf = (sum(w.prob for w in words) / len(words)) if words else None
             nbest_alts: List[Dict[str, Any]] = []
             try:
-                if avg_conf is not None and avg_conf < 0.72 and beam_size >= 2 and loaded.backend in ("ct2", "ct2_base"):
+                if avg_conf is not None and avg_conf < 0.72 and eff_beam >= 2 and loaded.backend in ("ct2", "ct2_base"):
                     raw_seg_low = raw_seg.strip().lower()
                     nbest_alts = [
                         a for a in self._extract_ct2_nbest(
                             loaded,
                             clip,
-                            beam_size=beam_size,
+                            beam_size=eff_beam,
                             num_hypotheses=3,
                             encoder_output=cached_enc,
                         )

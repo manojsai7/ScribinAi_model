@@ -34,7 +34,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from eval_metrics import evaluate
+from infer import _read_decode_overrides
 from pipeline.english_guard import get_ct2_suppress_tokens
+from pipeline.lexicon import DEFAULT_LEXICON_PATH
 
 _DEFAULT_HOTWORD_SEED = [
     "HEENT", "normocephalic", "atraumatic", "naproxen", "Robaxin", "methocarbamol",
@@ -208,21 +210,58 @@ def _load_audio_16k_mono(path: Path):
     return audio
 
 
+def _build_benchmark_decode_kw(
+    model_dir_or_id: str,
+    *,
+    beam_size: Optional[int] = None,
+    suppress_ids: Optional[List[int]] = None,
+    hotwords: Optional[str] = None,
+) -> Dict[str, object]:
+    """Mirror live infer.py CT2 decoding settings (including per-model decode_overrides from scribinai_meta.json)."""
+    is_local_ct2 = Path(model_dir_or_id).is_dir() and (Path(model_dir_or_id) / "model.bin").is_file()
+    ov = _read_decode_overrides(model_dir_or_id) if is_local_ct2 else {}
+    eff_beam = max(1, int(beam_size if beam_size is not None else ov.get("beam_size", 5)))
+    kw: Dict[str, object] = {
+        "language": "en",
+        "task": "transcribe",
+        "beam_size": eff_beam,
+        "vad_filter": False,
+        "no_repeat_ngram_size": int(ov.get("no_repeat_ngram_size", 5)),
+        "condition_on_previous_text": False,
+        # Fine-tuned local CT2 dirs already bake suppress_ids into config.json (matches infer.py)
+        "suppress_tokens": [] if is_local_ct2 else (suppress_ids or []),
+        "temperature": ov.get("temperature", 0.0),
+        "repetition_penalty": ov.get("repetition_penalty", 1.05),
+        "no_speech_threshold": 0.75,
+        "log_prob_threshold": -1.5,
+        "compression_ratio_threshold": 2.6,
+    }
+    if kw["beam_size"] > 1:  # type: ignore[operator]
+        kw["patience"] = float(ov.get("patience", 1.0))
+    if hotwords:
+        kw["hotwords"] = hotwords
+    return kw
+
+
 def run_ct2_backend(
     name: str,
     model_dir_or_id: str,
     rows: List[Dict[str, object]],
     *,
     device: str = "cuda",
-    compute_type: str = "float16",
-    beam_size: int = 5,
+    compute_type: Optional[str] = None,
+    beam_size: Optional[int] = None,
     hotwords: Optional[str] = None,
 ) -> Dict[str, object]:
     """Run read-only faster-whisper transcription over manifest rows."""
     from faster_whisper import WhisperModel  # imported lazily so CLI --help works without GPU deps
 
-    print(f"\n[{name}] Loading model: {model_dir_or_id} (device={device}, compute_type={compute_type})")
-    model = WhisperModel(model_dir_or_id, device=device, compute_type=compute_type)
+    is_local_ct2 = Path(model_dir_or_id).is_dir() and (Path(model_dir_or_id) / "model.bin").is_file()
+    ov = _read_decode_overrides(model_dir_or_id) if is_local_ct2 else {}
+    eff_compute = compute_type if compute_type is not None else str(ov.get("compute_type", "float16"))
+    eff_beam = max(1, int(beam_size if beam_size is not None else ov.get("beam_size", 5)))
+    print(f"\n[{name}] Loading model: {model_dir_or_id} (device={device}, compute_type={eff_compute}, beam_size={eff_beam})")
+    model = WhisperModel(model_dir_or_id, device=device, compute_type=eff_compute)
     suppress_ids = get_ct2_suppress_tokens(model_dir_or_id)
 
     preds: List[str] = []
@@ -238,15 +277,12 @@ def run_ct2_backend(
             missing_audio += 1
             continue
 
-        kw: Dict[str, object] = {
-            "language": "en",
-            "beam_size": beam_size,
-            "vad_filter": False,
-            "condition_on_previous_text": False,
-            "suppress_tokens": suppress_ids,
-        }
-        if hotwords:
-            kw["hotwords"] = hotwords
+        kw = _build_benchmark_decode_kw(
+            model_dir_or_id,
+            beam_size=eff_beam,
+            suppress_ids=suppress_ids,
+            hotwords=hotwords,
+        )
 
         audio_arr = _load_audio_16k_mono(apath)
         t0 = time.perf_counter()
@@ -276,7 +312,8 @@ def run_ct2_backend(
         "backend": name,
         "model": model_dir_or_id,
         "hotwords_enabled": bool(hotwords),
-        "beam_size": beam_size,
+        "beam_size": eff_beam,
+        "compute_type": eff_compute,
         "clips_evaluated": len(preds),
         "missing_audio": missing_audio,
         "wer_lexical_pct": metrics.get("wer_lexical_pct"),
@@ -326,13 +363,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--manifest", type=Path, required=True, help="CSV or JSONL test manifest.")
     p.add_argument("--audio-root", type=Path, default=None, help="Base folder containing WAV files.")
     p.add_argument("--out-dir", type=Path, default=Path("outputs/benchmarks/dc22089_asr_benchmark"))
-    p.add_argument("--lexicon", type=Path, default=Path("lexicon/medical_lexicon.json"))
+    p.add_argument("--lexicon", type=Path, default=DEFAULT_LEXICON_PATH)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--compute-type", default="float16")
-    p.add_argument("--beam-size", type=int, default=5)
+    p.add_argument("--compute-type", default=None, help="Optional override (defaults to model decode_overrides or float16).")
+    p.add_argument("--beam-size", type=int, default=None, help="Optional override (defaults to model decode_overrides or 5).")
     p.add_argument("--limit", type=int, default=None, help="Optional cap on clips for smoke runs.")
     p.add_argument("--general-ct2", default="models/ct2/GENERAL")
     p.add_argument("--dc22089-ct2", default="models/ct2/DC-22089_clean_v2")
+    p.add_argument("--dc22089-label", default="dc22089_clean_v2_ct2", help="Backend label & predictions filename prefix.")
     p.add_argument("--whisper-large-v3", default="large-v3")
     p.add_argument("--skip-general", action="store_true")
     p.add_argument("--skip-dc22089", action="store_true")
@@ -361,7 +399,7 @@ def main() -> int:
     if not args.skip_general and Path(args.general_ct2).exists():
         jobs.append(("general_ct2", args.general_ct2, None))
     if not args.skip_dc22089 and Path(args.dc22089_ct2).exists():
-        jobs.append(("dc22089_clean_v2_ct2", args.dc22089_ct2, None))
+        jobs.append((args.dc22089_label, args.dc22089_ct2, None))
     if not args.skip_large_v3:
         jobs.append(("whisper_large_v3_hotwords", args.whisper_large_v3, hotwords))
 

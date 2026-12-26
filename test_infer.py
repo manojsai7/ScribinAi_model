@@ -419,19 +419,41 @@ def test_extract_ct2_nbest_skips_non_ct2_and_low_beam():
 def test_decode_overrides_from_scribinai_meta(tmp_path):
     import json
 
-    meta_dir = tmp_path / "DC-22089_v3_dora"
+    meta_dir = tmp_path / "DC-22089_v4_dora"
     meta_dir.mkdir()
     (meta_dir / "scribinai_meta.json").write_text(
         json.dumps({
             "doctor_id": "DC-22089",
-            "decode_overrides": {"temperature": [0.0, 0.2, 0.4], "repetition_penalty": 1.0, "ignored_key": 999},
+            "decode_overrides": {
+                "temperature": [0.0, 0.2, 0.4],
+                "repetition_penalty": 1.0,
+                "beam_size": 3,
+                "compute_type": "int8_float16",
+                "patience": 1.5,
+                "no_repeat_ngram_size": 5,
+                "ignored_key": 999,
+            },
         }),
         encoding="utf-8",
     )
-    assert infer._read_decode_overrides(str(meta_dir)) == {
+    parsed = infer._read_decode_overrides(str(meta_dir))
+    assert parsed == {
         "temperature": (0.0, 0.2, 0.4),
         "repetition_penalty": 1.0,
+        "beam_size": 3,
+        "compute_type": "int8_float16",
+        "patience": 1.5,
+        "no_repeat_ngram_size": 5,
     }
+
+    # Invalid values are ignored safely
+    bad_dir = tmp_path / "BAD"
+    bad_dir.mkdir()
+    (bad_dir / "scribinai_meta.json").write_text(
+        json.dumps({"decode_overrides": {"beam_size": True, "compute_type": "bogus", "patience": 9.0, "no_repeat_ngram_size": 99}}),
+        encoding="utf-8",
+    )
+    assert infer._read_decode_overrides(str(bad_dir)) == {}
 
     plain_dir = tmp_path / "GENERAL"
     plain_dir.mkdir()
@@ -442,20 +464,28 @@ def test_decode_overrides_from_scribinai_meta(tmp_path):
 
     class FakeFW:
         def transcribe(self, audio, temperature=0.0, patience=1.0, repetition_penalty=1.05, **kw):
-            seen_kw.update({"temperature": temperature, "repetition_penalty": repetition_penalty, **kw})
+            seen_kw.update({"temperature": temperature, "patience": patience, "repetition_penalty": repetition_penalty, **kw})
             return [], None
 
     eng = infer.TranscriberEngine(models_root=tmp_path)
     params = {"temperature", "patience", "repetition_penalty", "no_speech_threshold", "log_prob_threshold", "compression_ratio_threshold"}
 
-    # With overrides (DC-22089_v3_dora)
-    loaded_v3 = infer._LoadedBackend(
-        backend="ct2", source=str(meta_dir), device="cpu", compute_type="float16", model=FakeFW(),
-        transcribe_params=params, decode_overrides=infer._read_decode_overrides(str(meta_dir)),
+    # With overrides + default beam_size=None (DC-22089_v4_dora)
+    loaded_v4 = infer._LoadedBackend(
+        backend="ct2", source=str(meta_dir), device="cpu", compute_type="int8_float16", model=FakeFW(),
+        transcribe_params=params, decode_overrides=parsed,
     )
-    eng._transcribe_chunk_with_words(loaded_v3, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=5, word_timestamps=False)
+    eng._transcribe_chunk_with_words(loaded_v4, infer.np.zeros(1600, dtype=infer.np.float32), word_timestamps=False)
     assert seen_kw["temperature"] == (0.0, 0.2, 0.4)
     assert seen_kw["repetition_penalty"] == 1.0
+    assert seen_kw["beam_size"] == 3
+    assert seen_kw["patience"] == 1.5
+    assert seen_kw["no_repeat_ngram_size"] == 5
+
+    # Explicit beam_size overrides metadata default
+    seen_kw.clear()
+    eng._transcribe_chunk_with_words(loaded_v4, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=2, word_timestamps=False)
+    assert seen_kw["beam_size"] == 2
 
     # Without overrides (GENERAL default unchanged)
     seen_kw.clear()
@@ -463,6 +493,9 @@ def test_decode_overrides_from_scribinai_meta(tmp_path):
         backend="ct2", source=str(plain_dir), device="cpu", compute_type="float16", model=FakeFW(),
         transcribe_params=params, decode_overrides={},
     )
-    eng._transcribe_chunk_with_words(loaded_gen, infer.np.zeros(1600, dtype=infer.np.float32), beam_size=5, word_timestamps=False)
+    eng._transcribe_chunk_with_words(loaded_gen, infer.np.zeros(1600, dtype=infer.np.float32), word_timestamps=False)
     assert seen_kw["temperature"] == 0.0
     assert seen_kw["repetition_penalty"] == 1.05
+    assert seen_kw["beam_size"] == 5
+    assert seen_kw["patience"] == 1.0
+    assert seen_kw["no_repeat_ngram_size"] == 5

@@ -50,7 +50,7 @@ from pipeline.validator import validate_structured_document
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 GENERATED_DIR = Path(__file__).resolve().parent / "generated_docs"
-ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4"}
+ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4", ".dss"}
 ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
@@ -352,6 +352,11 @@ async def transcribe_endpoint(
     eff_doctor = doctor_id.strip() or "DC-22248"
     client.check_doctor_allowed(eff_doctor)
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
+    if suffix == ".ds2":
+        raise HTTPException(
+            status_code=400,
+            detail="Proprietary .ds2 (Olympus DSS Pro) is not supported by standard ffmpeg. Please export to .wav, .m4a, or .dss via Olympus ODMS or Express Scribe first.",
+        )
     if suffix not in ALLOWED_EXTS:
         raise HTTPException(
             status_code=400,

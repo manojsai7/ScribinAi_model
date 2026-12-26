@@ -437,3 +437,17 @@ def test_assign_balanced_patient_splits_pins_test_groups():
     assert not (test_pids & set(out.loc[out["split"] == "validation", "patient_group"]))
 
 
+def test_dss_supported_and_ds2_rejected_clearly():
+    assert ".dss" in web_app.ALLOWED_EXTS
+    assert ".ds2" not in web_app.ALLOWED_EXTS
+
+    client = TestClient(web_app.app)
+    r_ds2 = client.post(
+        "/api/transcribe",
+        files={"file": ("visit.ds2", b"fake-ds2", "application/octet-stream")},
+        data={"doctor_id": "GENERAL"},
+    )
+    assert r_ds2.status_code == 400
+    assert "ODMS" in r_ds2.json()["detail"] or "ds2" in r_ds2.json()["detail"].lower()
+
+

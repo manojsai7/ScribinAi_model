@@ -11,7 +11,7 @@ import os
 import pandas as pd
 
 DEFAULT_PREFIX = "Applebaum_nov_2026"
-AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg")
+AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg", ".dss")
 
 
 def load_speaker_map(path):

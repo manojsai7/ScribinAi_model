@@ -73,7 +73,7 @@ DUP_COMMA_RE = re.compile(r",\s*,+")
 LEADING_PUNCT_RE = re.compile(r"^[\s,.;:]+")
 TRAILING_COMMA_RE = re.compile(r",\s*$")
 UNIN_SENTINEL = "__UNIN__"
-AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg")
+AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg", ".dss")
 
 _ONES = ["ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE",
          "TEN", "ELEVEN", "TWELVE", "THIRTEEN", "FOURTEEN", "FIFTEEN", "SIXTEEN",

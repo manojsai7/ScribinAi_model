@@ -42,7 +42,7 @@ from silero_vad import get_speech_timestamps, load_silero_vad
 import split_dataset as sd
 from postprocess import clean_ws
 
-AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg")
+AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg", ".dss")
 TARGET_SR = 16000
 MIN_RMS_DBFS = -50.0
 MIN_SPEECH_RATIO = 0.20

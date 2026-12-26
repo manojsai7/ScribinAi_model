@@ -133,7 +133,7 @@ def _build_clinical_hotwords(lexicon_path: Path | str = DEFAULT_LEXICON_PATH, ma
 
 
 def decode_audio_16k(audio_path: str | Path) -> np.ndarray:
-    """Decode .wav, .m4a, .mp3, .webm, .ogg, .flac into 16 kHz mono float32 numpy array."""
+    """Decode .wav, .m4a, .mp3, .webm, .ogg, .flac, .dss into 16 kHz mono float32 numpy array."""
     path = Path(audio_path)
     if not path.is_file():
         raise FileNotFoundError(f"Audio file not found: {path}")

@@ -30,7 +30,7 @@ APPLEBAUM_DIR = "Applebaum"
 NOV_DIR = "nov_2026"
 DEFAULT_PREFIX = "Applebaum_nov_2026"
 
-AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg")
+AUDIO_EXTS = (".m4a", ".wav", ".mp3", ".flac", ".ogg", ".dss")
 TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{6}Z)")
 
 

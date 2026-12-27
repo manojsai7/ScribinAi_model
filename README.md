@@ -6,20 +6,18 @@ HIPAA-conscious, S3-backed clinical speech-to-text (Whisper `large-v3-turbo` DoR
 
 ---
 
-## Architecture & S3 Layout (`s3://scribinai-dataset-us/`, `us-east-1`)
+## Architecture & S3 Layout (`s3://<bucket>/`)
 
 ```text
 ScribinAi_model/
-├── dataset/                              -> s3://scribinai-dataset-us/dataset/
-│   ├── DC-22089/clean_v4/                # 3,238 clips (train 2,561 / val 317 / test 360) — stratified patient-disjoint
-│   ├── DC-22248/clean_v4/                #   590 clips (train   436 / val  69 / test  85) — stratified patient-disjoint
-│   └── DC-22380/clean_v4/                # 1,726 clips (train 1,276 / val 239 / test 211) — stratified patient-disjoint
-├── models/                               -> s3://scribinai-dataset-us/models/
+├── dataset/                              -> s3://<bucket>/dataset/
+│   └── <DOCTOR_ID>/<batch>/              # Stratified patient-ID-disjoint 80/10/10 AudioFolder (train/validation/test)
+├── models/                               -> s3://<bucket>/models/
 │   ├── ct2/
-│   │   ├── GENERAL/                      # Multi-doctor CT2 (G1: int8_float16, beam=5)
-│   │   └── DC-22089_v4_dora/             # Dedicated DC-22089 CT2 (S1: int8_float16, beam=3, t=[0,0.2,0.4], rep=1.0)
-│   └── adapters/                         # Lightweight DoRA master weights (GENERAL, DC-22089_v4_dora, DC-22248, DC-22380)
-├── templates/                            -> s3://scribinai-dataset-us/templates/ (.docx master templates)
+│   │   ├── GENERAL/                      # Multi-doctor CT2 runtime (int8_float16, beam=5)
+│   │   └── <DOCTOR_ID>_v4_dora/          # Dedicated per-doctor CT2 runtime (per-model decode_overrides)
+│   └── adapters/                         # Lightweight DoRA master weights
+├── templates/                            -> s3://<bucket>/templates/ (.docx master templates)
 ├── outputs/                              # QC reports, evaluations, benchmarks, triage, pipeline scorecards, logs
 ├── AGENTS.md                             # Standing pipeline rules (always use run_training_pipeline.py)
 ├── run_training_pipeline.py              # Single 8-step end-to-end orchestrator (prep → triage → eval → train → CT2 → bench)
@@ -38,15 +36,15 @@ ScribinAi_model/
 
 ---
 
-## Live Production Models & Verified Benchmarks (`NVIDIA A10G`, `us-east-1`)
+## Representative Benchmarks (`NVIDIA A10G`, `us-east-1`)
 
-| Model (`models/ct2/`) | Test Split | Decode Overrides (`scribinai_meta.json`) | WER Raw *(s25)* | CER | Med Acc *(s25)* | Num Acc | Neg Acc | Allergy Flips | Speed |
+| Model Profile | Held-Out Split | Decode Overrides (`scribinai_meta.json`) | WER Raw *(s25)* | CER | Med Acc *(s25)* | Num Acc | Neg Acc | Allergy Flips | Speed |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
-| **`DC-22089_v4_dora`** | `clean_v4/test` (360) | `int8_float16`, `beam=3`, `t=[0,0.2,0.4]`, `rep=1.0`, `p=1.0`, `ng=5` | **`23.77%` *(`23.69%`)*** | `17.67%` | **`76.07%` *(`80.34%`)*** | `83.73%` | `87.76%` | **`0`** | `1.64 s/min` (`36.6×` RT) |
-| **`GENERAL`** *(Jessica)* | `DC-22380/clean_v2/test` (174) | `int8_float16`, `beam=5` *(defaults: `t=0.0, rep=1.05`)* | **`9.52%`** | `7.85%` | **`83.74%` *(`85.37%`)*** | `87.43%` | `76.87%` | **`0`** | `1.35 s/min` (`44.4×` RT) |
-| **`GENERAL`** *(Applebaum)* | `DC-22248/clean_v2/test` (55) | `int8_float16`, `beam=5` *(defaults: `t=0.0, rep=1.05`)* | **`12.43%`** | `8.87%` | `59.41%` | `65.79%` | **`80.00%`** | **`0`** | `1.11 s/min` (`54.0×` RT) |
+| **Dedicated DoRA** *(complex voice)* | `clean_v4/test` (360) | `int8_float16`, `beam=3`, `t=[0,0.2,0.4]`, `rep=1.0`, `p=1.0`, `ng=5` | **`23.77%` *(`23.69%`)*** | `17.67%` | **`76.07%` *(`80.34%`)*** | `83.73%` | `87.76%` | **`0`** | `1.64 s/min` (`36.6×` RT) |
+| **`GENERAL`** *(Doctor A, clear)* | held-out test (174) | `int8_float16`, `beam=5` *(defaults: `t=0.0, rep=1.05`)* | **`9.52%`** | `7.85%` | **`83.74%` *(`85.37%`)*** | `87.43%` | `76.87%` | **`0`** | `1.35 s/min` (`44.4×` RT) |
+| **`GENERAL`** *(Doctor B, moderate)* | held-out test (55) | `int8_float16`, `beam=5` *(defaults: `t=0.0, rep=1.05`)* | **`12.43%`** | `8.87%` | `59.41%` | `65.79%` | **`80.00%`** | **`0`** | `1.11 s/min` (`54.0×` RT) |
 
-- **Zero-leak `DC-22089` check** (`34` truly-unseen clips never in `v2`/`v3`/`v4` train): `DC-22089_v4_dora` (`int8_float16`, `b3`) scored **`15.99%` WER / `13.00%` CER / `95.0%` Num / `0` allergy flips** (beating `GENERAL` `30.61%`, `clean_v2` `35.37%`, and `v3_dora` `17.01%`).
+- **Zero-leak cross-model check** (`34` truly-unseen clips): dedicated DoRA (`int8_float16`, `b3`) scored **`15.99%` WER / `13.00%` CER / `95.0%` Num / `0` allergy flips**.
 - **Clinical LLM Workstation:**
   - **Smart Review (JSON patch correction, full PHI-redacted transcript):** `us.anthropic.claude-sonnet-5-5` (`min_confidence=0.70` suggest / `0.85` auto-conservative).
   - **Template Formatting:** `us.anthropic.claude-haiku-5-5` (authoritative audio-filename metadata override preserved through `PhiVault`).
@@ -70,10 +68,10 @@ Always run data preparation, training, export, and benchmarking through `run_tra
 
 ```bash
 # Audit & preview exact commands (no GPU usage)
-python3 run_training_pipeline.py --doctor DC-22089 --batch clean_v4 --plan-only
+python3 run_training_pipeline.py --doctor <DOCTOR_ID> --batch <batch> --plan-only
 
 # Full end-to-end run from raw audio/text sources
-python3 run_training_pipeline.py --doctor DC-22089 --batch clean_v5 --run-name DC-22089_v5_dora \
+python3 run_training_pipeline.py --doctor <DOCTOR_ID> --batch <batch> --run-name <run_name> \
   --sources /path/to/raw_audio_and_docs --device cuda
 ```
 

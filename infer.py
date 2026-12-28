@@ -837,6 +837,11 @@ class TranscriberEngine:
                 from faster_whisper import BatchedInferencePipeline
                 ov = loaded.decode_overrides or {}
                 use_wt = bool(loaded.supports_word_timestamps) if word_timestamps is None else bool(word_timestamps and loaded.supports_word_timestamps)
+                raw_temp = ov.get("temperature", 0.0)
+                if isinstance(raw_temp, (tuple, list)):
+                    batch_temp = float(raw_temp[0]) if raw_temp else 0.0
+                else:
+                    batch_temp = float(raw_temp)
                 b_kw: Dict[str, Any] = {
                     "batch_size": int(self.ct2_batch_size),
                     "language": "en",
@@ -844,7 +849,7 @@ class TranscriberEngine:
                     "beam_size": eff_beam,
                     "no_repeat_ngram_size": int(ov.get("no_repeat_ngram_size", 5)),
                     "repetition_penalty": float(ov.get("repetition_penalty", 1.05)),
-                    "temperature": float(ov.get("temperature", 0.0)),
+                    "temperature": batch_temp,
                     "word_timestamps": use_wt,
                     "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
                 }

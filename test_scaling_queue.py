@@ -136,9 +136,8 @@ def test_wfq_and_fast_burst_anti_starvation():
         fast_burst_ratio=4,
         fake_worker=False,
     )
-    q.start()
     try:
-        # Doctor A queues 3 long jobs; Doctor B queues 1 long job
+        # Enqueue all jobs before starting the worker so dispatch order is deterministic across OS schedulers
         for i in range(3):
             q.submit(
                 tenant_slug="t1", client_id="c1", doctor_id="DR_A",
@@ -157,6 +156,7 @@ def test_wfq_and_fast_burst_anti_starvation():
                 lane="fast", filename=f"f{i}.m4a", audio_path=None,
                 size_bytes=100, duration_sec=60.0, lane_reason="duration_probe", params={},
             )
+        q.start()
         gate.set()
         deadline = time.time() + 5.0
         while len(order) < 9 and time.time() < deadline:

@@ -1429,36 +1429,32 @@ def proofread_transcript(
             )
             tpl_tag = "transcript_proofread_full"
 
-        vault.audit_logger.log_event(
-            "BEDROCK_REQUEST",
-            sid,
-            meta={
-                "model_id": eff_model_id,
-                "region": region_name,
-                "template_id": tpl_tag,
-                "mode": mode,
-                "token_count": len(redacted_text.split()),
-            },
-        )
-        invoke_kw: Dict[str, Any] = {
-            "region_name": region_name,
-            "profile_name": profile_name,
-            "max_tokens": max_toks,
-            "endpoint_url": endpoint_url,
-        }
-        if req_fields is not None:
-            invoke_kw["additional_model_request_fields"] = req_fields
-        try:
-            raw_out, usage = _invoke_bedrock(
-                eff_model_id,
-                sys_prompt,
-                user_prompt,
-                _build_repair_tool_config(),
-                **invoke_kw,
+        fake_llm = os.environ.get("SCRIBIN_FAKE_LLM", "").strip().lower() in ("1", "true", "yes")
+        if fake_llm:
+            raw_out = {"corrections": []}
+            usage = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0, "fake_llm": True}
+            eff_model_id = "fake_llm"
+        else:
+            vault.audit_logger.log_event(
+                "BEDROCK_REQUEST",
+                sid,
+                meta={
+                    "model_id": eff_model_id,
+                    "region": region_name,
+                    "template_id": tpl_tag,
+                    "mode": mode,
+                    "token_count": len(redacted_text.split()),
+                },
             )
-        except TypeError as exc:
-            if "additional_model_request_fields" in invoke_kw and "additional_model_request_fields" in str(exc):
-                invoke_kw.pop("additional_model_request_fields", None)
+            invoke_kw: Dict[str, Any] = {
+                "region_name": region_name,
+                "profile_name": profile_name,
+                "max_tokens": max_toks,
+                "endpoint_url": endpoint_url,
+            }
+            if req_fields is not None:
+                invoke_kw["additional_model_request_fields"] = req_fields
+            try:
                 raw_out, usage = _invoke_bedrock(
                     eff_model_id,
                     sys_prompt,
@@ -1466,8 +1462,18 @@ def proofread_transcript(
                     _build_repair_tool_config(),
                     **invoke_kw,
                 )
-            else:
-                raise
+            except TypeError as exc:
+                if "additional_model_request_fields" in invoke_kw and "additional_model_request_fields" in str(exc):
+                    invoke_kw.pop("additional_model_request_fields", None)
+                    raw_out, usage = _invoke_bedrock(
+                        eff_model_id,
+                        sys_prompt,
+                        user_prompt,
+                        _build_repair_tool_config(),
+                        **invoke_kw,
+                    )
+                else:
+                    raise
 
         proposals = raw_out.get("corrections") if isinstance(raw_out, dict) else []
         if not isinstance(proposals, list):

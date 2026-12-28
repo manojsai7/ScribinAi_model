@@ -202,6 +202,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
     assert "hotwords" not in seen_kwargs[-1]
 
     # 2. ct2_base MUST call get_ct2_suppress_tokens and retain both suppress_tokens and hotwords
+    monkeypatch.setenv("SCRIBIN_FALLBACK_TO_GENERAL", "false")
     loaded_base = engine._load_backend("MISSING_DOCTOR", allow_base_fallback=True)
     assert len(suppress_calls) == 1
     assert loaded_base.backend == "ct2_base"
@@ -318,7 +319,8 @@ def test_ordered_dict_lru_cache_cpu_vs_high_vram_cuda(tmp_path, monkeypatch):
     cached_docs = [Path(k[1]).name for k in cpu_engine._cache.keys()]
     assert cached_docs == ["DC-22089_clean_v2"]
 
-    # 2. High-VRAM CUDA (>= 12 GiB): capacity 3 without evicting GENERAL when switching to DC-22089_clean_v2
+    # 2. High-VRAM CUDA (>= 12 GiB): test LRU capacity 3 without evicting GENERAL when switching to DC-22089_clean_v2
+    monkeypatch.setenv("SCRIBIN_MAX_CACHED_MODELS", "3")
     loaded_sources.clear()
     empty_cache_calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)

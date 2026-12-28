@@ -22,6 +22,7 @@ import gc
 import inspect
 import json
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -271,6 +272,14 @@ def discover_doctors(models_root: str | Path = "models") -> List[Dict[str, Any]]
     return [by_doc[k] for k in sorted(by_doc)]
 
 
+def _general_model_id() -> str:
+    return os.environ.get("SCRIBIN_GENERAL_MODEL_ID", "GENERAL").strip() or "GENERAL"
+
+
+def _fallback_to_general_enabled() -> bool:
+    return os.environ.get("SCRIBIN_FALLBACK_TO_GENERAL", "true").strip().lower() in ("1", "true", "yes")
+
+
 def resolve_model_source(
     doctor_id: str,
     models_root: str | Path = "models",
@@ -279,17 +288,23 @@ def resolve_model_source(
 ) -> Tuple[str, str]:
     """Return (backend_type, path_or_model_id) for doctor_id after verifying model weights exist."""
     root = Path(models_root)
-    ct2_dir = root / "ct2" / doctor_id
-    if _has_valid_weights("ct2", ct2_dir):
-        return "ct2", str(ct2_dir)
+    did = (doctor_id or "").strip()
+    candidates = [did] if did else []
+    gen_id = _general_model_id()
+    if did == "GENERAL" and gen_id != "GENERAL":
+        candidates = [gen_id, "GENERAL"]
 
-    merged_dir = root / "merged" / doctor_id
-    if _has_valid_weights("merged", merged_dir):
-        return "hf_merged", str(merged_dir)
+    for cand in candidates:
+        for kind, btype in (("ct2", "ct2"), ("merged", "hf_merged"), ("adapters", "hf_adapter")):
+            cand_dir = root / kind / cand
+            if _has_valid_weights(kind, cand_dir):
+                return btype, str(cand_dir)
 
-    adapter_dir = root / "adapters" / doctor_id
-    if _has_valid_weights("adapters", adapter_dir):
-        return "hf_adapter", str(adapter_dir)
+    if _fallback_to_general_enabled() and gen_id not in candidates:
+        for kind, btype in (("ct2", "ct2"), ("merged", "hf_merged"), ("adapters", "hf_adapter")):
+            gen_dir = root / kind / gen_id
+            if _has_valid_weights(kind, gen_dir):
+                return btype, str(gen_dir)
 
     if allow_base_fallback:
         return "ct2_base", "large-v3-turbo"
@@ -316,6 +331,8 @@ class _LoadedBackend:
     transcribe_params: Set[str] = field(default_factory=set)
     decode_overrides: Dict[str, Any] = field(default_factory=dict)
     enc_local: Any = field(default_factory=threading.local)
+    decode_lock: threading.Lock = field(default_factory=threading.Lock)
+    doctor_id: str = ""
 
 
 def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
@@ -424,138 +441,200 @@ def _trim_overlap_words(
     return trimmed_by_ts if trimmed_by_ts else words[min(len(trimmed_tokens), len(words)):]
 
 
+def _parse_pinned_doctors() -> Set[str]:
+    """Return upper-cased doctor IDs that should stay pinned in VRAM LRU cache."""
+    raw = os.environ.get("SCRIBIN_PINNED_DOCTORS", "GENERAL")
+    return {tok.strip().upper() for tok in raw.split(",") if tok.strip()}
+
+
+def _resolve_max_cached_models(has_cuda: bool, total_memory_bytes: int = 0) -> int:
+    """Resolve LRU model cache size from env (1..16) or available GPU VRAM."""
+    raw = os.environ.get("SCRIBIN_MAX_CACHED_MODELS", "").strip()
+    if raw:
+        try:
+            return max(1, min(16, int(raw)))
+        except ValueError:
+            logger.warning("Invalid SCRIBIN_MAX_CACHED_MODELS=%r; falling back to VRAM default.", raw)
+    if has_cuda:
+        if total_memory_bytes >= 20 * (1024 ** 3):
+            return 6
+        if total_memory_bytes >= 12 * (1024 ** 3):
+            return 3
+    return 1
+
+
+def _get_ct2_batch_size() -> int:
+    """Opt-in CT2 BatchedInferencePipeline batch size (0 = unchanged serial path)."""
+    raw = os.environ.get("SCRIBIN_CT2_BATCH_SIZE", "0").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return val if val >= 2 else 0
+
+
 class TranscriberEngine:
-    """Lazy-loading, VRAM-aware LRU inference engine caching active model(s) + Silero VAD."""
+    """Lazy-loading, thread-safe, VRAM-aware LRU inference engine caching active model(s) + Silero VAD."""
 
     def __init__(self, models_root: str | Path = "models", base_model_id: str = DEFAULT_BASE_MODEL):
         self.models_root = Path(models_root)
         self.base_model_id = base_model_id
         self._cache: OrderedDict[Tuple[str, str, bool], _LoadedBackend] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._vad_lock = threading.Lock()
         self._vad_model: Any = None
+        self.pinned_doctors: Set[str] = _parse_pinned_doctors()
+        self.ct2_batch_size: int = _get_ct2_batch_size()
+
+    def _is_pinned_entry(self, entry: _LoadedBackend) -> bool:
+        if not self.pinned_doctors:
+            return False
+        doc_up = (entry.doctor_id or "").strip().upper()
+        if doc_up and doc_up in self.pinned_doctors:
+            return True
+        src_name = Path(entry.source).name.strip().upper() if entry.source else ""
+        return bool(src_name and src_name in self.pinned_doctors)
+
+    def _evict_lru_locked(self, max_cached: int) -> bool:
+        """Evict LRU entries until len(self._cache) < max_cached, skipping pinned models first."""
+        evicted_any = False
+        while len(self._cache) >= max_cached:
+            evict_key = None
+            for k, entry in self._cache.items():
+                if not self._is_pinned_entry(entry):
+                    evict_key = k
+                    break
+            if evict_key is None:
+                # Only pinned entries remain and cache is still at hard cap.
+                evict_key = next(iter(self._cache))
+            evicted = self._cache.pop(evict_key)
+            del evicted
+            evicted_any = True
+        return evicted_any
 
     def _get_vad(self):
-        if self._vad_model is None:
-            from silero_vad import load_silero_vad
-            self._vad_model = load_silero_vad()
-        return self._vad_model
+        with self._vad_lock:
+            if self._vad_model is None:
+                from silero_vad import load_silero_vad
+                self._vad_model = load_silero_vad()
+            return self._vad_model
 
     def _load_backend(self, doctor_id: str, allow_base_fallback: bool) -> _LoadedBackend:
         backend, source = resolve_model_source(
             doctor_id, self.models_root, allow_base_fallback=allow_base_fallback, base_model_id=self.base_model_id
         )
         key = (backend, source, bool(allow_base_fallback))
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
 
-        import torch
+            import torch
 
-        has_cuda = bool(torch.cuda.is_available())
-        device = "cuda" if has_cuda else "cpu"
-        max_cached = 1
-        if has_cuda:
-            try:
-                if torch.cuda.get_device_properties(0).total_memory >= 12 * (1024 ** 3):
-                    max_cached = 3
-            except Exception:
-                max_cached = 1
-
-        evicted_any = False
-        while len(self._cache) >= max_cached:
-            _, evicted = self._cache.popitem(last=False)
-            del evicted
-            evicted_any = True
-        if evicted_any:
-            gc.collect()
+            has_cuda = bool(torch.cuda.is_available())
+            device = "cuda" if has_cuda else "cpu"
+            total_mem = 0
             if has_cuda:
                 try:
-                    torch.cuda.empty_cache()
-                except Exception as exc:
-                    logger.debug("torch.cuda.empty_cache() skipped: %s", exc)
+                    total_mem = int(torch.cuda.get_device_properties(0).total_memory)
+                except Exception:
+                    total_mem = 0
+            max_cached = _resolve_max_cached_models(has_cuda, total_mem)
 
-        date_style, name_case = _read_clinic_style(source)
-        decode_overrides = _read_decode_overrides(source)
-
-        if backend in ("ct2", "ct2_base"):
-            from faster_whisper import WhisperModel
-            src_dir = Path(source)
-            if backend == "ct2" and src_dir.is_dir() and not (src_dir / "preprocessor_config.json").is_file():
-                p_cfg = src_dir / "processor_config.json"
-                if p_cfg.is_file():
+            evicted_any = self._evict_lru_locked(max_cached)
+            if evicted_any:
+                gc.collect()
+                if has_cuda:
                     try:
-                        fe = json.loads(p_cfg.read_text(encoding="utf-8")).get("feature_extractor")
-                        if isinstance(fe, dict):
-                            (src_dir / "preprocessor_config.json").write_text(json.dumps(fe, indent=2), encoding="utf-8")
-                    except OSError as exc:
-                        logger.warning("Read-only CT2 dir %s; skipping preprocessor_config.json patch: %s", src_dir, exc)
+                        torch.cuda.empty_cache()
                     except Exception as exc:
-                        logger.warning("Could not patch preprocessor_config.json in %s: %s", src_dir, exc)
-            if backend == "ct2" and src_dir.is_dir():
+                        logger.debug("torch.cuda.empty_cache() skipped: %s", exc)
+
+            date_style, name_case = _read_clinic_style(source)
+            decode_overrides = _read_decode_overrides(source)
+
+            if backend in ("ct2", "ct2_base"):
+                from faster_whisper import WhisperModel
+                src_dir = Path(source)
+                if backend == "ct2" and src_dir.is_dir() and not (src_dir / "preprocessor_config.json").is_file():
+                    p_cfg = src_dir / "processor_config.json"
+                    if p_cfg.is_file():
+                        try:
+                            fe = json.loads(p_cfg.read_text(encoding="utf-8")).get("feature_extractor")
+                            if isinstance(fe, dict):
+                                (src_dir / "preprocessor_config.json").write_text(json.dumps(fe, indent=2), encoding="utf-8")
+                        except OSError as exc:
+                            logger.warning("Read-only CT2 dir %s; skipping preprocessor_config.json patch: %s", src_dir, exc)
+                        except Exception as exc:
+                            logger.warning("Could not patch preprocessor_config.json in %s: %s", src_dir, exc)
+                if backend == "ct2" and src_dir.is_dir():
+                    try:
+                        ensure_ct2_alignment_heads(src_dir, self.models_root / "merged" / doctor_id)
+                    except OSError as exc:
+                        logger.warning("Could not update alignment_heads in %s: %s", src_dir, exc)
+                    supports_wt = ct2_has_alignment_heads(src_dir)
+                else:
+                    supports_wt = True
+                compute_type = decode_overrides.get("compute_type", "float16") if has_cuda else "int8"
+                fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
+                suppress = [] if backend == "ct2" else get_ct2_suppress_tokens(source)
                 try:
-                    ensure_ct2_alignment_heads(src_dir, self.models_root / "merged" / doctor_id)
-                except OSError as exc:
-                    logger.warning("Could not update alignment_heads in %s: %s", src_dir, exc)
-                supports_wt = ct2_has_alignment_heads(src_dir)
+                    sig_params = set(inspect.signature(fw_model.transcribe).parameters.keys())
+                except Exception:
+                    sig_params = set()
+                loaded = _LoadedBackend(
+                    backend, source, device, compute_type, fw_model, None,
+                    date_style, name_case, suppress, supports_wt, sig_params, decode_overrides,
+                    doctor_id=doctor_id,
+                )
+                if hasattr(fw_model, "encode"):
+                    _orig_encode = fw_model.encode
+                    _enc_local = loaded.enc_local
+
+                    def _capturing_encode(features, _orig=_orig_encode, _loc=_enc_local):
+                        out = _orig(features)
+                        if getattr(_loc, "active", False):
+                            _loc.count = getattr(_loc, "count", 0) + 1
+                            _loc.last = out
+                        return out
+
+                    fw_model.encode = _capturing_encode
             else:
-                supports_wt = True
-            compute_type = decode_overrides.get("compute_type", "float16") if has_cuda else "int8"
-            fw_model = WhisperModel(source, device=device, compute_type=compute_type, cpu_threads=4)
-            suppress = [] if backend == "ct2" else get_ct2_suppress_tokens(source)
-            try:
-                sig_params = set(inspect.signature(fw_model.transcribe).parameters.keys())
-            except Exception:
-                sig_params = set()
-            loaded = _LoadedBackend(
-                backend, source, device, compute_type, fw_model, None,
-                date_style, name_case, suppress, supports_wt, sig_params, decode_overrides,
-            )
-            if hasattr(fw_model, "encode"):
-                _orig_encode = fw_model.encode
-                _enc_local = loaded.enc_local
+                from transformers import WhisperForConditionalGeneration, WhisperProcessor
+                dtype = torch.bfloat16 if (has_cuda and torch.cuda.is_bf16_supported()) else (
+                    torch.float16 if has_cuda else torch.float32
+                )
+                compute_type = str(dtype).replace("torch.", "")
+                if backend == "hf_merged":
+                    processor = WhisperProcessor.from_pretrained(source, language="en", task="transcribe")
+                    hf_model = WhisperForConditionalGeneration.from_pretrained(source, torch_dtype=dtype)
+                else:
+                    from peft import PeftModel
+                    base_id = self.base_model_id
+                    cfg_path = Path(source) / "adapter_config.json"
+                    if cfg_path.is_file():
+                        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        base_id = cfg.get("base_model_name_or_path", base_id)
+                    processor = WhisperProcessor.from_pretrained(base_id, language="en", task="transcribe")
+                    base = WhisperForConditionalGeneration.from_pretrained(base_id, torch_dtype=dtype)
+                    hf_model = PeftModel.from_pretrained(base, source).merge_and_unload()
 
-                def _capturing_encode(features, _orig=_orig_encode, _loc=_enc_local):
-                    out = _orig(features)
-                    if getattr(_loc, "active", False):
-                        _loc.count = getattr(_loc, "count", 0) + 1
-                        _loc.last = out
-                    return out
+                en_suppress = build_us_english_suppress_tokens(processor.tokenizer)
+                hf_model.config.forced_decoder_ids = None
+                hf_model.generation_config.forced_decoder_ids = None
+                hf_model.generation_config.language = "en"
+                hf_model.generation_config.task = "transcribe"
+                hf_model.generation_config.suppress_tokens = en_suppress
+                hf_model.generation_config.no_repeat_ngram_size = 5
+                hf_model.to(device).eval()
+                loaded = _LoadedBackend(
+                    backend, source, device, compute_type, hf_model, processor,
+                    date_style, name_case, en_suppress, False,
+                    doctor_id=doctor_id,
+                )
 
-                fw_model.encode = _capturing_encode
-        else:
-            from transformers import WhisperForConditionalGeneration, WhisperProcessor
-            dtype = torch.bfloat16 if (has_cuda and torch.cuda.is_bf16_supported()) else (
-                torch.float16 if has_cuda else torch.float32
-            )
-            compute_type = str(dtype).replace("torch.", "")
-            if backend == "hf_merged":
-                processor = WhisperProcessor.from_pretrained(source, language="en", task="transcribe")
-                hf_model = WhisperForConditionalGeneration.from_pretrained(source, torch_dtype=dtype)
-            else:
-                from peft import PeftModel
-                base_id = self.base_model_id
-                cfg_path = Path(source) / "adapter_config.json"
-                if cfg_path.is_file():
-                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                    base_id = cfg.get("base_model_name_or_path", base_id)
-                processor = WhisperProcessor.from_pretrained(base_id, language="en", task="transcribe")
-                base = WhisperForConditionalGeneration.from_pretrained(base_id, torch_dtype=dtype)
-                hf_model = PeftModel.from_pretrained(base, source).merge_and_unload()
-
-            en_suppress = build_us_english_suppress_tokens(processor.tokenizer)
-            hf_model.config.forced_decoder_ids = None
-            hf_model.generation_config.forced_decoder_ids = None
-            hf_model.generation_config.language = "en"
-            hf_model.generation_config.task = "transcribe"
-            hf_model.generation_config.suppress_tokens = en_suppress
-            hf_model.generation_config.no_repeat_ngram_size = 5
-            hf_model.to(device).eval()
-            loaded = _LoadedBackend(
-                backend, source, device, compute_type, hf_model, processor,
-                date_style, name_case, en_suppress, False,
-            )
-
-        self._cache[key] = loaded
-        return loaded
+            self._cache[key] = loaded
+            return loaded
 
     def _transcribe_chunk_with_words(
         self,
@@ -730,104 +809,167 @@ class TranscriberEngine:
         t0 = time.time()
         audio = decode_audio_16k(audio_path)
         audio_dur = round(len(audio) / SR, 2)
-        vad_model = None if audio_dur <= MAX_DIRECT_SEC else self._get_vad()
-        chunks = vad_chunk_audio(audio, vad_model=vad_model)
+        if audio_dur <= MAX_DIRECT_SEC:
+            chunks = vad_chunk_audio(audio, vad_model=None)
+        else:
+            vad_model = self._get_vad()
+            with self._vad_lock:
+                chunks = vad_chunk_audio(audio, vad_model=vad_model)
 
         loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
+        resolved_model_id = (
+            Path(loaded.source).name if loaded.backend in ("ct2", "hf_merged", "hf_adapter") else loaded.source
+        )
+        req_id = (doctor_id or "").strip()
+        gen_id = _general_model_id()
+        used_general_fallback = (
+            loaded.backend in ("ct2", "hf_merged", "hf_adapter")
+            and bool(req_id)
+            and req_id != resolved_model_id
+            and resolved_model_id.upper() in {gen_id.upper(), "GENERAL"}
+        )
         eff_beam = max(1, int(beam_size if beam_size is not None else (loaded.decode_overrides or {}).get("beam_size", DEFAULT_BEAM_SIZE)))
         raw_segments = []
         n_best_segments: List[Dict[str, Any]] = []
-        for idx, (s_sec, e_sec) in enumerate(chunks):
-            clip = audio[int(s_sec * SR) : int(e_sec * SR)]
-            if len(clip) == 0:
-                continue
-            rms = float(np.sqrt(np.mean(clip ** 2)))
-            if len(clip) < int(0.1 * SR) and rms < 1e-4:
-                continue
-            enc_local = getattr(loaded, "enc_local", None)
-            capture_enc = (
-                enc_local is not None
-                and eff_beam >= 2
-                and loaded.backend in ("ct2", "ct2_base")
-                and len(clip) <= 30 * SR
-            )
-            if capture_enc:
-                enc_local.active = True
-                enc_local.count = 0
-                enc_local.last = None
+        batched_done = False
+        if self.ct2_batch_size >= 2 and loaded.backend in ("ct2", "ct2_base"):
             try:
-                raw_seg, words = self._transcribe_chunk_with_words(
-                    loaded,
-                    clip,
-                    offset_sec=s_sec,
-                    beam_size=eff_beam,
-                    word_timestamps=word_timestamps,
+                from faster_whisper import BatchedInferencePipeline
+                ov = loaded.decode_overrides or {}
+                use_wt = bool(loaded.supports_word_timestamps) if word_timestamps is None else bool(word_timestamps and loaded.supports_word_timestamps)
+                b_kw: Dict[str, Any] = {
+                    "batch_size": int(self.ct2_batch_size),
+                    "language": "en",
+                    "task": "transcribe",
+                    "beam_size": eff_beam,
+                    "no_repeat_ngram_size": int(ov.get("no_repeat_ngram_size", 5)),
+                    "repetition_penalty": float(ov.get("repetition_penalty", 1.05)),
+                    "temperature": float(ov.get("temperature", 0.0)),
+                    "word_timestamps": use_wt,
+                    "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
+                }
+                with loaded.decode_lock:
+                    bp = BatchedInferencePipeline(model=loaded.model)
+                    b_segs, _ = bp.transcribe(audio, **b_kw)
+                    for idx, s in enumerate(list(b_segs)):
+                        txt = clean_ws(s.text)
+                        if not txt:
+                            continue
+                        words = [
+                            WordToken(
+                                word=str(getattr(w, "word", "")).strip(),
+                                start=float(getattr(w, "start", 0.0)),
+                                end=float(getattr(w, "end", 0.0)),
+                                prob=float(getattr(w, "probability", 1.0)),
+                            )
+                            for w in (getattr(s, "words", None) or ())
+                            if str(getattr(w, "word", "")).strip()
+                        ]
+                        raw_segments.append({
+                            "index": idx,
+                            "start_sec": round(float(s.start), 2),
+                            "end_sec": round(float(s.end), 2),
+                            "raw": txt,
+                            "words": words,
+                        })
+                batched_done = True
+            except Exception as exc:
+                logger.warning("CT2 BatchedInferencePipeline failed (batch_size=%d); falling back to serial decode: %s", self.ct2_batch_size, exc)
+                raw_segments = []
+
+        if not batched_done:
+            for idx, (s_sec, e_sec) in enumerate(chunks):
+                clip = audio[int(s_sec * SR) : int(e_sec * SR)]
+                if len(clip) == 0:
+                    continue
+                rms = float(np.sqrt(np.mean(clip ** 2)))
+                if len(clip) < int(0.1 * SR) and rms < 1e-4:
+                    continue
+                enc_local = getattr(loaded, "enc_local", None)
+                capture_enc = (
+                    enc_local is not None
+                    and eff_beam >= 2
+                    and loaded.backend in ("ct2", "ct2_base")
+                    and len(clip) <= 30 * SR
                 )
-                cached_enc = (
-                    enc_local.last
-                    if (capture_enc and getattr(enc_local, "count", 0) == 1)
-                    else None
-                )
-            finally:
-                if capture_enc:
-                    enc_local.active = False
-                    enc_local.last = None
-            # Only compute N-best acoustic alternatives on low-confidence chunks (0 ms overhead on clean chunks)
-            avg_conf = (sum(w.prob for w in words) / len(words)) if words else None
-            nbest_alts: List[Dict[str, Any]] = []
-            try:
-                if avg_conf is not None and avg_conf < 0.72 and eff_beam >= 2 and loaded.backend in ("ct2", "ct2_base"):
-                    raw_seg_low = raw_seg.strip().lower()
-                    nbest_alts = [
-                        a for a in self._extract_ct2_nbest(
+                nbest_alts: List[Dict[str, Any]] = []
+                with loaded.decode_lock:
+                    if capture_enc:
+                        enc_local.active = True
+                        enc_local.count = 0
+                        enc_local.last = None
+                    try:
+                        raw_seg, words = self._transcribe_chunk_with_words(
                             loaded,
                             clip,
+                            offset_sec=s_sec,
                             beam_size=eff_beam,
-                            num_hypotheses=3,
-                            encoder_output=cached_enc,
+                            word_timestamps=word_timestamps,
                         )
-                        if a["text"].strip().lower() != raw_seg_low
-                    ]
-            finally:
-                cached_enc = None
-            # Deduplicate boundary overlap if overlapping time window matches trailing tokens of previous segment
-            if raw_segments and s_sec < raw_segments[-1]["end_sec"] and raw_seg.strip():
-                prev_toks = raw_segments[-1]["raw"].split()
-                cur_toks = raw_seg.split()
-                max_k = min(len(prev_toks), len(cur_toks), 12)
-                best_k = 0
-                for k in range(max_k, 1, -1):
-                    p_tail = [re.sub(r"[^\w']", "", w.lower()) for w in prev_toks[-k:]]
-                    c_head = [re.sub(r"[^\w']", "", w.lower()) for w in cur_toks[:k]]
-                    if p_tail == c_head or SequenceMatcher(None, p_tail, c_head).ratio() >= 0.88:
-                        best_k = k
-                        break
-                if best_k > 0:
-                    prev_end = float(raw_segments[-1]["end_sec"])
-                    trimmed_toks = cur_toks[:best_k]
-                    rem_toks = cur_toks[best_k:]
-                    raw_seg = " ".join(rem_toks).strip()
-                    if words:
-                        words = _trim_overlap_words(words, trimmed_toks, rem_toks, prev_end)
-            if not raw_seg:
-                continue
-            seg_rec: Dict[str, Any] = {
-                "index": idx,
-                "start_sec": round(s_sec, 2),
-                "end_sec": round(e_sec, 2),
-                "raw": raw_seg,
-                "words": words,
-            }
-            if nbest_alts:
-                seg_rec["n_best"] = nbest_alts
-                n_best_segments.append({
-                    "segment_index": idx,
+                        cached_enc = (
+                            enc_local.last
+                            if (capture_enc and getattr(enc_local, "count", 0) == 1)
+                            else None
+                        )
+                    finally:
+                        if capture_enc:
+                            enc_local.active = False
+                            enc_local.last = None
+                    # Only compute N-best acoustic alternatives on low-confidence chunks (0 ms overhead on clean chunks)
+                    avg_conf = (sum(w.prob for w in words) / len(words)) if words else None
+                    try:
+                        if avg_conf is not None and avg_conf < 0.72 and eff_beam >= 2 and loaded.backend in ("ct2", "ct2_base"):
+                            raw_seg_low = raw_seg.strip().lower()
+                            nbest_alts = [
+                                a for a in self._extract_ct2_nbest(
+                                    loaded,
+                                    clip,
+                                    beam_size=eff_beam,
+                                    num_hypotheses=3,
+                                    encoder_output=cached_enc,
+                                )
+                                if a["text"].strip().lower() != raw_seg_low
+                            ]
+                    finally:
+                        cached_enc = None
+                # Deduplicate boundary overlap if overlapping time window matches trailing tokens of previous segment
+                if raw_segments and s_sec < raw_segments[-1]["end_sec"] and raw_seg.strip():
+                    prev_toks = raw_segments[-1]["raw"].split()
+                    cur_toks = raw_seg.split()
+                    max_k = min(len(prev_toks), len(cur_toks), 12)
+                    best_k = 0
+                    for k in range(max_k, 1, -1):
+                        p_tail = [re.sub(r"[^\w']", "", w.lower()) for w in prev_toks[-k:]]
+                        c_head = [re.sub(r"[^\w']", "", w.lower()) for w in cur_toks[:k]]
+                        if p_tail == c_head or SequenceMatcher(None, p_tail, c_head).ratio() >= 0.88:
+                            best_k = k
+                            break
+                    if best_k > 0:
+                        prev_end = float(raw_segments[-1]["end_sec"])
+                        trimmed_toks = cur_toks[:best_k]
+                        rem_toks = cur_toks[best_k:]
+                        raw_seg = " ".join(rem_toks).strip()
+                        if words:
+                            words = _trim_overlap_words(words, trimmed_toks, rem_toks, prev_end)
+                if not raw_seg:
+                    continue
+                seg_rec: Dict[str, Any] = {
+                    "index": idx,
                     "start_sec": round(s_sec, 2),
                     "end_sec": round(e_sec, 2),
-                    "avg_word_conf": round(avg_conf, 3) if avg_conf is not None else None,
-                    "alternatives": nbest_alts,
-                })
-            raw_segments.append(seg_rec)
+                    "raw": raw_seg,
+                    "words": words,
+                }
+                if nbest_alts:
+                    seg_rec["n_best"] = nbest_alts
+                    n_best_segments.append({
+                        "segment_index": idx,
+                        "start_sec": round(s_sec, 2),
+                        "end_sec": round(e_sec, 2),
+                        "avg_word_conf": round(avg_conf, 3) if avg_conf is not None else None,
+                        "alternatives": nbest_alts,
+                    })
+                raw_segments.append(seg_rec)
 
         low_conf_spans = [
             {
@@ -882,6 +1024,8 @@ class TranscriberEngine:
 
         return {
             "doctor_id": doctor_id,
+            "resolved_model_id": resolved_model_id,
+            "used_general_fallback": used_general_fallback,
             "backend": loaded.backend,
             "model_source": loaded.source,
             "device": loaded.device,

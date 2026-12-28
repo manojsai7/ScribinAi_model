@@ -466,7 +466,88 @@
     form.append("allow_base_fallback", "true");
 
     try {
-      const res = await fetch("/api/transcribe", { method: "POST", body: form });
+      const submitRes = await fetch("/v1/jobs", { method: "POST", body: form });
+      const submitData = await submitRes.json();
+      if (!submitRes.ok) throw new Error(submitData.detail || "Job submission failed");
+
+      const jobId = submitData.job_id;
+      const laneLabel = submitData.lane ? `${submitData.lane} lane` : "queue";
+      const updateStatusLabel = (st) => {
+        if (!st) return;
+        if (st.status === "queued") {
+          const pos = st.queue_position ? `#${st.queue_position} in ` : "";
+          runLabel.textContent = `Queued (${pos}${laneLabel})...`;
+        } else if (st.status === "transcribing") {
+          runLabel.textContent = "Transcribing...";
+        } else if (st.status === "structuring") {
+          runLabel.textContent = "Formatting template...";
+        }
+      };
+      updateStatusLabel(submitData);
+
+      const waitForTerminal = () =>
+        new Promise((resolve, reject) => {
+          let settled = false;
+          let pollTimer = null;
+          let es = null;
+
+          const finish = (err, val) => {
+            if (settled) return;
+            settled = true;
+            if (pollTimer) clearInterval(pollTimer);
+            if (es) es.close();
+            if (err) reject(err);
+            else resolve(val);
+          };
+
+          const startPolling = () => {
+            if (pollTimer || settled) return;
+            pollTimer = setInterval(async () => {
+              try {
+                const stRes = await fetch(submitData.status_url || `/v1/jobs/${jobId}`);
+                const stData = await stRes.json();
+                if (!stRes.ok) {
+                  finish(new Error(stData.detail || "Failed to fetch job status"));
+                  return;
+                }
+                updateStatusLabel(stData);
+                if (stData.status === "done") finish(null, stData);
+                else if (stData.status === "failed") finish(new Error(stData.error || "Transcription failed"));
+                else if (stData.status === "cancelled") finish(new Error("Transcription job was cancelled"));
+              } catch (pollErr) {
+                finish(pollErr);
+              }
+            }, 1500);
+          };
+
+          if (typeof EventSource === "function" && submitData.events_url) {
+            try {
+              es = new EventSource(submitData.events_url);
+              es.addEventListener("status", (evt) => {
+                try {
+                  const stData = JSON.parse(evt.data);
+                  updateStatusLabel(stData);
+                  if (stData.status === "done") finish(null, stData);
+                  else if (stData.status === "failed") finish(new Error(stData.error || "Transcription failed"));
+                  else if (stData.status === "cancelled") finish(new Error("Transcription job was cancelled"));
+                } catch (_) {
+                  // Ignore malformed keepalive/event frame
+                }
+              });
+              es.onerror = () => {
+                if (es) { es.close(); es = null; }
+                startPolling();
+              };
+            } catch (_) {
+              startPolling();
+            }
+          } else {
+            startPolling();
+          }
+        });
+
+      await waitForTerminal();
+      const res = await fetch(submitData.result_url || `/v1/jobs/${jobId}/result`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Transcription failed");
 

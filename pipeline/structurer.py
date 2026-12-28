@@ -1580,6 +1580,14 @@ def structure_clinical_transcript(
                 })
                 use_bedrock = False
 
+        fake_llm = os.environ.get("SCRIBIN_FAKE_LLM", "").strip().lower() in ("1", "true", "yes")
+        if fake_llm and use_bedrock and bedrock_model_id != "offline_fallback":
+            raw_structured = _fallback_structure(spec, redacted_text, redacted_prior, apply_template_defaults)
+            model_used = "fake_llm"
+            usage = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0, "retries": 0, "fake_llm": True}
+            auto_repair = False
+            use_bedrock = False
+
         if use_bedrock and bedrock_model_id and bedrock_model_id != "offline_fallback":
             sys_p, usr_p = _build_prompts(
                 spec,

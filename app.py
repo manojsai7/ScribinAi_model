@@ -35,6 +35,7 @@ from pipeline.api_auth import (
 )
 from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.job_queue import InMemoryJobQueue, JobRecord, QueueFullError
+from pipeline.usage_meter import create_default_usage_meter, record_completed_job
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.normalize import parse_audio_filename_metadata
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
@@ -443,10 +444,27 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
     return out
 
 
+usage_meter = create_default_usage_meter()
+
+
+def _on_job_done_meter(job: JobRecord, result: Dict[str, Any]) -> None:
+    record_completed_job(
+        usage_meter,
+        job_id=job.job_id,
+        tenant_slug=job.tenant_slug,
+        doctor_id=job.doctor_id,
+        status="done",
+        header_duration_sec=job.duration_sec,
+        result=result,
+        stage_b_used=bool(job.stage_b_params),
+    )
+
+
 job_queue = InMemoryJobQueue(
     stage_a_runner=_run_stage_a_job,
     stage_b_runner=_run_stage_b_job,
     error_sanitizer=phi_vault.sanitize_error,
+    on_job_done=_on_job_done_meter,
 )
 
 

@@ -72,6 +72,8 @@ class SQLiteUsageMeter:
     def _init_db(self) -> None:
         with self._lock:
             with self._connect() as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA busy_timeout=5000;")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS usage_events (

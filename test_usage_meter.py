@@ -54,6 +54,9 @@ def test_idempotent_insert_and_only_bills_done(tmp_path: Path):
     assert summary["stage_b_jobs"] == 1
     assert summary["bedrock_tokens_in"] == 2500
     assert summary["bedrock_tokens_out"] == 600
+    with sqlite3.connect(str(tmp_path / "usage.sqlite3")) as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(mode).lower() == "wal"
 
 
 def test_non_fatal_write_failure_does_not_raise():

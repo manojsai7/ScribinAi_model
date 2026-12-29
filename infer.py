@@ -273,7 +273,7 @@ def discover_doctors(models_root: str | Path = "models") -> List[Dict[str, Any]]
 
 
 def _general_model_id() -> str:
-    return os.environ.get("SCRIBIN_GENERAL_MODEL_ID", "GENERAL").strip() or "GENERAL"
+    return os.environ.get("SCRIBIN_GENERAL_MODEL_ID", "GENERAL_v2").strip() or "GENERAL_v2"
 
 
 def _fallback_to_general_enabled() -> bool:
@@ -332,6 +332,7 @@ class _LoadedBackend:
     decode_overrides: Dict[str, Any] = field(default_factory=dict)
     enc_local: Any = field(default_factory=threading.local)
     decode_lock: threading.Lock = field(default_factory=threading.Lock)
+    batched_pipeline: Any = None
     doctor_id: str = ""
 
 
@@ -367,7 +368,9 @@ def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
             out["beam_size"] = int(bv)
     if "compute_type" in raw:
         cv = raw["compute_type"]
-        if isinstance(cv, str) and cv in ("float16", "int8_float16", "int8", "bfloat16", "float32"):
+        if isinstance(cv, str) and cv in (
+            "float16", "int8_float16", "int8", "bfloat16", "int8_bfloat16", "float32", "int8_float32"
+        ):
             out["compute_type"] = cv
     if "patience" in raw:
         pv = raw["patience"]
@@ -377,6 +380,10 @@ def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
         nv = raw["no_repeat_ngram_size"]
         if isinstance(nv, int) and not isinstance(nv, bool) and 0 <= nv <= 10:
             out["no_repeat_ngram_size"] = int(nv)
+    if "without_timestamps" in raw and isinstance(raw["without_timestamps"], bool):
+        out["without_timestamps"] = raw["without_timestamps"]
+    if "word_timestamps" in raw and isinstance(raw["word_timestamps"], bool):
+        out["word_timestamps"] = raw["word_timestamps"]
     return out
 
 
@@ -443,7 +450,7 @@ def _trim_overlap_words(
 
 def _parse_pinned_doctors() -> Set[str]:
     """Return upper-cased doctor IDs that should stay pinned in VRAM LRU cache."""
-    raw = os.environ.get("SCRIBIN_PINNED_DOCTORS", "GENERAL")
+    raw = os.environ.get("SCRIBIN_PINNED_DOCTORS", "GENERAL_v2")
     return {tok.strip().upper() for tok in raw.split(",") if tok.strip()}
 
 
@@ -464,12 +471,12 @@ def _resolve_max_cached_models(has_cuda: bool, total_memory_bytes: int = 0) -> i
 
 
 def _get_ct2_batch_size() -> int:
-    """Opt-in CT2 BatchedInferencePipeline batch size (0 = unchanged serial path)."""
-    raw = os.environ.get("SCRIBIN_CT2_BATCH_SIZE", "0").strip()
+    """CT2 BatchedInferencePipeline batch size for long audio (>30s); set 0 to force serial."""
+    raw = os.environ.get("SCRIBIN_CT2_BATCH_SIZE", "8").strip()
     try:
         val = int(raw)
     except ValueError:
-        return 0
+        return 8
     return val if val >= 2 else 0
 
 
@@ -647,7 +654,12 @@ class TranscriberEngine:
         ov = loaded.decode_overrides or {}
         eff_beam = max(1, int(beam_size if beam_size is not None else ov.get("beam_size", DEFAULT_BEAM_SIZE)))
         if loaded.backend in ("ct2", "ct2_base"):
-            use_wt = bool(loaded.supports_word_timestamps) if word_timestamps is None else bool(word_timestamps and loaded.supports_word_timestamps)
+            without_ts = bool(ov.get("without_timestamps", False))
+            if word_timestamps is None:
+                default_wt = bool(ov.get("word_timestamps", loaded.supports_word_timestamps))
+                use_wt = False if without_ts else bool(default_wt and loaded.supports_word_timestamps)
+            else:
+                use_wt = False if without_ts else bool(word_timestamps and loaded.supports_word_timestamps)
             kw: Dict[str, Any] = {
                 "language": "en",
                 "task": "transcribe",
@@ -658,6 +670,8 @@ class TranscriberEngine:
                 "condition_on_previous_text": False,
                 "word_timestamps": use_wt,
             }
+            if "without_timestamps" in loaded.transcribe_params and "without_timestamps" in ov:
+                kw["without_timestamps"] = without_ts
             if "temperature" in loaded.transcribe_params:
                 kw["temperature"] = ov.get("temperature", 0.0)
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
@@ -771,6 +785,7 @@ class TranscriberEngine:
             if any(pid is None for pid in prompt_ids):
                 return []
 
+            ov = loaded.decode_overrides or {}
             res = fw.model.generate(
                 enc_out,
                 [prompt_ids],
@@ -778,8 +793,8 @@ class TranscriberEngine:
                 num_hypotheses=int(num_hypotheses),
                 return_scores=True,
                 max_length=256,
-                no_repeat_ngram_size=5,
-                repetition_penalty=1.05,
+                no_repeat_ngram_size=int(ov.get("no_repeat_ngram_size", 5)),
+                repetition_penalty=float(ov.get("repetition_penalty", 1.05)),
             )
             alts: List[Dict[str, Any]] = []
             seen: Set[str] = set()
@@ -832,11 +847,16 @@ class TranscriberEngine:
         raw_segments = []
         n_best_segments: List[Dict[str, Any]] = []
         batched_done = False
-        if self.ct2_batch_size >= 2 and loaded.backend in ("ct2", "ct2_base"):
+        if self.ct2_batch_size >= 2 and audio_dur > MAX_DIRECT_SEC and loaded.backend in ("ct2", "ct2_base"):
             try:
                 from faster_whisper import BatchedInferencePipeline
                 ov = loaded.decode_overrides or {}
-                use_wt = bool(loaded.supports_word_timestamps) if word_timestamps is None else bool(word_timestamps and loaded.supports_word_timestamps)
+                without_ts = bool(ov.get("without_timestamps", False))
+                if word_timestamps is None:
+                    default_wt = bool(ov.get("word_timestamps", loaded.supports_word_timestamps))
+                    use_wt = False if without_ts else bool(default_wt and loaded.supports_word_timestamps)
+                else:
+                    use_wt = False if without_ts else bool(word_timestamps and loaded.supports_word_timestamps)
                 raw_temp = ov.get("temperature", 0.0)
                 if isinstance(raw_temp, (tuple, list)):
                     batch_temp = float(raw_temp[0]) if raw_temp else 0.0
@@ -854,7 +874,17 @@ class TranscriberEngine:
                     "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
                 }
                 with loaded.decode_lock:
-                    bp = BatchedInferencePipeline(model=loaded.model)
+                    if loaded.batched_pipeline is None:
+                        loaded.batched_pipeline = BatchedInferencePipeline(model=loaded.model)
+                    bp = loaded.batched_pipeline
+                    try:
+                        bp_params = set(inspect.signature(bp.transcribe).parameters.keys())
+                    except Exception:
+                        bp_params = set()
+                    if "without_timestamps" in bp_params and "without_timestamps" in ov:
+                        b_kw["without_timestamps"] = without_ts
+                    if "no_speech_threshold" in bp_params:
+                        b_kw["no_speech_threshold"] = 0.75
                     b_segs, _ = bp.transcribe(audio, **b_kw)
                     for idx, s in enumerate(list(b_segs)):
                         txt = clean_ws(s.text)

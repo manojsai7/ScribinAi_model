@@ -289,13 +289,12 @@ def test_proofread_and_repair_terms_buttons_backend_suggest_only(monkeypatch):
         seen_calls.append({"model_id": model_id, "kw": kw})
         return (
             {
-                "repairs": [
+                "corrections": [
                     {
-                        "sentence_index": 0,
                         "original": "brachialis",
-                        "proposed_term": "brachioradialis",
-                        "disposition": "propose_change",
-                        "rationale": "Listed with deep tendon reflexes.",
+                        "corrected": "brachioradialis",
+                        "category": "medical_term",
+                        "reason": "Listed with deep tendon reflexes.",
                         "confidence": 0.92,
                     }
                 ]
@@ -312,8 +311,19 @@ def test_proofread_and_repair_terms_buttons_backend_suggest_only(monkeypatch):
     )
     assert r_pr.status_code == 200
     body = r_pr.json()
-    assert body["mode"] == "suggest"
-    assert body["repaired_text"] == txt
-    assert body["applied_repairs"] == []
+    assert body["mode"] == "apply_patches"
+    assert "brachioradialis" in body["repaired_text"]
+    assert len(body["applied_repairs"]) == 1
     assert seen_calls[0]["model_id"] == "us.anthropic.claude-haiku-5-5"
+
+    # Explicit mode="suggest" remains strictly non-mutating
+    r_sug = client.post(
+        "/api/proofread-transcript",
+        json={"transcript": txt, "bedrock_model_id": "us.anthropic.claude-haiku-5-5", "mode": "suggest"},
+    )
+    assert r_sug.status_code == 200
+    body_sug = r_sug.json()
+    assert body_sug["mode"] == "suggest"
+    assert body_sug["repaired_text"] == txt
+    assert body_sug["applied_repairs"] == []
 

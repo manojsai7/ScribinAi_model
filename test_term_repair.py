@@ -813,10 +813,12 @@ def test_proofread_endpoint_returns_suggestions(monkeypatch):
     )
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["mode"] == "suggest"
+    assert body["mode"] == "apply_patches"
     assert len(body["suggestions"]) == 1
     assert body["suggestions"][0]["original"] == "EMS was arrived"
     assert body["suggestions"][0]["corrected"] == "EMS arrived"
+    assert len(body["applied_repairs"]) == 1
+    assert "EMS arrived at the scene" in body["repaired_text"]
 
 
 def test_nbest_alternatives_are_phi_scrubbed_and_forwarded(tmp_path, monkeypatch):

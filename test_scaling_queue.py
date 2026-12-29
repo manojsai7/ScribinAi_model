@@ -259,7 +259,7 @@ def test_25_concurrent_jobs_fake_worker_and_health_responsive(monkeypatch: pytes
             r = client.post(
                 "/v1/jobs",
                 files={"file": (f"clip_{i}.wav", b"RIFF1234WAVE", "audio/wav")},
-                data={"doctor_id": f"DR_{i % 5}", "lane": "fast"},
+                data={"doctor_id": f"DR_{i % 5}", "lane": "fast", "run_smart_review": "false"},
             )
             return r.status_code, (time.perf_counter() - t0) * 1000.0, r.json()
 
@@ -322,7 +322,7 @@ def test_tenant_isolation_and_ds2_and_upload_cap(monkeypatch: pytest.MonkeyPatch
             "/v1/jobs",
             headers={"Authorization": f"Bearer {key_a}"},
             files={"file": ("a.ds2", b"123", "application/octet-stream")},
-            data={"doctor_id": "DR_A"},
+            data={"doctor_id": "DR_A", "run_smart_review": "false"},
         )
         assert rds2.status_code == 400
 
@@ -331,7 +331,7 @@ def test_tenant_isolation_and_ds2_and_upload_cap(monkeypatch: pytest.MonkeyPatch
             "/v1/jobs",
             headers={"Authorization": f"Bearer {key_a}"},
             files={"file": ("a.dss", b"123", "application/octet-stream")},
-            data={"doctor_id": "DR_A"},
+            data={"doctor_id": "DR_A", "run_smart_review": "false"},
         )
         assert rdss.status_code == 202
         job_id = rdss.json()["job_id"]
@@ -349,7 +349,7 @@ def test_tenant_isolation_and_ds2_and_upload_cap(monkeypatch: pytest.MonkeyPatch
             "/v1/jobs",
             headers={"Authorization": f"Bearer {key_a}"},
             files={"file": ("big.wav", big_bytes, "audio/wav")},
-            data={"doctor_id": "DR_A"},
+            data={"doctor_id": "DR_A", "run_smart_review": "false"},
         )
         assert r413.status_code == 413
 
@@ -414,7 +414,7 @@ def test_two_stage_job_fake_worker_and_fake_llm(monkeypatch: pytest.MonkeyPatch)
     assert payload is not None
     assert payload["backend"] == "fake_worker"
     assert payload["smart_review"]["model_id"] == "fake_llm"
-    assert payload["smart_review"]["mode"] == "suggest"
+    assert payload["smart_review"]["mode"] == "apply_patches"
     assert payload["document"]["doc_id"].startswith("doc_")
 
 

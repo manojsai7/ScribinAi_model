@@ -47,7 +47,6 @@
   const tabAudit = document.getElementById("tab-audit");
   const tabRaw = document.getElementById("tab-raw");
   const tabSegs = document.getElementById("tab-segments");
-  const proofreadBtn = document.getElementById("proofread-btn");
   const repairPanel = document.getElementById("repair-panel");
   const repairSummary = document.getElementById("repair-summary");
   const repairList = document.getElementById("repair-list");
@@ -416,7 +415,7 @@
       const cat = ar.category ? `[${ar.category}] ` : "";
       addRow(
         "badge-dictated",
-        "smart_review:accepted",
+        ar.auto_applied ? "smart_review:auto_applied" : "smart_review:accepted",
         `${cat}"${ar.original}" -> "${ar.replacement}"${pct}${ar.rationale ? ` | ${ar.rationale}` : ""}`,
       );
     }
@@ -464,6 +463,7 @@
     form.append("normalize_dates", "true");
     form.append("apply_lexicon", "true");
     form.append("allow_base_fallback", "true");
+    form.append("run_smart_review", "true");
 
     try {
       const submitRes = await fetch("/v1/jobs", { method: "POST", body: form });
@@ -594,11 +594,38 @@
       }
 
       acceptedReviews = [];
+      if (data.smart_review) {
+        const sr = data.smart_review;
+        if (sr.mode === "apply_patches" && sr.repaired_text) {
+          tabClean.textContent = sr.repaired_text;
+          lastResult.clean_text = sr.repaired_text;
+        }
+        const autoApplied = Array.isArray(sr.applied_repairs) ? sr.applied_repairs : [];
+        for (const ar of autoApplied) {
+          acceptedReviews.push({
+            original: ar.original,
+            replacement: ar.replacement || ar.proposed_term || ar.corrected || "",
+            confidence: ar.confidence,
+            category: ar.category || "context_patch",
+            rationale: ar.rationale || ar.reason || "",
+            auto_applied: true,
+          });
+        }
+        if (statCost) {
+          const u = sr.usage || {};
+          if (u.estimated_cost_usd != null) {
+            statCost.textContent = `Bedrock: $${Number(u.estimated_cost_usd).toFixed(5)} (${u.latency_sec || 0}s)`;
+          } else if (sr.model_id) {
+            statCost.textContent = `Engine: ${sr.model_id}`;
+          }
+        }
+        renderRepairPanel(sr, "Smart Review (Auto)");
+      } else {
+        if (repairPanel) repairPanel.classList.add("hidden");
+        if (repairList) repairList.innerHTML = "";
+        pendingRepairs = [];
+      }
       renderAuditPanel(data, null);
-      if (repairPanel) repairPanel.classList.add("hidden");
-      if (repairList) repairList.innerHTML = "";
-      pendingRepairs = [];
-      if (proofreadBtn) proofreadBtn.disabled = false;
       copyBtn.disabled = false;
       downloadBtn.disabled = false;
       genBtn.disabled = false;
@@ -724,11 +751,17 @@
   }
 
   function renderRepairPanel(data, titleLabel = "Term Review") {
-    pendingRepairs = Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : [];
+    const isAutoApplied = data.mode === "apply_patches";
+    const autoApplied = isAutoApplied && Array.isArray(data.applied_repairs) ? data.applied_repairs : [];
+    pendingRepairs = isAutoApplied
+      ? []
+      : (Array.isArray(data.suggestions) ? data.suggestions.map((s) => ({ ...s, _done: false })) : []);
     const abstained = Array.isArray(data.abstained_reviews) ? data.abstained_reviews : [];
     const rejected = Array.isArray(data.rejected_repairs) ? data.rejected_repairs : [];
     const modelLabel = data.model_id || getSelectedBedrockModel();
     const minConfPct = Math.round(((data.min_confidence != null ? data.min_confidence : 0.70)) * 100);
+    const patchCount = isAutoApplied ? autoApplied.length : pendingRepairs.length;
+    const patchWord = isAutoApplied ? "auto-applied" : "patch(es)";
 
     repairList.innerHTML = "";
     const u = data.usage || {};
@@ -738,12 +771,12 @@
       ? ` · ${u.input_tokens || 0} in / ${u.output_tokens || 0} out`
       : "";
     const costTag = (u.estimated_cost_usd != null) ? ` · $${Number(u.estimated_cost_usd).toFixed(4)}` : "";
-    repairSummary.textContent = `${titleLabel} (${modelLabel}${tempTag} · min conf ${minConfPct}%): ${pendingRepairs.length} patch(es) · ${abstained.length} abstained · ${rejected.length} blocked${latTag}${tokTag}${costTag}`;
+    repairSummary.textContent = `${titleLabel} (${modelLabel}${tempTag} · min conf ${minConfPct}%): ${patchCount} ${patchWord} · ${abstained.length} abstained · ${rejected.length} blocked${latTag}${tokTag}${costTag}`;
     if (repairHistory) {
       reviewRunHistory.unshift({
         model: modelLabel,
         temp: u.temperature !== undefined && u.temperature !== null ? String(u.temperature) : "--",
-        patches: pendingRepairs.length,
+        patches: patchCount,
         abstained: abstained.length,
         blocked: rejected.length,
         latency: u.latency_sec != null ? `${Number(u.latency_sec).toFixed(2)}s` : "--",
@@ -785,9 +818,48 @@
         repairHistory.classList.remove("hidden");
       }
     }
-    repairApplyAllBtn.classList.toggle("hidden", pendingRepairs.length < 2);
+    repairApplyAllBtn.classList.toggle("hidden", isAutoApplied || pendingRepairs.length < 2);
 
-    if (pendingRepairs.length === 0) {
+    if (isAutoApplied) {
+      if (autoApplied.length === 0) {
+        const note = document.createElement("div");
+        note.className = "repair-note";
+        note.textContent = "No high-confidence substitutions needed. Transcript left unchanged for safety.";
+        repairList.appendChild(note);
+      } else {
+        autoApplied.forEach((s) => {
+          const row = document.createElement("div");
+          row.className = "repair-item applied";
+          const diff = document.createElement("div");
+          diff.className = "repair-diff";
+          const pair = document.createElement("div");
+          pair.className = "repair-pair";
+          const oldSpan = document.createElement("span");
+          oldSpan.className = "repair-old";
+          oldSpan.textContent = s.original;
+          const arrow = document.createTextNode(" → ");
+          const newSpan = document.createElement("span");
+          newSpan.className = "repair-new";
+          newSpan.textContent = s.replacement || s.proposed_term || s.corrected || "";
+          pair.appendChild(oldSpan);
+          pair.appendChild(arrow);
+          pair.appendChild(newSpan);
+          const meta = document.createElement("div");
+          meta.className = "repair-meta";
+          const pct = s.confidence != null ? `${Math.round(s.confidence * 100)}%` : "--";
+          const catTag = s.category ? `[${s.category}] · ` : "";
+          meta.textContent = `${catTag}conf ${pct} · ${s.rationale || s.reason || "context patch"}`;
+          diff.appendChild(pair);
+          diff.appendChild(meta);
+          const badge = document.createElement("span");
+          badge.className = "pill pill-ok";
+          badge.textContent = "Auto-applied";
+          row.appendChild(diff);
+          row.appendChild(badge);
+          repairList.appendChild(row);
+        });
+      }
+    } else if (pendingRepairs.length === 0) {
       const note = document.createElement("div");
       note.className = "repair-note";
       note.textContent = "No high-confidence substitutions proposed. All flagged terms were left unchanged for safety.";
@@ -997,7 +1069,6 @@
         tabClean.classList.remove("empty-state");
         if (lastResult) lastResult.clean_text = rawText;
       }
-      if (proofreadBtn) proofreadBtn.disabled = !hasText;
       if (genBtn) genBtn.disabled = !hasText;
       if (copyBtn) copyBtn.disabled = !hasText;
     });
@@ -1011,70 +1082,6 @@
     if (metaDoi.value.trim()) patientMeta.doi = metaDoi.value.trim();
     if (metaVisitDate && metaVisitDate.value.trim()) patientMeta.visit_date = metaVisitDate.value.trim();
     return patientMeta;
-  }
-
-  function hasCleanTranscript() {
-    if (!tabClean) return false;
-    const raw = getCleanTranscriptText().trim();
-    return raw.length > 0 && !raw.startsWith("Record or upload an audio file") && !tabClean.classList.contains("empty-state");
-  }
-
-  async function runTranscriptReview(endpoint, payload, triggerBtn, busyLabel, titleLabel) {
-    if (!hasCleanTranscript()) return;
-    errBanner.classList.add("hidden");
-    const oldLabel = triggerBtn.textContent;
-    if (proofreadBtn) proofreadBtn.disabled = true;
-    triggerBtn.textContent = busyLabel;
-
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || `${titleLabel} failed`);
-      if (statCost) {
-        const u = data.usage || {};
-        if (u.estimated_cost_usd != null) {
-          statCost.textContent = `Bedrock: $${Number(u.estimated_cost_usd).toFixed(5)} (${u.latency_sec || 0}s)`;
-        } else if (data.model_id) {
-          statCost.textContent = `Engine: ${data.model_id}`;
-        }
-      }
-      renderRepairPanel(data, titleLabel);
-      activateTab("clean");
-    } catch (err) {
-      errBanner.textContent = err.message;
-      errBanner.classList.remove("hidden");
-    } finally {
-      const enabled = hasCleanTranscript();
-      if (proofreadBtn) proofreadBtn.disabled = !enabled;
-      triggerBtn.textContent = oldLabel;
-    }
-  }
-
-  if (proofreadBtn) {
-    proofreadBtn.addEventListener("click", () => {
-      const transcriptText = getCleanTranscriptText().trim();
-      runTranscriptReview(
-        "/api/proofread-transcript",
-        {
-          transcript: transcriptText,
-          low_conf_spans: lastResult?.low_conf_spans || [],
-          asr_review_flags: lastResult?.review_flags || [],
-          n_best_hypotheses: lastResult?.n_best_segments || [],
-          patient_meta: collectPatientMeta(),
-          bedrock_model_id: getSelectedBedrockModel(),
-          min_confidence: 0.70,
-          include_medical: true,
-          mode: "suggest",
-        },
-        proofreadBtn,
-        "Reviewing...",
-        "Smart Review",
-      );
-    });
   }
 
   copyBtn.addEventListener("click", async () => {
@@ -1142,7 +1149,6 @@
         metaDoi.value = "";
         if (metaVisitDate) metaVisitDate.value = "";
         if (statCost) statCost.textContent = "Bedrock: --";
-        if (proofreadBtn) proofreadBtn.disabled = true;
         copyBtn.disabled = true;
         downloadBtn.disabled = true;
         downloadDocxBtn.disabled = true;

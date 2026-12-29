@@ -193,7 +193,10 @@ def _clinician_display_name(doctor_id: str) -> str:
     base_id = m.group(1).upper() if m else did
     suffix = (m.group(2) or "").lstrip("_").strip() if m else ""
     if base_id == "GENERAL":
-        return "GENERAL — Multi-Doctor Spine & Ortho"
+        if suffix:
+            pretty = suffix.replace("_", " ").replace("dora", "DoRA").replace("lora", "LoRA")
+            return f"GENERAL ({pretty}) — Multi-Doctor Clinical (6 Doctors)"
+        return "GENERAL — Multi-Doctor Clinical (6 Doctors)"
     tag = ""
     if suffix:
         pretty = suffix.replace("_", " ").replace("dora", "DoRA").replace("lora", "LoRA")
@@ -211,8 +214,14 @@ def _doctor_variant_rank(doc: Dict[str, Any]) -> tuple:
     backends = set(doc.get("backends", []))
     backend_score = 3 if "ct2" in backends else (2 if "merged" in backends else 1)
     v_match = re.search(r"_v(\d+)(?:_|$)", did, re.I)
-    if did == "GENERAL":
+    if "backup" in did.lower():
+        version_score = (0, 0)
+    elif did == "GENERAL":
         version_score = (10, 0)
+    elif did.upper().startswith("GENERAL_") and v_match:
+        version_num = int(v_match.group(1))
+        sub = 2 if "dora" in did.lower() else 1
+        version_score = (10 + version_num, sub)
     elif v_match:
         version_num = int(v_match.group(1))
         sub = 2 if "dora" in did.lower() else 1
@@ -364,19 +373,22 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
         patient_meta = {}
 
     if sb.get("run_smart_review"):
-        out["smart_review"] = proofread_transcript(
+        sr = proofread_transcript(
             transcript,
             patient_meta=patient_meta,
             phi_vault=phi_vault,
             bedrock_model_id=sb.get("smart_review_model_id") or "us.anthropic.claude-sonnet-5-5",
             profile_name=os.environ.get("AWS_PROFILE") or None,
             min_confidence=0.70,
-            mode="suggest",
+            mode=str(sb.get("smart_review_mode") or "apply_patches"),
             include_medical=True,
             low_conf_spans=stage_a_result.get("low_conf_spans") or [],
             asr_review_flags=stage_a_result.get("review_flags") or [],
             n_best_hypotheses=stage_a_result.get("n_best_segments") or [],
         )
+        out["smart_review"] = sr
+        if sr.get("mode") == "apply_patches" and sr.get("repaired_text"):
+            transcript = str(sr["repaired_text"])
 
     template_id = str(sb.get("template_id") or "").strip()
     if template_id:
@@ -474,7 +486,7 @@ class ProofreadTranscriptRequest(BaseModel):
     min_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
     require_baa_ack: bool = False
     include_medical: bool = True
-    mode: str = "suggest"
+    mode: str = "apply_patches"
 
 
 def _get_lan_ip() -> str:
@@ -605,7 +617,7 @@ async def create_transcription_job(
     decode_mode: str = Form("accurate"),
     lane: str = Form("auto"),
     template_id: str = Form(""),
-    run_smart_review: bool = Form(False),
+    run_smart_review: bool = Form(True),
     apply_template_defaults: bool = Form(True),
     patient_meta: str = Form("{}"),
     client: ApiClient = Depends(require_api_client),
@@ -1003,7 +1015,7 @@ def proofread_transcript_endpoint(
     req: ProofreadTranscriptRequest,
     client: ApiClient = Depends(require_api_client),
 ):
-    """Opt-in suggest-only full-transcript proofreading (PHI-redacted) via AWS Bedrock."""
+    """Full-transcript proofreading (PHI-redacted) via AWS Bedrock (defaults to mode='apply_patches' with safety gates)."""
     if not req.transcript.strip():
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
     try:

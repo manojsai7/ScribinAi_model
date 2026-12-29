@@ -238,6 +238,8 @@ def _build_benchmark_decode_kw(
     }
     if kw["beam_size"] > 1:  # type: ignore[operator]
         kw["patience"] = float(ov.get("patience", 1.0))
+    if "without_timestamps" in ov:
+        kw["without_timestamps"] = bool(ov["without_timestamps"])
     if hotwords:
         kw["hotwords"] = hotwords
     return kw

@@ -618,6 +618,8 @@ def test_batched_ct2_skips_duplicate_vad_and_serial_fallback_uses_vad(monkeypatc
     fake_fw_fail = types.ModuleType("faster_whisper")
     fake_fw_fail.BatchedInferencePipeline = _FakeBatchedFail
     monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw_fail)
+    fake_loaded.batched_pipeline = None
+    fake_loaded.batched_transcribe_params = set()
     res_fb = eng.transcribe_file(audio_file, doctor_id="GENERAL", apply_postprocess=False)
     assert len(vad_calls) == 1
     assert res_fb["clean_text"] == "ok"

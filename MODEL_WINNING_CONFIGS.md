@@ -93,8 +93,9 @@ Verified on **NVIDIA A10G** (`ctranslate2 4.9.3`, `faster-whisper 1.2.1`, `4` vC
 
 - **`_read_decode_overrides()`:** Added `"int8_bfloat16"` and `"int8_float32"` to `compute_type` allowlist plus validated boolean `"without_timestamps"` and `"word_timestamps"`.
 - **`_extract_ct2_nbest()`:** Reads `no_repeat_ngram_size` and `repetition_penalty` from `loaded.decode_overrides` instead of hardcoded `5 / 1.05`.
-- **Cached `BatchedInferencePipeline`:** Enabled by default (`SCRIBIN_CT2_BATCH_SIZE=8`) **strictly for long audio (`>30s`)**; cached per `_LoadedBackend` so short clips (`<=30s`) keep single-chunk `p50` latency (`0.158s`–`0.172s`). Set `SCRIBIN_CT2_BATCH_SIZE=0` to force serial.
-- **Model routing defaults:** `SCRIBIN_GENERAL_MODEL_ID` and `SCRIBIN_PINNED_DOCTORS` default to `"GENERAL_v2"`.
+- **Cached `BatchedInferencePipeline`:** Enabled by default (`SCRIBIN_CT2_BATCH_SIZE=8`) **strictly for long audio (`>30s`)**; cached per `_LoadedBackend` (along with `batched_transcribe_params`) and skips duplicate VAD (serial fallback runs VAD). Short clips (`<=30s`) keep single-chunk `p50` latency (`0.158s`–`0.172s`). Set `SCRIBIN_CT2_BATCH_SIZE=0` to force serial.
+- **Confidence & N-best with `without_timestamps: true`:** When `words=[]`, `infer.py` falls back to segment `avg_logprob < -0.55` (`scope: "segment"`) to populate `low_conf_spans` and trigger `_extract_ct2_nbest`.
+- **Model routing & Stage B safety:** `SCRIBIN_GENERAL_MODEL_ID` and `SCRIBIN_PINNED_DOCTORS` default to `"GENERAL_v2"` (`SCRIBIN_FALLBACK_TO_GENERAL="false"`). Auto Smart Review (`run_smart_review=True`, `mode="apply_patches"`) forwards `patient_meta`, flags `blocked_residual_phi`, and preserves Stage A transcripts (`smart_review_error`) on Bedrock failures.
 - **Parity sync:** `benchmark_dc22089_asr.py` passes `without_timestamps` from `decode_overrides`.
 
 ---
@@ -121,6 +122,6 @@ Verified on **NVIDIA A10G** (`ctranslate2 4.9.3`, `faster-whisper 1.2.1`, `4` vC
 | `repetition_penalty` (`1.02, 1.05`) | Worse WER (`+0.2` to `+0.3 pts`) | `1.0` optimal on both |
 | `no_repeat_ngram_size=4` | Worse on both (`11.27%` / `24.13%`) | Blocks valid 4-word clinical phrases |
 | `no_repeat_ngram_size=0` (combo) | `GENERAL_v2`: `11.60%`; `DC-22089`: `25.02%` | Loop risk & worse WER than `nr=6` |
-| `patience=1.5` on `GENERAL_v2` | `10.29%` vs `10.34%`, `58.1×` vs `62.3×` RT | `patience=1.0` faster with nearly identical WER |
-| `soup2_45_55` / `soup3_45_50_55` | Test `12.13%` / `12.20%` (vs `11.99%`) | Did not beat `ep=5.5` on unseen `test/` |
-| `soup4_40_45_50_55` (under `int8_float16`) | Val `13.79%` (vs `13.85%`), Test `11.91%` (vs `11.99%`) | *Candidate saved in `/tmp` — not promoted over `ep=5.5` until re-checked under `int8_bfloat16 + wt=on + nr=6`* |
+| `patience=1.5` on `GENERAL_v2` | Test `10.34%` vs `10.34%` (`58.0×` vs `62.2×` RT); Val `9.93%` vs `9.99%` (`58.7×` vs `62.4×` RT) | `patience=1.0` matches unseen `test/` WER and is `+7%` faster |
+| `soup2_45_55` / `soup3_45_50_55` | Test `12.13%` / `12.20%` (vs `11.99%`, `int8_float16`) | Did not beat `ep=5.5` on unseen `test/` |
+| `soup4_40_45_50_55` (`int8_bfloat16 + wt=on + nr=6`, `p=1.0`) | Test: `10.10%` vs `10.34%` (`-0.24`), CER `7.15%` vs `7.33%`, Med `79.03%` vs `78.49%`, Num `85.95%` vs `84.66%`, Date `80.95%` vs `85.71%` (`-4.76`), Neg `93.25%` vs `93.65%`, same `1` flip, `62.2×` RT. Val: `9.99%` vs `9.99%`, Body `7.22%` vs `6.46%` (`+0.76`), Num `87.43%` vs `88.57%` (`-1.14`), Date `85.29%` vs `88.24%` (`-2.95`), `0` flips | Not a strict Pareto win across splits (`Date`, `val` `Body`, `Num`, `Neg` regressed); kept live `ep=5.5` with `patience=1.0` |

@@ -14,40 +14,48 @@ ScribinAi_model/
 │   └── <DOCTOR_ID>/<batch>/              # Stratified patient-ID-disjoint 80/10/10 AudioFolder (train/validation/test)
 ├── models/                               -> s3://<bucket>/models/
 │   ├── ct2/
-│   │   ├── GENERAL/                      # Multi-doctor CT2 runtime (int8_float16, beam=5)
-│   │   └── <DOCTOR_ID>_v4_dora/          # Dedicated per-doctor CT2 runtime (per-model decode_overrides)
+│   │   ├── GENERAL_v2/                   # Default multi-doctor CT2 runtime (int8_bfloat16, beam=3, ng=6, no_ts)
+│   │   └── <DOCTOR_ID>_v4_dora/          # Dedicated per-doctor CT2 runtime (int8_float16, beam=3, ng=6, no_ts)
 │   └── adapters/                         # Lightweight DoRA master weights
 ├── templates/                            -> s3://<bucket>/templates/ (.docx master templates)
 ├── outputs/                              # QC reports, evaluations, benchmarks, triage, pipeline scorecards, logs
-├── AGENTS.md                             # Standing pipeline rules (always use run_training_pipeline.py)
-├── run_training_pipeline.py              # Single 8-step end-to-end orchestrator (prep → triage → eval → train → CT2 → bench)
+├── AGENTS.md                             # Standing pipeline & safety rules (always use run_training_pipeline.py)
+├── MODEL_WINNING_CONFIGS.md              # Verified Pareto-winning decode_overrides & rejected levers per model
+├── run_training_pipeline.py              # Single end-to-end orchestrator (prep → triage → eval → train → CT2 → bench)
 ├── rebuild_clean_dataset.py              # Sentence-level chunking, header strip, MD5 dedup, SNR/WER filter, 4-stratum split
 ├── triage_worst_wer.py                   # Read-only worst-WER clip triage & review-only qc_override_candidates.csv
 ├── baseline_eval.py                      # Zero-shot & adapter evaluation (requires --final for test/)
 ├── train_lora.py                         # DoRA/LoRA trainer (0.5-ep eval, patience=3, wer_lexical, dual overfit guard)
 ├── benchmark_dc22089_asr.py              # Read-only CT2 benchmark (1:1 parity with infer.py decode_overrides)
-├── infer.py                              # Unified CT2 / HF inference engine + per-model scribinai_meta.json overrides
-├── app.py & static/                      # FastAPI workstation UI (ASR + Smart Review + Template Structuring)
+├── infer.py                              # Unified CT2 / HF inference engine + cached batched (>30s) + avg_logprob fallback
+├── app.py & static/                      # FastAPI workstation UI (ASR + Auto Smart Review + Template Structuring)
 ├── pipeline/                             # Stages 2–7 modules (filters, commands, normalize, lexicon, phi_vault,
-│                                         #   term_repair, structurer, docx_renderer, templates_registry, english_guard)
+│                                         #   term_repair, structurer, docx_renderer, job_queue, usage_meter, english_guard)
 ├── eval_metrics.py / compare_runs.py     # Lexical/strict WER, CER, med/num/neg/allergy/name/date/punct & speed metrics
-└── test_*.py                             # Full pytest suite (227 passed, 1 skipped)
+└── test_*.py                             # pytest suite (133 passed on EC2 core/API/queue/repair/meter suite)
 ```
 
 ---
 
 ## Representative Benchmarks (`NVIDIA A10G`, `us-east-1`)
 
-| Model Profile | Held-Out Split | Decode Overrides (`scribinai_meta.json`) | WER Raw *(s25)* | CER | Med Acc *(s25)* | Num Acc | Neg Acc | Allergy Flips | Speed |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
-| **Dedicated DoRA** *(complex voice)* | `clean_v4/test` (360) | `int8_float16`, `beam=3`, `t=[0,0.2,0.4]`, `rep=1.0`, `p=1.0`, `ng=5` | **`23.77%` *(`23.69%`)*** | `17.67%` | **`76.07%` *(`80.34%`)*** | `83.73%` | `87.76%` | **`0`** | `1.64 s/min` (`36.6×` RT) |
-| **`GENERAL`** *(Doctor A, clear)* | held-out test (174) | `int8_float16`, `beam=5` *(defaults: `t=0.0, rep=1.05`)* | **`9.52%`** | `7.85%` | **`83.74%` *(`85.37%`)*** | `87.43%` | `76.87%` | **`0`** | `1.35 s/min` (`44.4×` RT) |
-| **`GENERAL`** *(Doctor B, moderate)* | held-out test (55) | `int8_float16`, `beam=5` *(defaults: `t=0.0, rep=1.05`)* | **`12.43%`** | `8.87%` | `59.41%` | `65.79%` | **`80.00%`** | **`0`** | `1.11 s/min` (`54.0×` RT) |
+Full per-model winning configurations, long-audio (`>30s`, `batch_size=8`) metrics, and rejected levers are tracked in [MODEL_WINNING_CONFIGS.md](MODEL_WINNING_CONFIGS.md).
 
-- **Zero-leak cross-model check** (`34` truly-unseen clips): dedicated DoRA (`int8_float16`, `b3`) scored **`15.99%` WER / `13.00%` CER / `95.0%` Num / `0` allergy flips**.
+| Model Profile | Held-Out Split | Decode Overrides (`scribinai_meta.json`) | WER Lex | CER | Med Acc | Num Acc | Flips | Speed (short / long `b8`) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | ---: |
+| **`GENERAL_v2`** *(6-doctor pool)* | `clean_v4/test` (725) | `int8_bfloat16`, `beam=3`, `t=[0,0.2,0.4]`, `rep=1.0`, `p=1.0`, `ng=6`, `without_timestamps=true` | **`10.34%`** | **`7.33%`** | **`78.49%`** | `84.66%` | `1`* | `62.2×` / **`128.2×`** RT |
+| **Dedicated DoRA** *(complex voice)* | `clean_v4/test` (360) | `int8_float16`, `beam=3`, `t=[0,0.2,0.4]`, `rep=1.0`, `p=1.0`, `ng=6`, `without_timestamps=true` | **`23.08%`** | **`17.23%`** | `73.50%` | **`86.14%`** | **`0`** | `45.7×` / **`115.8×`** RT |
+
+*\*Single `GENERAL_v2` `test/` flag is one clip collapsing the header allergies phrase (`0` flips on `682`-clip `val/`).*
+
+- **Inference & Safety:**
+  - `SCRIBIN_GENERAL_MODEL_ID="GENERAL_v2"`, `SCRIBIN_PINNED_DOCTORS="GENERAL_v2"`, `SCRIBIN_FALLBACK_TO_GENERAL="false"` (no silent fallback unless opted in).
+  - Long audio (`>30s`) uses cached `BatchedInferencePipeline` (`SCRIBIN_CT2_BATCH_SIZE=8`, skipping duplicate VAD; serial fallback runs VAD).
+  - With `without_timestamps=true`, `infer.py` falls back to segment `avg_logprob < -0.55` (`scope: "segment"`) to preserve Smart Review hints and `_extract_ct2_nbest`.
 - **Clinical LLM Workstation:**
-  - **Smart Review (JSON patch correction, full PHI-redacted transcript):** `us.anthropic.claude-sonnet-5-5` (`min_confidence=0.70` suggest / `0.85` auto-conservative).
+  - **Auto Smart Review (`run_smart_review=True`, `mode="apply_patches"` by default, `"suggest"` override):** `us.anthropic.claude-sonnet-5-5` (`min_confidence=0.70`, forwards `patient_meta` into `PhiVault`, warns on `blocked_residual_phi`, and preserves Stage A transcripts via `smart_review_error` if Bedrock fails).
   - **Template Formatting:** `us.anthropic.claude-haiku-5-5` (authoritative audio-filename metadata override preserved through `PhiVault`).
+  - **Zero-PHI Billing & Lifecycle:** `pipeline/usage_meter.py` logs normalized `input_tokens`/`output_tokens` (closing all SQLite handles cleanly); `pipeline/job_queue.py` supports `"reviewing"` cancellation on `DELETE /v1/jobs/{id}`.
 
 ---
 

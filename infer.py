@@ -273,11 +273,11 @@ def discover_doctors(models_root: str | Path = "models") -> List[Dict[str, Any]]
 
 
 def _general_model_id() -> str:
-    return os.environ.get("SCRIBIN_GENERAL_MODEL_ID", "GENERAL").strip() or "GENERAL"
+    return os.environ.get("SCRIBIN_GENERAL_MODEL_ID", "GENERAL_v2").strip() or "GENERAL_v2"
 
 
 def _fallback_to_general_enabled() -> bool:
-    return os.environ.get("SCRIBIN_FALLBACK_TO_GENERAL", "true").strip().lower() in ("1", "true", "yes")
+    return os.environ.get("SCRIBIN_FALLBACK_TO_GENERAL", "false").strip().lower() in ("1", "true", "yes")
 
 
 def resolve_model_source(
@@ -292,7 +292,7 @@ def resolve_model_source(
     candidates = [did] if did else []
     gen_id = _general_model_id()
     if did == "GENERAL" and gen_id != "GENERAL":
-        candidates = [gen_id, "GENERAL"]
+        candidates = [gen_id, "GENERAL"] if _fallback_to_general_enabled() else [gen_id]
 
     for cand in candidates:
         for kind, btype in (("ct2", "ct2"), ("merged", "hf_merged"), ("adapters", "hf_adapter")):
@@ -443,7 +443,7 @@ def _trim_overlap_words(
 
 def _parse_pinned_doctors() -> Set[str]:
     """Return upper-cased doctor IDs that should stay pinned in VRAM LRU cache."""
-    raw = os.environ.get("SCRIBIN_PINNED_DOCTORS", "GENERAL")
+    raw = os.environ.get("SCRIBIN_PINNED_DOCTORS", "GENERAL_v2")
     return {tok.strip().upper() for tok in raw.split(",") if tok.strip()}
 
 

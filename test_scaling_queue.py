@@ -414,44 +414,84 @@ def test_two_stage_job_fake_worker_and_fake_llm(monkeypatch: pytest.MonkeyPatch)
     assert payload is not None
     assert payload["backend"] == "fake_worker"
     assert payload["smart_review"]["model_id"] == "fake_llm"
-    assert payload["smart_review"]["mode"] == "suggest"
+    assert payload["smart_review"]["mode"] == "apply_patches"
     assert payload["document"]["doc_id"].startswith("doc_")
 
 
+def test_two_stage_job_smart_review_suggest_override_and_invalid_mode(monkeypatch: pytest.MonkeyPatch):
+    _disable_auth(monkeypatch)
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER", "true")
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER_SEC", "0.02")
+    monkeypatch.setenv("SCRIBIN_FAKE_LLM", "true")
+
+    with TestClient(app_mod.app) as client:
+        bad = client.post(
+            "/v1/jobs",
+            files={"file": ("visit.wav", b"RIFF1234WAVE", "audio/wav")},
+            data={"doctor_id": "GENERAL_v2", "run_smart_review": "true", "smart_review_mode": "auto_magic"},
+        )
+        assert bad.status_code == 400
+
+        r = client.post(
+            "/v1/jobs",
+            files={"file": ("visit.wav", b"RIFF1234WAVE", "audio/wav")},
+            data={
+                "doctor_id": "GENERAL_v2",
+                "run_smart_review": "true",
+                "smart_review_mode": "suggest",
+            },
+        )
+        assert r.status_code == 202
+        job_id = r.json()["job_id"]
+        deadline = time.time() + 5.0
+        payload = None
+        while time.time() < deadline:
+            rr = client.get(f"/v1/jobs/{job_id}/result")
+            if rr.status_code == 200:
+                payload = rr.json()
+                break
+            time.sleep(0.05)
+
+    assert payload is not None
+    assert payload["smart_review"]["mode"] == "suggest"
+
+
 # ---------------------------------------------------------------------------
-# 4. TranscriberEngine pinning, GENERAL fallback, and versioned promotion
+# 4. TranscriberEngine pinning, GENERAL_v2 default (no fallback), and opt-in promotion
 # ---------------------------------------------------------------------------
 
 
 def test_general_fallback_and_versioned_promotion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _make_dummy_ct2_dir(tmp_path, "GENERAL")
-    _make_dummy_ct2_dir(tmp_path, "GENERAL_v2_dora")
-    _make_dummy_ct2_dir(tmp_path, "DC-22089_v3_dora")
+    _make_dummy_ct2_dir(tmp_path, "GENERAL_v2")
+    _make_dummy_ct2_dir(tmp_path, "DC-22089_v4_dora")
 
+    # Default: GENERAL_v2 with NO silent fallback
+    monkeypatch.delenv("SCRIBIN_FALLBACK_TO_GENERAL", raising=False)
+    monkeypatch.delenv("SCRIBIN_GENERAL_MODEL_ID", raising=False)
+    bt, src = infer.resolve_model_source("DC-22089_v4_dora", tmp_path)
+    assert bt == "ct2" and Path(src).name == "DC-22089_v4_dora"
+    bt, src = infer.resolve_model_source("GENERAL", tmp_path)
+    assert bt == "ct2" and Path(src).name == "GENERAL_v2"
+    with pytest.raises(FileNotFoundError):
+        infer.resolve_model_source("DC-NEW-DOC", tmp_path)
+
+    # Explicit opt-in fallback still works when requested
     monkeypatch.setenv("SCRIBIN_FALLBACK_TO_GENERAL", "true")
+    bt, src = infer.resolve_model_source("DC-NEW-DOC", tmp_path)
+    assert bt == "ct2" and Path(src).name == "GENERAL_v2"
+
+    # Rollback to old GENERAL via env var without overwriting files
     monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
-
-    # Dedicated doctor hits its own model
-    bt, src = infer.resolve_model_source("DC-22089_v3_dora", tmp_path)
-    assert bt == "ct2" and Path(src).name == "DC-22089_v3_dora"
-
-    # Unlisted doctor falls back to GENERAL
     bt, src = infer.resolve_model_source("DC-NEW-DOC", tmp_path)
     assert bt == "ct2" and Path(src).name == "GENERAL"
 
-    # Flip env var to promote GENERAL_v2_dora without overwriting GENERAL
-    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL_v2_dora")
-    bt, src = infer.resolve_model_source("DC-NEW-DOC", tmp_path)
-    assert bt == "ct2" and Path(src).name == "GENERAL_v2_dora"
-    bt, src = infer.resolve_model_source("GENERAL", tmp_path)
-    assert bt == "ct2" and Path(src).name == "GENERAL_v2_dora"
-
 
 def test_lru_cache_never_evicts_pinned_general(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("SCRIBIN_PINNED_DOCTORS", "GENERAL")
+    monkeypatch.delenv("SCRIBIN_PINNED_DOCTORS", raising=False)
     eng = infer.TranscriberEngine(models_root="models")
-    eng._cache[("ct2", "models/ct2/GENERAL", False)] = infer._LoadedBackend(
-        "ct2", "models/ct2/GENERAL", "cpu", "int8", object(), doctor_id="GENERAL"
+    eng._cache[("ct2", "models/ct2/GENERAL_v2", False)] = infer._LoadedBackend(
+        "ct2", "models/ct2/GENERAL_v2", "cpu", "int8", object(), doctor_id="GENERAL_v2"
     )
     eng._cache[("ct2", "models/ct2/DOC_A", False)] = infer._LoadedBackend(
         "ct2", "models/ct2/DOC_A", "cpu", "int8", object(), doctor_id="DOC_A"
@@ -460,7 +500,7 @@ def test_lru_cache_never_evicts_pinned_general(monkeypatch: pytest.MonkeyPatch):
         evicted = eng._evict_lru_locked(max_cached=2)
     assert evicted is True
     remaining = {v.doctor_id for v in eng._cache.values()}
-    assert "GENERAL" in remaining
+    assert "GENERAL_v2" in remaining
     assert "DOC_A" not in remaining
 
 

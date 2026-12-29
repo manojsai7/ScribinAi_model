@@ -158,6 +158,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
         lambda src: suppress_calls.append(src) or [100, 101, 102],
     )
 
+    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
     engine = infer.TranscriberEngine(models_root=tmp_path)
     clip = np.zeros(1600, dtype="float32")
 
@@ -222,6 +223,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
 
 
 def test_overlap_trimming_keeps_word_tokens_aligned_with_raw_seg(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
     engine = infer.TranscriberEngine(models_root=tmp_path)
     loaded = infer._LoadedBackend(
         backend="ct2",
@@ -311,6 +313,8 @@ def test_ordered_dict_lru_cache_cpu_vs_high_vram_cuda(tmp_path, monkeypatch):
 
     # 1. CPU: OrderedDict with capacity 1
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
+    monkeypatch.setenv("SCRIBIN_PINNED_DOCTORS", "GENERAL")
     cpu_engine = infer.TranscriberEngine(models_root=tmp_path)
     assert isinstance(cpu_engine._cache, OrderedDict)
     cpu_engine._load_backend("GENERAL", allow_base_fallback=False)

@@ -378,19 +378,23 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
         patient_meta = {}
 
     if sb.get("run_smart_review"):
-        out["smart_review"] = proofread_transcript(
+        sr_mode = str(sb.get("smart_review_mode") or "apply_patches").strip().lower()
+        sr = proofread_transcript(
             transcript,
             patient_meta=patient_meta,
             phi_vault=phi_vault,
             bedrock_model_id=sb.get("smart_review_model_id") or "us.anthropic.claude-sonnet-5-5",
             profile_name=os.environ.get("AWS_PROFILE") or None,
             min_confidence=0.70,
-            mode="suggest",
+            mode=sr_mode,
             include_medical=True,
             low_conf_spans=stage_a_result.get("low_conf_spans") or [],
             asr_review_flags=stage_a_result.get("review_flags") or [],
             n_best_hypotheses=stage_a_result.get("n_best_segments") or [],
         )
+        out["smart_review"] = sr
+        if sr.get("mode") == "apply_patches" and sr.get("repaired_text"):
+            transcript = str(sr["repaired_text"])
 
     template_id = str(sb.get("template_id") or "").strip()
     if template_id:
@@ -637,6 +641,7 @@ async def create_transcription_job(
     lane: str = Form("auto"),
     template_id: str = Form(""),
     run_smart_review: bool = Form(False),
+    smart_review_mode: str = Form("apply_patches"),
     apply_template_defaults: bool = Form(True),
     patient_meta: str = Form("{}"),
     client: ApiClient = Depends(require_api_client),
@@ -673,11 +678,16 @@ async def create_transcription_job(
         lane,
     )
 
+    sr_mode = (smart_review_mode or "apply_patches").strip().lower()
+    if sr_mode not in ("apply_patches", "suggest"):
+        raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+
     stage_b_params: Optional[Dict[str, Any]] = None
     if template_id.strip() or run_smart_review:
         stage_b_params = {
             "template_id": template_id.strip(),
             "run_smart_review": bool(run_smart_review),
+            "smart_review_mode": sr_mode,
             "apply_template_defaults": bool(apply_template_defaults),
             "patient_meta": parsed_meta,
             "smart_review_model_id": "us.anthropic.claude-sonnet-5-5",

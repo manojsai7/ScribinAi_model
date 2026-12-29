@@ -54,7 +54,8 @@ def test_idempotent_insert_and_only_bills_done(tmp_path: Path):
     assert summary["stage_b_jobs"] == 1
     assert summary["bedrock_tokens_in"] == 2500
     assert summary["bedrock_tokens_out"] == 600
-    with sqlite3.connect(str(tmp_path / "usage.sqlite3")) as conn:
+    from contextlib import closing
+    with closing(sqlite3.connect(str(tmp_path / "usage.sqlite3"))) as conn:
         mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
     assert str(mode).lower() == "wal"
 
@@ -153,3 +154,26 @@ def test_queue_emits_single_row_for_stage_a_plus_b_and_skips_failed(tmp_path: Pa
     assert summary["stage_b_jobs"] == 1
     assert summary["bedrock_tokens_in"] == 300
     assert summary["bedrock_tokens_out"] == 120
+
+
+def test_extracts_snake_case_bedrock_tokens_from_production_shape(tmp_path: Path):
+    meter = SQLiteUsageMeter(tmp_path / "snake_usage.sqlite3")
+    ok = record_completed_job(
+        meter,
+        job_id="job_snake001",
+        tenant_slug="clinic_s",
+        doctor_id="GENERAL_v2",
+        status="done",
+        header_duration_sec=30.0,
+        result={
+            "audio_duration_sec": 32.0,
+            "resolved_model_id": "GENERAL_v2",
+            "smart_review": {"usage": {"input_tokens": 1100, "output_tokens": 210}},
+            "document": {"structured": {"usage": {"input_tokens": 900, "output_tokens": 340}}},
+        },
+        stage_b_used=True,
+    )
+    assert ok is True
+    summary = meter.summarize_tenant("clinic_s")
+    assert summary["bedrock_tokens_in"] == 2000
+    assert summary["bedrock_tokens_out"] == 550

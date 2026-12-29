@@ -20,6 +20,7 @@ import logging
 import os
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,7 +72,7 @@ class SQLiteUsageMeter:
 
     def _init_db(self) -> None:
         with self._lock:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA busy_timeout=5000;")
                 conn.execute(
@@ -101,7 +102,7 @@ class SQLiteUsageMeter:
         if event.status != "done":
             return False
         with self._lock:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO usage_events (
@@ -141,7 +142,7 @@ class SQLiteUsageMeter:
             query += " AND recorded_at LIKE ?"
             params.append(f"{month_prefix}%")
         with self._lock:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 row = conn.execute(query, params).fetchone()
         total_sec = float(row["total_sec"]) if row else 0.0
         return {
@@ -175,20 +176,24 @@ def resolve_billing_duration(
 def _extract_bedrock_tokens(result: Dict[str, Any]) -> Tuple[int, int]:
     tok_in = 0
     tok_out = 0
+
+    def _add(u: Any) -> None:
+        nonlocal tok_in, tok_out
+        if not isinstance(u, dict):
+            return
+        in_val = u.get("input_tokens") if u.get("input_tokens") is not None else u.get("inputTokens")
+        out_val = u.get("output_tokens") if u.get("output_tokens") is not None else u.get("outputTokens")
+        tok_in += int(in_val or 0)
+        tok_out += int(out_val or 0)
+
     sr = result.get("smart_review")
     if isinstance(sr, dict):
-        u = sr.get("usage") or {}
-        if isinstance(u, dict):
-            tok_in += int(u.get("inputTokens") or 0)
-            tok_out += int(u.get("outputTokens") or 0)
+        _add(sr.get("usage"))
     doc = result.get("document")
     if isinstance(doc, dict):
         st = doc.get("structured") or {}
         if isinstance(st, dict):
-            u = st.get("usage") or {}
-            if isinstance(u, dict):
-                tok_in += int(u.get("inputTokens") or 0)
-                tok_out += int(u.get("outputTokens") or 0)
+            _add(st.get("usage"))
     return tok_in, tok_out
 
 

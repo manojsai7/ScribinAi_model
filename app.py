@@ -557,7 +557,7 @@ def health():
     default_doc = (
         ui_doctors[0]["doctor_id"]
         if ui_doctors
-        else (enriched_doctors[0]["doctor_id"] if enriched_doctors else "DC-22248")
+        else (enriched_doctors[0]["doctor_id"] if enriched_doctors else "GENERAL_v2")
     )
     return {
         "status": "ok",

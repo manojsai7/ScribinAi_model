@@ -652,7 +652,7 @@ class InMemoryJobQueue:
                 audio_to_remove = job.audio_path
                 job.audio_path = None
                 self._notify_locked(job)
-            elif job.status in ("transcribing", "structuring"):
+            elif job.status in ("transcribing", "reviewing", "structuring"):
                 job.status = "cancelled"
                 job.finished_at = time.time()
                 self._notify_locked(job)

@@ -158,6 +158,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
         lambda src: suppress_calls.append(src) or [100, 101, 102],
     )
 
+    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
     engine = infer.TranscriberEngine(models_root=tmp_path)
     clip = np.zeros(1600, dtype="float32")
 
@@ -222,6 +223,7 @@ def test_ct2_finetuned_vs_base_suppress_tokens_temperature_and_hotwords(tmp_path
 
 
 def test_overlap_trimming_keeps_word_tokens_aligned_with_raw_seg(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
     engine = infer.TranscriberEngine(models_root=tmp_path)
     loaded = infer._LoadedBackend(
         backend="ct2",
@@ -311,6 +313,8 @@ def test_ordered_dict_lru_cache_cpu_vs_high_vram_cuda(tmp_path, monkeypatch):
 
     # 1. CPU: OrderedDict with capacity 1
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
+    monkeypatch.setenv("SCRIBIN_PINNED_DOCTORS", "GENERAL")
     cpu_engine = infer.TranscriberEngine(models_root=tmp_path)
     assert isinstance(cpu_engine._cache, OrderedDict)
     cpu_engine._load_backend("GENERAL", allow_base_fallback=False)
@@ -501,3 +505,126 @@ def test_decode_overrides_from_scribinai_meta(tmp_path):
     assert seen_kw["beam_size"] == 5
     assert seen_kw["patience"] == 1.0
     assert seen_kw["no_repeat_ngram_size"] == 5
+
+
+def test_mixed_compute_type_coexistence_in_gpu_cache(tmp_path, monkeypatch):
+    """GENERAL_v2 (int8_bfloat16) and DC-22089_v4_dora (int8_float16) must coexist independently."""
+    for doc, overrides in (
+        (
+            "GENERAL_v2",
+            {
+                "compute_type": "int8_bfloat16",
+                "beam_size": 3,
+                "no_repeat_ngram_size": 6,
+                "patience": 1.5,
+                "temperature": [0.0, 0.2, 0.4],
+                "repetition_penalty": 1.0,
+                "without_timestamps": True,
+                "word_timestamps": False,
+            },
+        ),
+        (
+            "DC-22089_v4_dora",
+            {
+                "compute_type": "int8_float16",
+                "beam_size": 3,
+                "no_repeat_ngram_size": 5,
+                "patience": 1.0,
+                "temperature": [0.0, 0.2, 0.4],
+                "repetition_penalty": 1.0,
+            },
+        ),
+    ):
+        d = tmp_path / "ct2" / doc
+        d.mkdir(parents=True)
+        (d / "model.bin").write_bytes(b"weights")
+        (d / "scribinai_meta.json").write_text(
+            json.dumps({"doctor_id": doc, "decode_overrides": overrides}),
+            encoding="utf-8",
+        )
+
+    init_calls = []
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            init_calls.append((Path(source).name, kwargs.get("compute_type")))
+
+        def transcribe(self, audio, **kwargs):
+            return [], None
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = FakeWhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setattr(infer, "ensure_ct2_alignment_heads", lambda *a, **kw: False)
+    monkeypatch.setattr(infer, "ct2_has_alignment_heads", lambda *a, **kw: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: types.SimpleNamespace(total_memory=24 * 1024**3),
+    )
+
+    eng = infer.TranscriberEngine(models_root=tmp_path)
+    loaded_g = eng._load_backend("GENERAL_v2", allow_base_fallback=False)
+    loaded_d = eng._load_backend("DC-22089_v4_dora", allow_base_fallback=False)
+
+    assert len(eng._cache) == 2
+    assert init_calls == [("GENERAL_v2", "int8_bfloat16"), ("DC-22089_v4_dora", "int8_float16")]
+    assert loaded_g.compute_type == "int8_bfloat16"
+    assert loaded_g.decode_overrides["no_repeat_ngram_size"] == 6
+    assert loaded_g.decode_overrides["patience"] == 1.5
+    assert loaded_g.decode_overrides["without_timestamps"] is True
+    assert loaded_g.decode_overrides["word_timestamps"] is False
+    assert loaded_d.compute_type == "int8_float16"
+    assert loaded_d.decode_overrides["no_repeat_ngram_size"] == 5
+    assert loaded_d.decode_overrides["patience"] == 1.0
+
+
+def test_avg_logprob_fallback_flags_low_conf_and_triggers_nbest(tmp_path, monkeypatch):
+    """When without_timestamps=True leaves words=[], avg_logprob < -0.55 must still feed Smart Review & N-best."""
+    monkeypatch.setattr(infer, "decode_audio_16k", lambda _: np.ones(16000 * 6, dtype="float32"))
+    monkeypatch.setattr(infer, "vad_chunk_audio", lambda audio, vad_model=None: [(0.0, 3.0), (3.0, 6.0)])
+
+    call_idx = {"i": 0}
+    nbest_calls = []
+
+    class FakeFW:
+        def transcribe(self, audio, **kw):
+            i = call_idx["i"]
+            call_idx["i"] += 1
+            if i == 0:
+                return [types.SimpleNamespace(text="Patient takes Lisinopril.", words=[], avg_logprob=-0.12)], None
+            return [types.SimpleNamespace(text="Denies sever radiculopaty.", words=[], avg_logprob=-0.85)], None
+
+    eng = infer.TranscriberEngine(models_root=tmp_path)
+    loaded = infer._LoadedBackend(
+        backend="ct2",
+        source=str(tmp_path / "ct2" / "GENERAL_v2"),
+        device="cpu",
+        compute_type="int8_bfloat16",
+        model=FakeFW(),
+        supports_word_timestamps=True,
+        transcribe_params={"without_timestamps", "temperature", "patience", "repetition_penalty"},
+        decode_overrides={"without_timestamps": True, "beam_size": 3, "no_repeat_ngram_size": 6, "repetition_penalty": 1.0},
+        doctor_id="GENERAL_v2",
+    )
+    monkeypatch.setattr(eng, "_load_backend", lambda doc_id, allow_base_fallback=False: loaded)
+    monkeypatch.setattr(
+        eng,
+        "_extract_ct2_nbest",
+        lambda loaded_arg, clip_arg, **kw: (
+            nbest_calls.append(True)
+            or [{"text": "Denies severe radiculopathy.", "score": -0.4}]
+        ),
+    )
+
+    res = eng.transcribe_file(tmp_path / "clip.wav", doctor_id="GENERAL_v2", apply_postprocess=False)
+    assert len(nbest_calls) == 1
+    assert len(res["n_best_segments"]) == 1
+    assert res["n_best_segments"][0]["segment_index"] == 1
+    assert res["n_best_segments"][0]["avg_logprob"] == -0.85
+    assert res["n_best_segments"][0]["alternatives"][0]["text"] == "Denies severe radiculopathy."
+    assert len(res["low_conf_spans"]) == 1
+    assert res["low_conf_spans"][0]["scope"] == "segment"
+    assert res["low_conf_spans"][0]["segment_index"] == 1
+    assert res["low_conf_spans"][0]["word"] == "Denies sever radiculopaty."

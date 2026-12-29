@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import socket
@@ -35,6 +36,7 @@ from pipeline.api_auth import (
 )
 from pipeline.docx_renderer import render_docx_bytes, render_txt
 from pipeline.job_queue import InMemoryJobQueue, JobRecord, QueueFullError
+from pipeline.usage_meter import create_default_usage_meter, record_completed_job
 from pipeline.lexicon import DEFAULT_LEXICON_PATH, load_medical_lexicon
 from pipeline.normalize import parse_audio_filename_metadata
 from pipeline.phi_vault import PhiAuditLogger, PhiVault
@@ -53,6 +55,7 @@ from pipeline.templates_registry import (
 from pipeline.validator import validate_structured_document
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
 GENERATED_DIR = Path(__file__).resolve().parent / "generated_docs"
 ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4", ".dss"}
 ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
@@ -320,6 +323,19 @@ async def _security_headers_middleware(request: Request, call_next):
     if request.url.path.startswith(("/api/", "/v1/")):
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["Pragma"] = "no-cache"
+        if resp.status_code in (401, 403, 404, 429):
+            try:
+                phi_vault.audit_logger.log_event(
+                    "API_ACCESS_DENIED",
+                    "auth_guard",
+                    meta={
+                        "endpoint": request.url.path,
+                        "method": request.method,
+                        "status_code": resp.status_code,
+                    },
+                )
+            except Exception:
+                pass
     if os.environ.get("SCRIBIN_ENABLE_HSTS", "").strip().lower() in ("1", "true", "yes"):
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return resp
@@ -373,22 +389,28 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
         patient_meta = {}
 
     if sb.get("run_smart_review"):
-        sr = proofread_transcript(
-            transcript,
-            patient_meta=patient_meta,
-            phi_vault=phi_vault,
-            bedrock_model_id=sb.get("smart_review_model_id") or "us.anthropic.claude-sonnet-5-5",
-            profile_name=os.environ.get("AWS_PROFILE") or None,
-            min_confidence=0.70,
-            mode=str(sb.get("smart_review_mode") or "apply_patches"),
-            include_medical=True,
-            low_conf_spans=stage_a_result.get("low_conf_spans") or [],
-            asr_review_flags=stage_a_result.get("review_flags") or [],
-            n_best_hypotheses=stage_a_result.get("n_best_segments") or [],
-        )
-        out["smart_review"] = sr
-        if sr.get("mode") == "apply_patches" and sr.get("repaired_text"):
-            transcript = str(sr["repaired_text"])
+        sr_mode = str(sb.get("smart_review_mode") or "apply_patches").strip().lower()
+        try:
+            sr = proofread_transcript(
+                transcript,
+                patient_meta=patient_meta,
+                phi_vault=phi_vault,
+                bedrock_model_id=sb.get("smart_review_model_id") or "us.anthropic.claude-sonnet-5-5",
+                profile_name=os.environ.get("AWS_PROFILE") or None,
+                min_confidence=0.70,
+                mode=sr_mode,
+                include_medical=True,
+                low_conf_spans=stage_a_result.get("low_conf_spans") or [],
+                asr_review_flags=stage_a_result.get("review_flags") or [],
+                n_best_hypotheses=stage_a_result.get("n_best_segments") or [],
+            )
+            out["smart_review"] = sr
+            if sr.get("mode") == "apply_patches" and sr.get("repaired_text"):
+                transcript = str(sr["repaired_text"])
+        except Exception as exc:
+            safe_err = phi_vault.sanitize_error(exc)
+            logger.warning("Auto Smart Review failed (returning Stage A transcript cleanly): %s", safe_err)
+            out["smart_review_error"] = safe_err
 
     template_id = str(sb.get("template_id") or "").strip()
     if template_id:
@@ -442,17 +464,34 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
     return out
 
 
+usage_meter = create_default_usage_meter()
+
+
+def _on_job_done_meter(job: JobRecord, result: Dict[str, Any]) -> None:
+    record_completed_job(
+        usage_meter,
+        job_id=job.job_id,
+        tenant_slug=job.tenant_slug,
+        doctor_id=job.doctor_id,
+        status="done",
+        header_duration_sec=job.duration_sec,
+        result=result,
+        stage_b_used=bool(job.stage_b_params),
+    )
+
+
 job_queue = InMemoryJobQueue(
     stage_a_runner=_run_stage_a_job,
     stage_b_runner=_run_stage_b_job,
     error_sanitizer=phi_vault.sanitize_error,
+    on_job_done=_on_job_done_meter,
 )
 
 
 class GenerateDocumentRequest(BaseModel):
     transcript: str
     template_id: str = "connecticut_followup_tel"
-    doctor_id: str = "DC-22089"
+    doctor_id: str = "GENERAL_v2"
     patient_meta: Dict[str, str] = Field(default_factory=dict)
     explicit_prior_doc_id: Optional[str] = None
     apply_template_defaults: bool = True
@@ -539,7 +578,7 @@ def health():
 @app.post("/api/transcribe")
 async def transcribe_endpoint(
     file: UploadFile = File(...),
-    doctor_id: str = Form("DC-22248"),
+    doctor_id: str = Form("GENERAL_v2"),
     apply_postprocess: bool = Form(True),
     rewrite_commands: bool = Form(True),
     normalize_dates: bool = Form(True),
@@ -548,7 +587,7 @@ async def transcribe_endpoint(
     decode_mode: str = Form("accurate"),
     client: ApiClient = Depends(require_api_client),
 ):
-    eff_doctor = doctor_id.strip() or "DC-22248"
+    eff_doctor = doctor_id.strip() or "GENERAL_v2"
     client.check_doctor_allowed(eff_doctor)
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
     if suffix == ".ds2":
@@ -608,7 +647,7 @@ def job_queue_metrics(client: ApiClient = Depends(require_api_client)):
 @app.post("/v1/jobs", status_code=202)
 async def create_transcription_job(
     file: UploadFile = File(...),
-    doctor_id: str = Form("DC-22248"),
+    doctor_id: str = Form("GENERAL_v2"),
     apply_postprocess: bool = Form(True),
     rewrite_commands: bool = Form(True),
     normalize_dates: bool = Form(True),
@@ -618,11 +657,12 @@ async def create_transcription_job(
     lane: str = Form("auto"),
     template_id: str = Form(""),
     run_smart_review: bool = Form(True),
+    smart_review_mode: str = Form("apply_patches"),
     apply_template_defaults: bool = Form(True),
     patient_meta: str = Form("{}"),
     client: ApiClient = Depends(require_api_client),
 ):
-    eff_doctor = doctor_id.strip() or "DC-22248"
+    eff_doctor = doctor_id.strip() or "GENERAL_v2"
     client.check_doctor_allowed(eff_doctor)
     suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
     if suffix == ".ds2":
@@ -654,11 +694,16 @@ async def create_transcription_job(
         lane,
     )
 
+    sr_mode = (smart_review_mode or "apply_patches").strip().lower()
+    if sr_mode not in ("apply_patches", "suggest"):
+        raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+
     stage_b_params: Optional[Dict[str, Any]] = None
     if template_id.strip() or run_smart_review:
         stage_b_params = {
             "template_id": template_id.strip(),
             "run_smart_review": bool(run_smart_review),
+            "smart_review_mode": sr_mode,
             "apply_template_defaults": bool(apply_template_defaults),
             "patient_meta": parsed_meta,
             "smart_review_model_id": "us.anthropic.claude-sonnet-5-5",

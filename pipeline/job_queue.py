@@ -275,6 +275,7 @@ class InMemoryJobQueue:
         stage_a_runner: Optional[Callable[[JobRecord], Dict[str, Any]]] = None,
         stage_b_runner: Optional[Callable[[JobRecord, Dict[str, Any]], Dict[str, Any]]] = None,
         error_sanitizer: Optional[Callable[[BaseException], str]] = None,
+        on_job_done: Optional[Callable[[JobRecord, Dict[str, Any]], None]] = None,
         *,
         worker_threads: Optional[int] = None,
         stage_b_threads: Optional[int] = None,
@@ -286,6 +287,7 @@ class InMemoryJobQueue:
         self._stage_a_runner = stage_a_runner
         self._stage_b_runner = stage_b_runner
         self._error_sanitizer = error_sanitizer
+        self._on_job_done = on_job_done
         self._worker_threads_cfg = worker_threads
         self._stage_b_threads_cfg = stage_b_threads
         self._max_queue_depth_cfg = max_queue_depth
@@ -511,6 +513,8 @@ class InMemoryJobQueue:
                 # Immediately delete temp PHI audio as soon as Stage A finishes
                 _safe_unlink(audio_path)
 
+            done_cb: Optional[Callable[[JobRecord, Dict[str, Any]], None]] = None
+            done_snapshot: Optional[Tuple[JobRecord, Dict[str, Any]]] = None
             with self._lock:
                 self._active_stage_a = max(0, self._active_stage_a - 1)
                 cur = self._jobs.get(job_id)
@@ -523,7 +527,8 @@ class InMemoryJobQueue:
                     self._failed_count += 1
                     self._notify_locked(cur)
                 elif cur.stage_b_params and self._stage_b_runner is not None:
-                    cur.status = "structuring"
+                    has_template = bool(str(cur.stage_b_params.get("template_id") or "").strip())
+                    cur.status = "structuring" if has_template else "reviewing"
                     cur.stage_b_started_at = time.time()
                     self._stage_b_queue.append((job_id, stage_a_result or {}))
                     self._notify_locked(cur)
@@ -534,6 +539,14 @@ class InMemoryJobQueue:
                     cur.finished_at = time.time()
                     self._completed_count += 1
                     self._notify_locked(cur)
+                    if self._on_job_done is not None:
+                        done_cb = self._on_job_done
+                        done_snapshot = (cur, stage_a_result or {})
+            if done_cb is not None and done_snapshot is not None:
+                try:
+                    done_cb(done_snapshot[0], done_snapshot[1])
+                except Exception as cb_exc:
+                    logger.warning("on_job_done callback failed (non-fatal): %s", type(cb_exc).__name__)
 
     def _stage_b_loop(self) -> None:
         while True:
@@ -558,6 +571,8 @@ class InMemoryJobQueue:
             except Exception as exc:
                 err_msg = self._sanitize(exc)
 
+            done_cb: Optional[Callable[[JobRecord, Dict[str, Any]], None]] = None
+            done_snapshot: Optional[Tuple[JobRecord, Dict[str, Any]]] = None
             with self._lock:
                 self._active_stage_b = max(0, self._active_stage_b - 1)
                 cur = self._jobs.get(job_id)
@@ -572,7 +587,15 @@ class InMemoryJobQueue:
                     cur.status = "done"
                     cur.result = combined_result
                     self._completed_count += 1
+                    if self._on_job_done is not None:
+                        done_cb = self._on_job_done
+                        done_snapshot = (cur, combined_result)
                 self._notify_locked(cur)
+            if done_cb is not None and done_snapshot is not None:
+                try:
+                    done_cb(done_snapshot[0], done_snapshot[1])
+                except Exception as cb_exc:
+                    logger.warning("on_job_done callback failed (non-fatal): %s", type(cb_exc).__name__)
 
     def get_status(self, job_id: str, tenant_slug: str) -> Optional[Dict[str, Any]]:
         with self._lock:

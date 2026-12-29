@@ -22,6 +22,7 @@ import gc
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -277,7 +278,7 @@ def _general_model_id() -> str:
 
 
 def _fallback_to_general_enabled() -> bool:
-    return os.environ.get("SCRIBIN_FALLBACK_TO_GENERAL", "true").strip().lower() in ("1", "true", "yes")
+    return os.environ.get("SCRIBIN_FALLBACK_TO_GENERAL", "false").strip().lower() in ("1", "true", "yes")
 
 
 def resolve_model_source(
@@ -292,7 +293,7 @@ def resolve_model_source(
     candidates = [did] if did else []
     gen_id = _general_model_id()
     if did == "GENERAL" and gen_id != "GENERAL":
-        candidates = [gen_id, "GENERAL"]
+        candidates = [gen_id, "GENERAL"] if _fallback_to_general_enabled() else [gen_id]
 
     for cand in candidates:
         for kind, btype in (("ct2", "ct2"), ("merged", "hf_merged"), ("adapters", "hf_adapter")):
@@ -333,6 +334,7 @@ class _LoadedBackend:
     enc_local: Any = field(default_factory=threading.local)
     decode_lock: threading.Lock = field(default_factory=threading.Lock)
     batched_pipeline: Any = None
+    batched_transcribe_params: Set[str] = field(default_factory=set)
     doctor_id: str = ""
 
 
@@ -381,9 +383,9 @@ def _read_decode_overrides(model_dir: str) -> Dict[str, Any]:
         if isinstance(nv, int) and not isinstance(nv, bool) and 0 <= nv <= 10:
             out["no_repeat_ngram_size"] = int(nv)
     if "without_timestamps" in raw and isinstance(raw["without_timestamps"], bool):
-        out["without_timestamps"] = raw["without_timestamps"]
+        out["without_timestamps"] = bool(raw["without_timestamps"])
     if "word_timestamps" in raw and isinstance(raw["word_timestamps"], bool):
-        out["word_timestamps"] = raw["word_timestamps"]
+        out["word_timestamps"] = bool(raw["word_timestamps"])
     return out
 
 
@@ -676,6 +678,10 @@ class TranscriberEngine:
                 kw["temperature"] = ov.get("temperature", 0.0)
             if "patience" in loaded.transcribe_params and kw["beam_size"] > 1:
                 kw["patience"] = float(ov.get("patience", 1.0))
+            if "without_timestamps" in loaded.transcribe_params and "without_timestamps" in ov:
+                kw["without_timestamps"] = bool(ov["without_timestamps"])
+            if "word_timestamps" in ov and ov["word_timestamps"] is False:
+                kw["word_timestamps"] = False
             if "repetition_penalty" in loaded.transcribe_params:
                 kw["repetition_penalty"] = ov.get("repetition_penalty", 1.05)
             if "no_speech_threshold" in loaded.transcribe_params:
@@ -699,7 +705,11 @@ class TranscriberEngine:
                     raise
 
             words: List[WordToken] = []
+            logprobs: List[float] = []
             for s in seg_list:
+                lp = getattr(s, "avg_logprob", None)
+                if isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(float(lp)):
+                    logprobs.append(float(lp))
                 for w in (getattr(s, "words", None) or ()):
                     wt = str(getattr(w, "word", "")).strip()
                     if wt:
@@ -709,6 +719,9 @@ class TranscriberEngine:
                             end=offset_sec + float(getattr(w, "end", 0.0)),
                             prob=float(getattr(w, "probability", 1.0)),
                         ))
+            enc_local = getattr(loaded, "enc_local", None)
+            if enc_local is not None:
+                enc_local.last_avg_logprob = (sum(logprobs) / len(logprobs)) if logprobs else None
             return clean_ws(" ".join(s.text for s in seg_list)), words
 
         import torch
@@ -824,12 +837,6 @@ class TranscriberEngine:
         t0 = time.time()
         audio = decode_audio_16k(audio_path)
         audio_dur = round(len(audio) / SR, 2)
-        if audio_dur <= MAX_DIRECT_SEC:
-            chunks = vad_chunk_audio(audio, vad_model=None)
-        else:
-            vad_model = self._get_vad()
-            with self._vad_lock:
-                chunks = vad_chunk_audio(audio, vad_model=vad_model)
 
         loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
         resolved_model_id = (
@@ -873,14 +880,17 @@ class TranscriberEngine:
                     "word_timestamps": use_wt,
                     "suppress_tokens": [] if loaded.backend == "ct2" else (loaded.suppress_tokens if loaded.suppress_tokens is not None else []),
                 }
+                if eff_beam > 1 and "patience" in ov:
+                    b_kw["patience"] = float(ov["patience"])
                 with loaded.decode_lock:
                     if loaded.batched_pipeline is None:
                         loaded.batched_pipeline = BatchedInferencePipeline(model=loaded.model)
+                        try:
+                            loaded.batched_transcribe_params = set(inspect.signature(loaded.batched_pipeline.transcribe).parameters.keys())
+                        except Exception:
+                            loaded.batched_transcribe_params = set()
                     bp = loaded.batched_pipeline
-                    try:
-                        bp_params = set(inspect.signature(bp.transcribe).parameters.keys())
-                    except Exception:
-                        bp_params = set()
+                    bp_params = loaded.batched_transcribe_params
                     if "without_timestamps" in bp_params and "without_timestamps" in ov:
                         b_kw["without_timestamps"] = without_ts
                     if "no_speech_threshold" in bp_params:
@@ -900,19 +910,29 @@ class TranscriberEngine:
                             for w in (getattr(s, "words", None) or ())
                             if str(getattr(w, "word", "")).strip()
                         ]
-                        raw_segments.append({
+                        seg_item: Dict[str, Any] = {
                             "index": idx,
-                            "start_sec": round(float(s.start), 2),
-                            "end_sec": round(float(s.end), 2),
+                            "start_sec": round(float(getattr(s, "start", 0.0) or 0.0), 2),
+                            "end_sec": round(float(getattr(s, "end", 0.0) or 0.0), 2),
                             "raw": txt,
                             "words": words,
-                        })
+                        }
+                        s_lp = getattr(s, "avg_logprob", None)
+                        if isinstance(s_lp, (int, float)) and not isinstance(s_lp, bool) and math.isfinite(float(s_lp)):
+                            seg_item["avg_logprob"] = round(float(s_lp), 4)
+                        raw_segments.append(seg_item)
                 batched_done = True
             except Exception as exc:
                 logger.warning("CT2 BatchedInferencePipeline failed (batch_size=%d); falling back to serial decode: %s", self.ct2_batch_size, exc)
                 raw_segments = []
 
         if not batched_done:
+            if audio_dur <= MAX_DIRECT_SEC:
+                chunks = vad_chunk_audio(audio, vad_model=None)
+            else:
+                vad_model = self._get_vad()
+                with self._vad_lock:
+                    chunks = vad_chunk_audio(audio, vad_model=vad_model)
             for idx, (s_sec, e_sec) in enumerate(chunks):
                 clip = audio[int(s_sec * SR) : int(e_sec * SR)]
                 if len(clip) == 0:
@@ -929,6 +949,8 @@ class TranscriberEngine:
                 )
                 nbest_alts: List[Dict[str, Any]] = []
                 with loaded.decode_lock:
+                    if enc_local is not None:
+                        enc_local.last_avg_logprob = None
                     if capture_enc:
                         enc_local.active = True
                         enc_local.count = 0
@@ -946,14 +968,19 @@ class TranscriberEngine:
                             if (capture_enc and getattr(enc_local, "count", 0) == 1)
                             else None
                         )
+                        seg_lp = getattr(enc_local, "last_avg_logprob", None) if enc_local is not None else None
                     finally:
                         if capture_enc:
                             enc_local.active = False
                             enc_local.last = None
-                    # Only compute N-best acoustic alternatives on low-confidence chunks (0 ms overhead on clean chunks)
+                    # Compute N-best acoustic alternatives on low-confidence chunks (word prob OR avg_logprob fallback)
                     avg_conf = (sum(w.prob for w in words) / len(words)) if words else None
+                    low_conf_trigger = (
+                        (avg_conf is not None and avg_conf < 0.72)
+                        or (avg_conf is None and isinstance(seg_lp, (int, float)) and seg_lp < -0.55)
+                    )
                     try:
-                        if avg_conf is not None and avg_conf < 0.72 and eff_beam >= 2 and loaded.backend in ("ct2", "ct2_base"):
+                        if low_conf_trigger and eff_beam >= 2 and loaded.backend in ("ct2", "ct2_base"):
                             raw_seg_low = raw_seg.strip().lower()
                             nbest_alts = [
                                 a for a in self._extract_ct2_nbest(
@@ -995,6 +1022,8 @@ class TranscriberEngine:
                     "raw": raw_seg,
                     "words": words,
                 }
+                if isinstance(seg_lp, (int, float)) and not isinstance(seg_lp, bool) and math.isfinite(float(seg_lp)):
+                    seg_rec["avg_logprob"] = round(float(seg_lp), 4)
                 if nbest_alts:
                     seg_rec["n_best"] = nbest_alts
                     n_best_segments.append({
@@ -1002,22 +1031,35 @@ class TranscriberEngine:
                         "start_sec": round(s_sec, 2),
                         "end_sec": round(e_sec, 2),
                         "avg_word_conf": round(avg_conf, 3) if avg_conf is not None else None,
+                        "avg_logprob": seg_rec.get("avg_logprob"),
                         "alternatives": nbest_alts,
                     })
                 raw_segments.append(seg_rec)
 
-        low_conf_spans = [
-            {
-                "word": w.word,
-                "start_sec": round(w.start, 2),
-                "end_sec": round(w.end, 2),
-                "confidence": round(w.prob, 3),
-                "segment_index": seg["index"],
-            }
-            for seg in raw_segments
-            for w in seg.get("words", ())
-            if float(getattr(w, "prob", 1.0)) < 0.60
-        ]
+        low_conf_spans: List[Dict[str, Any]] = []
+        for seg in raw_segments:
+            seg_words = seg.get("words") or ()
+            if seg_words:
+                for w in seg_words:
+                    if float(getattr(w, "prob", 1.0)) < 0.60:
+                        low_conf_spans.append({
+                            "word": w.word,
+                            "start_sec": round(w.start, 2),
+                            "end_sec": round(w.end, 2),
+                            "confidence": round(w.prob, 3),
+                            "segment_index": seg["index"],
+                        })
+            else:
+                seg_lp_val = seg.get("avg_logprob")
+                if isinstance(seg_lp_val, (int, float)) and seg_lp_val < -0.55 and seg.get("raw"):
+                    low_conf_spans.append({
+                        "word": seg["raw"],
+                        "start_sec": seg["start_sec"],
+                        "end_sec": seg["end_sec"],
+                        "confidence": round(float(math.exp(max(-10.0, min(0.0, float(seg_lp_val))))), 3),
+                        "segment_index": seg["index"],
+                        "scope": "segment",
+                    })
 
         if apply_postprocess:
             pipe_out = process_asr_segments(

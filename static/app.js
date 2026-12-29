@@ -462,8 +462,9 @@
     form.append("rewrite_commands", "true");
     form.append("normalize_dates", "true");
     form.append("apply_lexicon", "true");
-    form.append("allow_base_fallback", "true");
+    form.append("allow_base_fallback", "false");
     form.append("run_smart_review", "true");
+    form.append("patient_meta", JSON.stringify(collectPatientMeta()));
 
     try {
       const submitRes = await fetch("/v1/jobs", { method: "POST", body: form });
@@ -479,6 +480,8 @@
           runLabel.textContent = `Queued (${pos}${laneLabel})...`;
         } else if (st.status === "transcribing") {
           runLabel.textContent = "Transcribing...";
+        } else if (st.status === "reviewing") {
+          runLabel.textContent = "Reviewing transcript...";
         } else if (st.status === "structuring") {
           runLabel.textContent = "Formatting template...";
         }
@@ -565,8 +568,8 @@
       hdrDate.textContent = (metaVisitDate && metaVisitDate.value.trim()) || data.header?.visit_date || "--";
       hdrTag.textContent = data.header?.visit_tag || "--";
 
-      telBackend.textContent = `${data.backend} (${data.compute_type})`;
-      telBackend.className = "pill pill-ok";
+      telBackend.textContent = `${data.backend} (${data.compute_type})${data.backend === "ct2_base" ? " — BASE FALLBACK" : ""}`;
+      telBackend.className = data.backend === "ct2_base" ? "pill pill-warn" : "pill pill-ok";
       telSpeed.textContent = `${data.processing_sec}s (${data.realtime_factor}x RTF)`;
       telSpeed.className = "pill pill-ok";
 
@@ -585,7 +588,7 @@
         const ts = document.createElement("span");
         ts.className = "seg-time";
         const confStr = seg.avg_word_conf != null ? ` (${Math.round(seg.avg_word_conf * 100)}%)` : "";
-        ts.textContent = `${seg.start_sec.toFixed(1)}s - ${seg.end_sec.toFixed(1)}s${confStr}`;
+        ts.textContent = `${Number(seg.start_sec ?? 0).toFixed(1)}s - ${Number(seg.end_sec ?? 0).toFixed(1)}s${confStr}`;
         const txt = document.createElement("span");
         txt.textContent = seg.clean;
         row.appendChild(ts);
@@ -620,6 +623,12 @@
           }
         }
         renderRepairPanel(sr, "Smart Review (Auto)");
+      } else if (data.smart_review_error) {
+        if (repairPanel) repairPanel.classList.add("hidden");
+        if (repairList) repairList.innerHTML = "";
+        pendingRepairs = [];
+        errBanner.textContent = `Smart Review unavailable (transcript preserved): ${data.smart_review_error}`;
+        errBanner.classList.remove("hidden");
       } else {
         if (repairPanel) repairPanel.classList.add("hidden");
         if (repairList) repairList.innerHTML = "";
@@ -820,7 +829,16 @@
     }
     repairApplyAllBtn.classList.toggle("hidden", isAutoApplied || pendingRepairs.length < 2);
 
-    if (isAutoApplied) {
+    if (data.model_id === "blocked_residual_phi") {
+      const cats = Array.isArray(data.phi_residual_categories) && data.phi_residual_categories.length
+        ? ` (${data.phi_residual_categories.join(", ")})`
+        : "";
+      const note = document.createElement("div");
+      note.className = "repair-note";
+      note.style.color = "#f59e0b";
+      note.textContent = `Smart Review blocked for safety: residual PHI detected${cats}. Transcript left unchanged — verify manually before structuring.`;
+      repairList.appendChild(note);
+    } else if (isAutoApplied) {
       if (autoApplied.length === 0) {
         const note = document.createElement("div");
         note.className = "repair-note";

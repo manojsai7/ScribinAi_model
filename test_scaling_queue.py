@@ -418,40 +418,80 @@ def test_two_stage_job_fake_worker_and_fake_llm(monkeypatch: pytest.MonkeyPatch)
     assert payload["document"]["doc_id"].startswith("doc_")
 
 
+def test_two_stage_job_smart_review_suggest_override_and_invalid_mode(monkeypatch: pytest.MonkeyPatch):
+    _disable_auth(monkeypatch)
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER", "true")
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER_SEC", "0.02")
+    monkeypatch.setenv("SCRIBIN_FAKE_LLM", "true")
+
+    with TestClient(app_mod.app) as client:
+        bad = client.post(
+            "/v1/jobs",
+            files={"file": ("visit.wav", b"RIFF1234WAVE", "audio/wav")},
+            data={"doctor_id": "GENERAL_v2", "run_smart_review": "true", "smart_review_mode": "auto_magic"},
+        )
+        assert bad.status_code == 400
+
+        r = client.post(
+            "/v1/jobs",
+            files={"file": ("visit.wav", b"RIFF1234WAVE", "audio/wav")},
+            data={
+                "doctor_id": "GENERAL_v2",
+                "run_smart_review": "true",
+                "smart_review_mode": "suggest",
+            },
+        )
+        assert r.status_code == 202
+        job_id = r.json()["job_id"]
+        deadline = time.time() + 5.0
+        payload = None
+        while time.time() < deadline:
+            rr = client.get(f"/v1/jobs/{job_id}/result")
+            if rr.status_code == 200:
+                payload = rr.json()
+                break
+            time.sleep(0.05)
+
+    assert payload is not None
+    assert payload["smart_review"]["mode"] == "suggest"
+
+
 # ---------------------------------------------------------------------------
-# 4. TranscriberEngine pinning, GENERAL fallback, and versioned promotion
+# 4. TranscriberEngine pinning, GENERAL_v2 default (no fallback), and opt-in promotion
 # ---------------------------------------------------------------------------
 
 
 def test_general_fallback_and_versioned_promotion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _make_dummy_ct2_dir(tmp_path, "GENERAL")
-    _make_dummy_ct2_dir(tmp_path, "GENERAL_v2_dora")
-    _make_dummy_ct2_dir(tmp_path, "DC-22089_v3_dora")
+    _make_dummy_ct2_dir(tmp_path, "GENERAL_v2")
+    _make_dummy_ct2_dir(tmp_path, "DC-22089_v4_dora")
 
+    # Default: GENERAL_v2 with NO silent fallback
+    monkeypatch.delenv("SCRIBIN_FALLBACK_TO_GENERAL", raising=False)
+    monkeypatch.delenv("SCRIBIN_GENERAL_MODEL_ID", raising=False)
+    bt, src = infer.resolve_model_source("DC-22089_v4_dora", tmp_path)
+    assert bt == "ct2" and Path(src).name == "DC-22089_v4_dora"
+    bt, src = infer.resolve_model_source("GENERAL", tmp_path)
+    assert bt == "ct2" and Path(src).name == "GENERAL_v2"
+    with pytest.raises(FileNotFoundError):
+        infer.resolve_model_source("DC-NEW-DOC", tmp_path)
+
+    # Explicit opt-in fallback still works when requested
     monkeypatch.setenv("SCRIBIN_FALLBACK_TO_GENERAL", "true")
+    bt, src = infer.resolve_model_source("DC-NEW-DOC", tmp_path)
+    assert bt == "ct2" and Path(src).name == "GENERAL_v2"
+
+    # Rollback to old GENERAL via env var without overwriting files
     monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL")
-
-    # Dedicated doctor hits its own model
-    bt, src = infer.resolve_model_source("DC-22089_v3_dora", tmp_path)
-    assert bt == "ct2" and Path(src).name == "DC-22089_v3_dora"
-
-    # Unlisted doctor falls back to GENERAL
     bt, src = infer.resolve_model_source("DC-NEW-DOC", tmp_path)
     assert bt == "ct2" and Path(src).name == "GENERAL"
 
-    # Flip env var to promote GENERAL_v2_dora without overwriting GENERAL
-    monkeypatch.setenv("SCRIBIN_GENERAL_MODEL_ID", "GENERAL_v2_dora")
-    bt, src = infer.resolve_model_source("DC-NEW-DOC", tmp_path)
-    assert bt == "ct2" and Path(src).name == "GENERAL_v2_dora"
-    bt, src = infer.resolve_model_source("GENERAL", tmp_path)
-    assert bt == "ct2" and Path(src).name == "GENERAL_v2_dora"
-
 
 def test_lru_cache_never_evicts_pinned_general(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("SCRIBIN_PINNED_DOCTORS", "GENERAL")
+    monkeypatch.delenv("SCRIBIN_PINNED_DOCTORS", raising=False)
     eng = infer.TranscriberEngine(models_root="models")
-    eng._cache[("ct2", "models/ct2/GENERAL", False)] = infer._LoadedBackend(
-        "ct2", "models/ct2/GENERAL", "cpu", "int8", object(), doctor_id="GENERAL"
+    eng._cache[("ct2", "models/ct2/GENERAL_v2", False)] = infer._LoadedBackend(
+        "ct2", "models/ct2/GENERAL_v2", "cpu", "int8", object(), doctor_id="GENERAL_v2"
     )
     eng._cache[("ct2", "models/ct2/DOC_A", False)] = infer._LoadedBackend(
         "ct2", "models/ct2/DOC_A", "cpu", "int8", object(), doctor_id="DOC_A"
@@ -460,7 +500,7 @@ def test_lru_cache_never_evicts_pinned_general(monkeypatch: pytest.MonkeyPatch):
         evicted = eng._evict_lru_locked(max_cached=2)
     assert evicted is True
     remaining = {v.doctor_id for v in eng._cache.values()}
-    assert "GENERAL" in remaining
+    assert "GENERAL_v2" in remaining
     assert "DOC_A" not in remaining
 
 
@@ -479,3 +519,150 @@ def test_fake_flags_blocked_in_production_without_override(monkeypatch: pytest.M
     with pytest.raises(RuntimeError, match="SCRIBIN_FAKE_LLM"):
         with TestClient(app_mod.app):
             pass
+
+
+def test_security_audit_logs_denied_statuses_without_secrets(monkeypatch: pytest.MonkeyPatch):
+    key_a = "sk_secret_audit_key_a_999"
+    _make_auth_env(monkeypatch, [
+        {"client_id": "clinic_a", "sha256": hash_api_key(key_a), "allowed_doctors": ["DR_A"]},
+    ])
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER", "false")
+    monkeypatch.setenv("SCRIBIN_FAKE_LLM", "false")
+    events: list[dict] = []
+    orig_log = app_mod.phi_vault.audit_logger.log_event
+
+    def _capture(event_type, session_id, **kw):
+        events.append({"event_type": event_type, "session_id": session_id, **kw})
+        return orig_log(event_type, session_id, **kw)
+
+    monkeypatch.setattr(app_mod.phi_vault.audit_logger, "log_event", _capture)
+
+    with TestClient(app_mod.app) as client:
+        r401 = client.get("/v1/jobs/job_missing123?patient=JohnDoe")
+        assert r401.status_code == 401
+        r403 = client.post(
+            "/v1/jobs",
+            headers={"Authorization": f"Bearer {key_a}"},
+            files={"file": ("a.wav", b"123", "audio/wav")},
+            data={"doctor_id": "DR_FORBIDDEN"},
+        )
+        assert r403.status_code == 403
+        r404 = client.get(
+            "/v1/jobs/job_missing123",
+            headers={"Authorization": f"Bearer {key_a}"},
+        )
+        assert r404.status_code == 404
+
+    denied = [e for e in events if e["event_type"] == "API_ACCESS_DENIED"]
+    codes = [e["meta"]["status_code"] for e in denied]
+    assert 401 in codes and 403 in codes and 404 in codes
+    serialized = json.dumps(denied)
+    assert key_a not in serialized
+    assert "JohnDoe" not in serialized
+
+
+def test_batched_ct2_skips_duplicate_vad_and_serial_fallback_uses_vad(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import sys
+    import numpy as np
+
+    audio_file = tmp_path / "long.wav"
+    audio_file.write_bytes(b"fake")
+    dummy_audio = np.zeros(16000 * 40, dtype="float32")  # 40s (> MAX_DIRECT_SEC=28s)
+    monkeypatch.setattr(infer, "decode_audio_16k", lambda p: dummy_audio)
+
+    vad_calls: list[bool] = []
+    monkeypatch.setattr(
+        infer,
+        "vad_chunk_audio",
+        lambda audio, vad_model=None: (vad_calls.append(True) or [(0.0, 10.0)]),
+    )
+
+    eng = infer.TranscriberEngine(models_root=tmp_path)
+    monkeypatch.setattr(eng, "_get_vad", lambda: object())
+    fake_loaded = infer._LoadedBackend(
+        backend="ct2",
+        source=str(tmp_path / "ct2" / "GENERAL"),
+        device="cpu",
+        compute_type="int8",
+        model=object(),
+        supports_word_timestamps=False,
+        doctor_id="GENERAL",
+    )
+    monkeypatch.setattr(eng, "_load_backend", lambda doc_id, allow_base_fallback=False: fake_loaded)
+    monkeypatch.setattr(eng, "_transcribe_chunk_with_words", lambda *a, **kw: ("ok", []))
+
+    # 1. Batched succeeds -> vad_chunk_audio MUST NOT be called
+    class _FakeBatchedOk:
+        def __init__(self, model):
+            self.model = model
+
+        def transcribe(self, audio, **kw):
+            return [types.SimpleNamespace(start=0.0, end=5.0, text="Follow up visit.", words=[])], None
+
+    fake_fw_ok = types.ModuleType("faster_whisper")
+    fake_fw_ok.BatchedInferencePipeline = _FakeBatchedOk
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw_ok)
+    eng.ct2_batch_size = 8
+    res_ok = eng.transcribe_file(audio_file, doctor_id="GENERAL", apply_postprocess=False)
+    assert vad_calls == []
+    assert res_ok["clean_text"] == "Follow up visit."
+
+    # 2. Batched raises -> falls back to serial and MUST call vad_chunk_audio
+    class _FakeBatchedFail:
+        def __init__(self, model):
+            self.model = model
+
+        def transcribe(self, audio, **kw):
+            raise RuntimeError("batched boom")
+
+    fake_fw_fail = types.ModuleType("faster_whisper")
+    fake_fw_fail.BatchedInferencePipeline = _FakeBatchedFail
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw_fail)
+    res_fb = eng.transcribe_file(audio_file, doctor_id="GENERAL", apply_postprocess=False)
+    assert len(vad_calls) == 1
+    assert res_fb["clean_text"] == "ok"
+
+
+def test_smart_review_failure_preserves_stage_a_transcript(monkeypatch: pytest.MonkeyPatch):
+    _disable_auth(monkeypatch)
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER", "true")
+    monkeypatch.setenv("SCRIBIN_FAKE_WORKER_SEC", "0.02")
+
+    seen_statuses: list[str] = []
+    orig_notify = app_mod.job_queue._notify_locked
+
+    def _capture_notify(job):
+        seen_statuses.append(job.status)
+        return orig_notify(job)
+
+    monkeypatch.setattr(app_mod.job_queue, "_notify_locked", _capture_notify)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Bedrock timeout for John Doe SSN 123-45-6789")
+
+    monkeypatch.setattr(app_mod, "proofread_transcript", _boom)
+
+    with TestClient(app_mod.app) as client:
+        r = client.post(
+            "/v1/jobs",
+            files={"file": ("visit.wav", b"RIFF1234WAVE", "audio/wav")},
+            data={"doctor_id": "GENERAL_v2", "run_smart_review": "true"},
+        )
+        assert r.status_code == 202
+        job_id = r.json()["job_id"]
+        deadline = time.time() + 5.0
+        payload = None
+        while time.time() < deadline:
+            rr = client.get(f"/v1/jobs/{job_id}/result")
+            if rr.status_code == 200:
+                payload = rr.json()
+                break
+            if rr.status_code == 500:
+                pytest.fail(f"Stage A transcript was lost on Smart Review error: {rr.text}")
+            time.sleep(0.05)
+
+    assert payload is not None
+    assert "No known drug allergies" in payload["clean_text"]
+    assert "smart_review_error" in payload
+    assert "123-45-6789" not in payload["smart_review_error"]
+    assert "reviewing" in seen_statuses

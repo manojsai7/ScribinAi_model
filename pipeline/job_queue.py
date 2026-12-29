@@ -52,6 +52,11 @@ class JobQueueBackend(Protocol):
         lane_reason: str,
         params: Dict[str, Any],
         stage_b_params: Optional[Dict[str, Any]] = None,
+        s3_key: Optional[str] = None,
+        model_id: str = "",
+        webhook_url: Optional[str] = None,
+        client_job_ref: str = "",
+        batch_id: str = "",
     ) -> "JobRecord": ...
 
     def get_status(self, job_id: str, tenant_slug: str) -> Optional[Dict[str, Any]]: ...
@@ -83,6 +88,11 @@ class JobRecord:
     lane_reason: str
     params: Dict[str, Any] = field(default_factory=dict)
     stage_b_params: Optional[Dict[str, Any]] = None
+    s3_key: Optional[str] = None
+    model_id: str = ""
+    webhook_url: Optional[str] = None
+    client_job_ref: str = ""
+    batch_id: str = ""
     status: str = "queued"
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
@@ -111,6 +121,7 @@ class JobRecord:
         out: Dict[str, Any] = {
             "job_id": self.job_id,
             "doctor_id": self.doctor_id,
+            "model_id": self.model_id or self.doctor_id,
             "lane": self.lane,
             "lane_reason": self.lane_reason,
             "duration_sec": self.duration_sec,
@@ -119,6 +130,8 @@ class JobRecord:
             "queue_wait_sec": queue_wait_sec,
             "processing_sec": processing_sec,
             "has_stage_b": bool(self.stage_b_params),
+            "client_job_ref": self.client_job_ref,
+            "batch_id": self.batch_id,
             "created_at": round(self.created_at, 3),
             "started_at": round(self.started_at, 3) if self.started_at is not None else None,
             "finished_at": round(self.finished_at, 3) if self.finished_at is not None else None,
@@ -276,6 +289,7 @@ class InMemoryJobQueue:
         stage_b_runner: Optional[Callable[[JobRecord, Dict[str, Any]], Dict[str, Any]]] = None,
         error_sanitizer: Optional[Callable[[BaseException], str]] = None,
         on_job_done: Optional[Callable[[JobRecord, Dict[str, Any]], None]] = None,
+        on_job_failed: Optional[Callable[[JobRecord, str], None]] = None,
         *,
         worker_threads: Optional[int] = None,
         stage_b_threads: Optional[int] = None,
@@ -288,6 +302,7 @@ class InMemoryJobQueue:
         self._stage_b_runner = stage_b_runner
         self._error_sanitizer = error_sanitizer
         self._on_job_done = on_job_done
+        self._on_job_failed = on_job_failed
         self._worker_threads_cfg = worker_threads
         self._stage_b_threads_cfg = stage_b_threads
         self._max_queue_depth_cfg = max_queue_depth
@@ -302,8 +317,10 @@ class InMemoryJobQueue:
         self._jobs: Dict[str, JobRecord] = {}
         self._fast_lane = _FairLaneQueue()
         self._long_lane = _FairLaneQueue()
+        self._bulk_lane = _FairLaneQueue()
         self._stage_b_queue: Deque[Tuple[str, Dict[str, Any]]] = deque()
         self._fast_streak = 0
+        self._live_streak = 0
 
         self._subscribers: Dict[str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._workers: List[threading.Thread] = []
@@ -409,7 +426,12 @@ class InMemoryJobQueue:
     def _queue_pos_locked(self, job: JobRecord) -> int:
         if job.status != "queued":
             return 0
-        lane_q = self._fast_lane if job.lane == "fast" else self._long_lane
+        if job.lane == "fast":
+            lane_q = self._fast_lane
+        elif job.lane == "bulk":
+            lane_q = self._bulk_lane
+        else:
+            lane_q = self._long_lane
         ordered = lane_q.ordered_ids()
         try:
             return ordered.index(job.job_id) + 1
@@ -419,13 +441,19 @@ class InMemoryJobQueue:
     def _pop_next_stage_a_locked(self) -> Optional[str]:
         has_fast = len(self._fast_lane) > 0
         has_long = len(self._long_lane) > 0
-        if not has_fast and not has_long:
+        has_bulk = len(self._bulk_lane) > 0
+        if not has_fast and not has_long and not has_bulk:
             return None
-        if has_fast and (not has_long or self._fast_streak < self._fast_burst_ratio):
-            self._fast_streak += 1
-            return self._fast_lane.pop()
-        self._fast_streak = 0
-        return self._long_lane.pop()
+        has_live = has_fast or has_long
+        if has_live and (not has_bulk or self._live_streak < self._fast_burst_ratio):
+            self._live_streak += 1
+            if has_fast and (not has_long or self._fast_streak < self._fast_burst_ratio):
+                self._fast_streak += 1
+                return self._fast_lane.pop()
+            self._fast_streak = 0
+            return self._long_lane.pop()
+        self._live_streak = 0
+        return self._bulk_lane.pop()
 
     def submit(
         self,
@@ -441,8 +469,13 @@ class InMemoryJobQueue:
         lane_reason: str,
         params: Dict[str, Any],
         stage_b_params: Optional[Dict[str, Any]] = None,
+        s3_key: Optional[str] = None,
+        model_id: str = "",
+        webhook_url: Optional[str] = None,
+        client_job_ref: str = "",
+        batch_id: str = "",
     ) -> JobRecord:
-        eff_lane = "fast" if lane == "fast" else "long"
+        eff_lane = lane if lane in ("fast", "long", "bulk") else "long"
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         job = JobRecord(
             job_id=job_id,
@@ -457,14 +490,21 @@ class InMemoryJobQueue:
             lane_reason=lane_reason,
             params=dict(params),
             stage_b_params=dict(stage_b_params) if stage_b_params else None,
+            s3_key=s3_key,
+            model_id=(model_id or "").strip(),
+            webhook_url=(webhook_url or "").strip() or None,
+            client_job_ref=(client_job_ref or "").strip(),
+            batch_id=(batch_id or "").strip(),
         )
         with self._lock:
-            queued_total = len(self._fast_lane) + len(self._long_lane)
+            queued_total = len(self._fast_lane) + len(self._long_lane) + len(self._bulk_lane)
             if queued_total >= self.max_queue_depth:
                 raise QueueFullError("Transcription queue is full; please retry shortly.")
             self._jobs[job_id] = job
             if eff_lane == "fast":
                 self._fast_lane.push(job.fair_key, job_id)
+            elif eff_lane == "bulk":
+                self._bulk_lane.push(job.fair_key, job_id)
             else:
                 self._long_lane.push(job.fair_key, job_id)
             self._notify_locked(job)
@@ -474,7 +514,12 @@ class InMemoryJobQueue:
     def _stage_a_loop(self) -> None:
         while True:
             with self._cv:
-                while self._running and len(self._fast_lane) == 0 and len(self._long_lane) == 0:
+                while (
+                    self._running
+                    and len(self._fast_lane) == 0
+                    and len(self._long_lane) == 0
+                    and len(self._bulk_lane) == 0
+                ):
                     self._cv.wait(timeout=0.5)
                 if not self._running:
                     return
@@ -515,6 +560,8 @@ class InMemoryJobQueue:
 
             done_cb: Optional[Callable[[JobRecord, Dict[str, Any]], None]] = None
             done_snapshot: Optional[Tuple[JobRecord, Dict[str, Any]]] = None
+            fail_cb: Optional[Callable[[JobRecord, str], None]] = None
+            fail_snapshot: Optional[Tuple[JobRecord, str]] = None
             with self._lock:
                 self._active_stage_a = max(0, self._active_stage_a - 1)
                 cur = self._jobs.get(job_id)
@@ -526,8 +573,14 @@ class InMemoryJobQueue:
                     cur.finished_at = time.time()
                     self._failed_count += 1
                     self._notify_locked(cur)
+                    if self._on_job_failed is not None:
+                        fail_cb = self._on_job_failed
+                        fail_snapshot = (cur, err_msg)
                 elif cur.stage_b_params and self._stage_b_runner is not None:
-                    has_template = bool(str(cur.stage_b_params.get("template_id") or "").strip())
+                    has_template = bool(
+                        str(cur.stage_b_params.get("template_id") or "").strip()
+                        or str(cur.stage_b_params.get("template_s3_key") or "").strip()
+                    )
                     cur.status = "structuring" if has_template else "reviewing"
                     cur.stage_b_started_at = time.time()
                     self._stage_b_queue.append((job_id, stage_a_result or {}))
@@ -547,6 +600,11 @@ class InMemoryJobQueue:
                     done_cb(done_snapshot[0], done_snapshot[1])
                 except Exception as cb_exc:
                     logger.warning("on_job_done callback failed (non-fatal): %s", type(cb_exc).__name__)
+            if fail_cb is not None and fail_snapshot is not None:
+                try:
+                    fail_cb(fail_snapshot[0], fail_snapshot[1])
+                except Exception as cb_exc:
+                    logger.warning("on_job_failed callback failed (non-fatal): %s", type(cb_exc).__name__)
 
     def _stage_b_loop(self) -> None:
         while True:
@@ -573,6 +631,8 @@ class InMemoryJobQueue:
 
             done_cb: Optional[Callable[[JobRecord, Dict[str, Any]], None]] = None
             done_snapshot: Optional[Tuple[JobRecord, Dict[str, Any]]] = None
+            fail_cb: Optional[Callable[[JobRecord, str], None]] = None
+            fail_snapshot: Optional[Tuple[JobRecord, str]] = None
             with self._lock:
                 self._active_stage_b = max(0, self._active_stage_b - 1)
                 cur = self._jobs.get(job_id)
@@ -583,6 +643,9 @@ class InMemoryJobQueue:
                     cur.status = "failed"
                     cur.error = err_msg
                     self._failed_count += 1
+                    if self._on_job_failed is not None:
+                        fail_cb = self._on_job_failed
+                        fail_snapshot = (cur, err_msg)
                 else:
                     cur.status = "done"
                     cur.result = combined_result
@@ -596,6 +659,11 @@ class InMemoryJobQueue:
                     done_cb(done_snapshot[0], done_snapshot[1])
                 except Exception as cb_exc:
                     logger.warning("on_job_done callback failed (non-fatal): %s", type(cb_exc).__name__)
+            if fail_cb is not None and fail_snapshot is not None:
+                try:
+                    fail_cb(fail_snapshot[0], fail_snapshot[1])
+                except Exception as cb_exc:
+                    logger.warning("on_job_failed callback failed (non-fatal): %s", type(cb_exc).__name__)
 
     def get_status(self, job_id: str, tenant_slug: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -647,6 +715,7 @@ class InMemoryJobQueue:
             if job.status == "queued":
                 self._fast_lane.remove(job_id)
                 self._long_lane.remove(job_id)
+                self._bulk_lane.remove(job_id)
                 job.status = "cancelled"
                 job.finished_at = time.time()
                 audio_to_remove = job.audio_path
@@ -685,6 +754,7 @@ class InMemoryJobQueue:
                 "fake_worker": self.is_fake_worker,
                 "fast_queued": len(self._fast_lane),
                 "long_queued": len(self._long_lane),
+                "bulk_queued": len(self._bulk_lane),
                 "stage_b_queued": len(self._stage_b_queue),
                 "active_stage_a": self._active_stage_a,
                 "active_stage_b": self._active_stage_b,

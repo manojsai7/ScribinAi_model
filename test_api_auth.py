@@ -228,6 +228,7 @@ def test_pentest_hardening_headers_health_minimization_and_template_block(tmp_pa
     monkeypatch.setenv("SCRIBIN_API_KEYS", _make_key_env([rec_k]))
     monkeypatch.delenv("SCRIBIN_ALLOW_CLIENT_TEMPLATE_UPLOAD", raising=False)
     monkeypatch.setattr(web_app, "GENERATED_DIR", tmp_path / "gen")
+    monkeypatch.setattr(web_app, "TENANT_TEMPLATES_ROOT", tmp_path / "tenant_tpls")
     monkeypatch.setattr(web_app, "prior_store", web_app.PriorDocStore(tmp_path / "prior"))
 
     client = TestClient(web_app.app)
@@ -241,13 +242,14 @@ def test_pentest_hardening_headers_health_minimization_and_template_block(tmp_pa
     assert r_h.headers.get("Cache-Control") == "no-store"
     assert "max-age=31536000" in (r_h.headers.get("Strict-Transport-Security") or "")
 
-    # 2. Multi-tenant client CANNOT overwrite shared templates
+    # 2. Multi-tenant client CANNOT overwrite shared templates (corrupt docx -> 400; never touches TEMPLATES_DIR)
     r_tpl = client.post(
         "/api/templates/upload",
         files={"file": ("evil.docx", b"PK\x03\x04dummy", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
         headers={"Authorization": f"Bearer {raw_k}"},
     )
-    assert r_tpl.status_code == 403
+    assert r_tpl.status_code == 400
+    assert not (web_app.TEMPLATES_DIR / "evil.docx").exists()
 
     # 3. Path traversal on /api/download rejected (400/404)
     r_trav = client.get("/api/download/..%2F..%2Fapp?fmt=txt", headers={"Authorization": f"Bearer {raw_k}"})

@@ -49,14 +49,20 @@ from pipeline.templates_registry import (
     _cached_introspect,
     _slugify_key,
     discover_templates,
+    get_template,
     list_templates,
     scrub_docx_template_bytes,
 )
 from pipeline.validator import validate_structured_document
+from pipeline.webhook import WebhookDispatcher, build_webhook_payload, validate_webhook_url
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 logger = logging.getLogger(__name__)
 GENERATED_DIR = Path(__file__).resolve().parent / "generated_docs"
+TENANT_TEMPLATES_ROOT = Path(
+    os.environ.get("SCRIBIN_TENANT_TEMPLATES_DIR", "").strip()
+    or (Path(__file__).resolve().parent / "tenant_templates")
+)
 ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4", ".dss"}
 ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -93,6 +99,77 @@ def _client_gen_dir(client: ApiClient) -> Path:
     if client.is_local_dev:
         return GENERATED_DIR
     return GENERATED_DIR / client.tenant_slug
+
+
+def _safe_doctor_folder(doctor_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._\-]", "_", (doctor_id or "").strip()).strip("._-")
+    return cleaned[:64] if cleaned else "_shared"
+
+
+def _client_templates_dir(client: ApiClient, doctor_id: str = "") -> Path:
+    """Persistent per-tenant + per-doctor custom .docx directory (outside TTL-purged GENERATED_DIR)."""
+    if client.is_local_dev and not doctor_id.strip():
+        return TEMPLATES_DIR
+    base = TENANT_TEMPLATES_ROOT / client.tenant_slug
+    return base / _safe_doctor_folder(doctor_id)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=target.suffix or ".tmp", dir=str(target.parent)) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _normalize_patient_meta(raw_meta: Any) -> Dict[str, str]:
+    if not isinstance(raw_meta, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in raw_meta.items():
+        if v is None:
+            continue
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if not ks or not vs:
+            continue
+        out[ks] = vs
+    # Normalize client aliases cleanly for PhiVault, structurer, prior_docs, and docx_renderer
+    if "dos" in out and "visit_date" not in out:
+        out["visit_date"] = out["dos"]
+    if "chart_number" in out and "record_number" not in out:
+        out["record_number"] = out["chart_number"]
+    return out
+
+
+def _get_scribin_s3_client():
+    import boto3
+    from botocore.config import Config
+
+    region = os.environ.get("SCRIBIN_S3_REGION", "").strip() or os.environ.get("AWS_REGION", "us-east-1").strip() or "us-east-1"
+    return boto3.client("s3", region_name=region, config=Config(signature_version="s3v4"))
+
+
+def _validate_tenant_s3_key(s3_key: str, tenant_slug: str, kind: str = "audio") -> str:
+    key = (s3_key or "").strip()
+    if not key or ".." in key or "\\" in key or "?" in key or "#" in key or any(ord(c) < 32 for c in key):
+        raise HTTPException(status_code=403, detail=f"Invalid or forbidden {kind} s3_key.")
+    if kind == "audio":
+        pat = rf"^tenants/{re.escape(tenant_slug)}/audio/[A-Za-z0-9._/\-]+$"
+    else:
+        pat = rf"^tenants/{re.escape(tenant_slug)}/templates/[A-Za-z0-9._/\- ]+\.docx$"
+    if not re.fullmatch(pat, key, re.IGNORECASE if kind == "templates" else 0):
+        raise HTTPException(status_code=403, detail=f"Cross-tenant or malformed {kind} s3_key is forbidden.")
+    return key
 
 
 def _get_prior_store(client: ApiClient) -> PriorDocStore:
@@ -289,11 +366,13 @@ def _assert_no_accidental_fake_in_prod() -> None:
 async def _lifespan(_app: FastAPI):
     _assert_no_accidental_fake_in_prod()
     _cleanup_expired_session_artifacts()
+    webhook_dispatcher.start()
     job_queue.start()
     try:
         yield
     finally:
         job_queue.stop()
+        webhook_dispatcher.stop()
 
 
 app = FastAPI(title="ScribinAI Medical ASR Workstation", version="2.0.0", lifespan=_lifespan)
@@ -358,25 +437,83 @@ def _decode_mode_to_opts(decode_mode: str) -> tuple[Optional[int], bool]:
 
 
 def _run_stage_a_job(job: JobRecord) -> Dict[str, Any]:
-    if not job.audio_path:
-        raise FileNotFoundError("Staged audio file missing for job.")
     p = job.params or {}
-    beam_size, use_wt = _decode_mode_to_opts(str(p.get("decode_mode", "accurate")))
-    result = engine.transcribe_file(
-        job.audio_path,
-        doctor_id=job.doctor_id,
-        apply_postprocess=bool(p.get("apply_postprocess", True)),
-        rewrite_commands=bool(p.get("rewrite_commands", True)),
-        normalize_dates=bool(p.get("normalize_dates", True)),
-        apply_lexicon=bool(p.get("apply_lexicon", True)),
-        allow_base_fallback=bool(p.get("allow_base_fallback", False)),
-        beam_size=beam_size,
-        word_timestamps=use_wt,
-    )
-    result["filename"] = job.filename
-    result["filename_meta"] = parse_audio_filename_metadata(job.filename or "")
-    result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))
-    return result
+    effective_model_id = (job.model_id or job.doctor_id or "GENERAL_v2").strip()
+    tmp_s3_path: Optional[str] = None
+    audio_path = job.audio_path
+    try:
+        if not audio_path and job.s3_key:
+            bucket = os.environ.get("SCRIBIN_S3_BUCKET", "").strip()
+            if not bucket:
+                raise RuntimeError("SCRIBIN_S3_BUCKET is not configured on GPU engine.")
+            suffix = Path(job.s3_key).suffix.lower() or ".m4a"
+            tmp_dir_raw = os.environ.get("SCRIBIN_UPLOAD_TMP_DIR", "").strip() or None
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=tmp_dir_raw) as tmp:
+                tmp_s3_path = tmp.name
+            _get_scribin_s3_client().download_file(bucket, job.s3_key, tmp_s3_path)
+            audio_path = tmp_s3_path
+        if not audio_path:
+            raise FileNotFoundError("Staged audio file missing for job.")
+        beam_size, use_wt = _decode_mode_to_opts(str(p.get("decode_mode", "accurate")))
+        result = engine.transcribe_file(
+            audio_path,
+            doctor_id=effective_model_id,
+            apply_postprocess=bool(p.get("apply_postprocess", True)),
+            rewrite_commands=bool(p.get("rewrite_commands", True)),
+            normalize_dates=bool(p.get("normalize_dates", True)),
+            apply_lexicon=bool(p.get("apply_lexicon", True)),
+            allow_base_fallback=bool(p.get("allow_base_fallback", False)),
+            beam_size=beam_size,
+            word_timestamps=use_wt,
+        )
+        result["doctor_id"] = job.doctor_id
+        result["resolved_model_id"] = result.get("resolved_model_id") or effective_model_id
+        result["filename"] = job.filename
+        result["filename_meta"] = parse_audio_filename_metadata(job.filename or "")
+        result["detected_references"] = detect_macros_and_references(result.get("clean_text", ""))
+        return result
+    finally:
+        if tmp_s3_path and os.path.exists(tmp_s3_path):
+            try:
+                os.unlink(tmp_s3_path)
+            except OSError:
+                pass
+
+
+def _resolve_stage_b_templates(
+    client: ApiClient,
+    doctor_id: str,
+    template_id: str,
+    template_s3_key: str,
+) -> tuple[Path, str]:
+    """Resolve effective templates_dir and template_id with per-tenant/per-doctor atomic S3 caching."""
+    tenant_dir = _client_templates_dir(client, doctor_id)
+    eff_template_id = (template_id or "").strip()
+
+    if template_s3_key:
+        bucket = os.environ.get("SCRIBIN_S3_BUCKET", "").strip()
+        if not bucket:
+            raise RuntimeError("SCRIBIN_S3_BUCKET is not configured for template_s3_key download.")
+        safe_name = re.sub(r"[^A-Za-z0-9 ._\-]", "_", Path(template_s3_key).name)
+        if not safe_name.lower().endswith(".docx"):
+            safe_name = f"{safe_name}.docx"
+        obj = _get_scribin_s3_client().get_object(Bucket=bucket, Key=template_s3_key)
+        raw_bytes = obj["Body"].read()
+        cleaned_bytes, _ = scrub_docx_template_bytes(raw_bytes)
+        local_path = tenant_dir / safe_name
+        _atomic_write_bytes(local_path, cleaned_bytes)
+        _cached_introspect.cache_clear()
+        discover_templates(tenant_dir)
+        eff_template_id = _slugify_key(local_path.stem)
+
+    if eff_template_id and tenant_dir.is_dir():
+        try:
+            spec = get_template(eff_template_id, tenant_dir)
+            if spec and spec.path(tenant_dir).is_file():
+                return tenant_dir, spec.template_id
+        except (KeyError, FileNotFoundError):
+            pass
+    return TEMPLATES_DIR, eff_template_id
 
 
 def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str, Any]:
@@ -384,9 +521,7 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
     transcript = str(stage_a_result.get("clean_text") or "")
     out: Dict[str, Any] = {}
     client = ApiClient(client_id=job.client_id)
-    patient_meta = sb.get("patient_meta") or {}
-    if not isinstance(patient_meta, dict):
-        patient_meta = {}
+    patient_meta = _normalize_patient_meta(sb.get("patient_meta") or {})
 
     if sb.get("run_smart_review"):
         sr_mode = str(sb.get("smart_review_mode") or "apply_patches").strip().lower()
@@ -412,8 +547,12 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
             logger.warning("Auto Smart Review failed (returning Stage A transcript cleanly): %s", safe_err)
             out["smart_review_error"] = safe_err
 
-    template_id = str(sb.get("template_id") or "").strip()
-    if template_id:
+    raw_template_id = str(sb.get("template_id") or "").strip()
+    template_s3_key = str(sb.get("template_s3_key") or "").strip()
+    if raw_template_id or template_s3_key:
+        eff_templates_dir, template_id = _resolve_stage_b_templates(
+            client, job.doctor_id, raw_template_id, template_s3_key
+        )
         tenant_prior = _get_prior_store(client)
         phi_sid = phi_vault.create_session()
         try:
@@ -429,7 +568,7 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
                 use_bedrock=True,
                 profile_name=os.environ.get("AWS_PROFILE") or None,
                 doctor_id=job.doctor_id,
-                templates_dir=TEMPLATES_DIR,
+                templates_dir=eff_templates_dir,
                 low_conf_spans=stage_a_result.get("low_conf_spans") or [],
                 asr_review_flags=stage_a_result.get("review_flags") or [],
                 phi_vault=phi_vault,
@@ -438,11 +577,11 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
             validation = validate_structured_document(
                 structured,
                 transcript,
-                templates_dir=TEMPLATES_DIR,
+                templates_dir=eff_templates_dir,
                 low_conf_spans=stage_a_result.get("low_conf_spans") or [],
             )
-            docx_bytes = render_docx_bytes(structured, doctor_id=job.doctor_id, templates_dir=TEMPLATES_DIR)
-            txt_str = render_txt(structured, doctor_id=job.doctor_id, templates_dir=TEMPLATES_DIR)
+            docx_bytes = render_docx_bytes(structured, doctor_id=job.doctor_id, templates_dir=eff_templates_dir)
+            txt_str = render_txt(structured, doctor_id=job.doctor_id, templates_dir=eff_templates_dir)
         finally:
             phi_vault.purge_session(phi_sid)
 
@@ -465,6 +604,37 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
 
 
 usage_meter = create_default_usage_meter()
+webhook_dispatcher = WebhookDispatcher()
+
+
+def _emit_job_webhook(job: JobRecord, event: str, result: Optional[Dict[str, Any]], error: str = "") -> None:
+    if not job.webhook_url:
+        return
+    res = result if isinstance(result, dict) else {}
+    doc = res.get("document") if isinstance(res.get("document"), dict) else None
+    doc_id = str(doc.get("doc_id")) if doc and doc.get("doc_id") else None
+    dur = res.get("audio_duration_sec") if res.get("audio_duration_sec") is not None else job.duration_sec
+    proc_sec = None
+    if job.started_at is not None and job.finished_at is not None:
+        proc_sec = round(max(0.0, job.finished_at - job.started_at), 3)
+    payload = build_webhook_payload(
+        event=event,
+        delivery_id=f"dlv_{uuid.uuid4().hex[:16]}",
+        job_id=job.job_id,
+        client_job_ref=job.client_job_ref,
+        batch_id=job.batch_id,
+        tenant_slug=job.tenant_slug,
+        doctor_id=job.doctor_id,
+        resolved_model_id=str(res.get("resolved_model_id") or job.model_id or job.doctor_id),
+        status="done" if event == "job.done" else "failed",
+        audio_duration_sec=float(dur) if dur is not None else None,
+        processing_sec=proc_sec,
+        stage_b_used=bool(job.stage_b_params),
+        doc_id=doc_id,
+        error=error,
+        finished_at=job.finished_at or time.time(),
+    )
+    webhook_dispatcher.enqueue(job.webhook_url, event, payload)
 
 
 def _on_job_done_meter(job: JobRecord, result: Dict[str, Any]) -> None:
@@ -478,6 +648,11 @@ def _on_job_done_meter(job: JobRecord, result: Dict[str, Any]) -> None:
         result=result,
         stage_b_used=bool(job.stage_b_params),
     )
+    _emit_job_webhook(job, "job.done", result, error="")
+
+
+def _on_job_failed_webhook(job: JobRecord, err_msg: str) -> None:
+    _emit_job_webhook(job, "job.failed", None, error=err_msg)
 
 
 job_queue = InMemoryJobQueue(
@@ -485,7 +660,34 @@ job_queue = InMemoryJobQueue(
     stage_b_runner=_run_stage_b_job,
     error_sanitizer=phi_vault.sanitize_error,
     on_job_done=_on_job_done_meter,
+    on_job_failed=_on_job_failed_webhook,
 )
+
+
+class CreateS3JobRequest(BaseModel):
+    s3_key: str
+    doctor_id: str = "GENERAL_v2"
+    model_id: str = ""
+    filename: str = ""
+    duration_sec: Optional[float] = None
+    size_bytes: Optional[int] = None
+    priority: str = "auto"
+    lane: Optional[str] = None
+    decode_mode: str = "accurate"
+    template_id: str = ""
+    template_s3_key: str = ""
+    run_smart_review: bool = True
+    smart_review_mode: str = "apply_patches"
+    apply_template_defaults: bool = True
+    allow_base_fallback: bool = False
+    apply_postprocess: bool = True
+    rewrite_commands: bool = True
+    normalize_dates: bool = True
+    apply_lexicon: bool = True
+    patient_meta: Dict[str, Any] = Field(default_factory=dict)
+    webhook_url: Optional[str] = None
+    client_job_ref: str = ""
+    batch_id: str = ""
 
 
 class GenerateDocumentRequest(BaseModel):
@@ -644,67 +846,175 @@ def job_queue_metrics(client: ApiClient = Depends(require_api_client)):
     return job_queue.metrics()
 
 
+def _resolve_json_lane(priority_or_lane: str, duration_sec: Optional[float], size_bytes: int) -> tuple[str, str]:
+    p = (priority_or_lane or "auto").strip().lower()
+    if p in ("fast", "long", "bulk"):
+        return p, "explicit_priority"
+    if duration_sec is not None and duration_sec > 0:
+        max_sec = float(os.environ.get("SCRIBIN_FAST_LANE_MAX_SEC", "300.0") or 300.0)
+        return ("fast" if duration_sec <= max_sec else "long"), "duration_field"
+    max_mb = float(os.environ.get("SCRIBIN_FAST_LANE_MAX_MB", "5.0") or 5.0)
+    return ("fast" if size_bytes <= int(max_mb * 1024 * 1024) else "long"), "size_fallback"
+
+
+def _as_bool_form(val: Any, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
 @app.post("/v1/jobs", status_code=202)
 async def create_transcription_job(
-    file: UploadFile = File(...),
-    doctor_id: str = Form("GENERAL_v2"),
-    apply_postprocess: bool = Form(True),
-    rewrite_commands: bool = Form(True),
-    normalize_dates: bool = Form(True),
-    apply_lexicon: bool = Form(True),
-    allow_base_fallback: bool = Form(False),
-    decode_mode: str = Form("accurate"),
-    lane: str = Form("auto"),
-    template_id: str = Form(""),
-    run_smart_review: bool = Form(True),
-    smart_review_mode: str = Form("apply_patches"),
-    apply_template_defaults: bool = Form(True),
-    patient_meta: str = Form("{}"),
+    request: Request,
     client: ApiClient = Depends(require_api_client),
 ):
-    eff_doctor = doctor_id.strip() or "GENERAL_v2"
-    client.check_doctor_allowed(eff_doctor)
-    suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
-    if suffix == ".ds2":
-        raise HTTPException(
-            status_code=400,
-            detail="Proprietary .ds2 (Olympus DSS Pro) is not supported by standard ffmpeg. Please export to .wav, .m4a, or .dss via Olympus ODMS or Express Scribe first.",
-        )
-    if suffix not in ALLOWED_EXTS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported audio format '{suffix}'. Allowed: {sorted(ALLOWED_EXTS)}",
-        )
-
-    parsed_meta: Dict[str, Any] = {}
-    if patient_meta and patient_meta.strip():
-        try:
-            loaded_meta = json.loads(patient_meta)
-            if isinstance(loaded_meta, dict):
-                parsed_meta = loaded_meta
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=400, detail="patient_meta must be valid JSON object.") from exc
-
+    content_type = (request.headers.get("content-type") or "").lower()
     max_audio_bytes = get_max_upload_bytes("SCRIBIN_MAX_AUDIO_UPLOAD_MB", 50.0)
-    tmp_path, size_bytes = await _stream_upload_to_tempfile(file, suffix, max_audio_bytes, label="audio file")
-    job_lane, duration_sec, lane_reason = await asyncio.to_thread(
-        classify_lane,
-        tmp_path,
-        size_bytes,
-        lane,
+    ds2_msg = (
+        "Proprietary .ds2 (Olympus DSS Pro) is not supported by standard ffmpeg. "
+        "Please export to .wav, .m4a, or .dss via Olympus ODMS or Express Scribe first."
     )
 
-    sr_mode = (smart_review_mode or "apply_patches").strip().lower()
-    if sr_mode not in ("apply_patches", "suggest"):
-        raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+    tmp_path: Optional[str] = None
+    s3_key: Optional[str] = None
+    template_s3_key = ""
+    webhook_url: Optional[str] = None
+    client_job_ref = ""
+    batch_id = ""
+    effective_model_id = ""
+
+    if "application/json" in content_type:
+        try:
+            body_raw = await request.json()
+            req = CreateS3JobRequest.model_validate(body_raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON job payload: {phi_vault.sanitize_error(exc)}") from exc
+
+        s3_key = _validate_tenant_s3_key(req.s3_key, client.tenant_slug, kind="audio")
+        if req.template_s3_key.strip():
+            template_s3_key = _validate_tenant_s3_key(req.template_s3_key, client.tenant_slug, kind="templates")
+
+        eff_doctor = req.doctor_id.strip() or "GENERAL_v2"
+        effective_model_id = req.model_id.strip() or eff_doctor
+        client.check_doctor_allowed(effective_model_id)
+
+        s3_suffix = Path(s3_key).suffix.lower()
+        fn_suffix = Path(req.filename).suffix.lower() if req.filename.strip() else ""
+        if s3_suffix == ".ds2" or fn_suffix == ".ds2":
+            raise HTTPException(status_code=400, detail=ds2_msg)
+        if s3_suffix not in ALLOWED_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported audio format '{s3_suffix}'. Allowed: {sorted(ALLOWED_EXTS)}",
+            )
+
+        if req.webhook_url and req.webhook_url.strip():
+            ok_url, reason = validate_webhook_url(req.webhook_url.strip())
+            if not ok_url:
+                raise HTTPException(status_code=400, detail=reason)
+            webhook_url = req.webhook_url.strip()
+
+        bucket = os.environ.get("SCRIBIN_S3_BUCKET", "").strip()
+        if not bucket:
+            raise HTTPException(status_code=503, detail="SCRIBIN_S3_BUCKET is not configured on this server.")
+        try:
+            head = await asyncio.to_thread(_get_scribin_s3_client().head_object, Bucket=bucket, Key=s3_key)
+        except Exception as exc:
+            err_code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+            if err_code in ("404", "NoSuchKey", "NotFound"):
+                raise HTTPException(status_code=404, detail="Audio object not found in S3.") from exc
+            raise HTTPException(status_code=502, detail=f"S3 head_object failed: {phi_vault.sanitize_error(exc)}") from exc
+
+        size_bytes = int(head.get("ContentLength") or 0)
+        if size_bytes <= 0:
+            raise HTTPException(status_code=400, detail="Audio object in S3 is empty.")
+        if size_bytes > max_audio_bytes:
+            limit_mb = round(max_audio_bytes / (1024 * 1024), 2)
+            raise HTTPException(status_code=413, detail=f"Audio object exceeds maximum allowed size ({limit_mb} MB).")
+
+        duration_sec = float(req.duration_sec) if (req.duration_sec is not None and req.duration_sec > 0) else None
+        prio_hint = req.priority if req.priority and req.priority.strip().lower() != "auto" else (req.lane or "auto")
+        job_lane, lane_reason = _resolve_json_lane(prio_hint, duration_sec, size_bytes)
+        sr_mode = (req.smart_review_mode or "apply_patches").strip().lower()
+        if sr_mode not in ("apply_patches", "suggest"):
+            raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+
+        filename = req.filename.strip() or Path(s3_key).name
+        parsed_meta = _normalize_patient_meta(req.patient_meta)
+        template_id = req.template_id.strip()
+        run_smart_review = bool(req.run_smart_review)
+        apply_template_defaults = bool(req.apply_template_defaults)
+        apply_postprocess = bool(req.apply_postprocess)
+        rewrite_commands = bool(req.rewrite_commands)
+        normalize_dates = bool(req.normalize_dates)
+        apply_lexicon = bool(req.apply_lexicon)
+        allow_base_fallback = bool(req.allow_base_fallback)
+        decode_mode = req.decode_mode
+        client_job_ref = req.client_job_ref.strip()
+        batch_id = req.batch_id.strip()
+    else:
+        form = await request.form()
+        file_obj = form.get("file")
+        if file_obj is None or not hasattr(file_obj, "read"):
+            raise HTTPException(status_code=400, detail="Missing uploaded audio file field 'file'.")
+        file: UploadFile = file_obj  # type: ignore[assignment]
+        eff_doctor = str(form.get("doctor_id") or "GENERAL_v2").strip() or "GENERAL_v2"
+        effective_model_id = eff_doctor
+        client.check_doctor_allowed(effective_model_id)
+
+        suffix = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
+        if suffix == ".ds2":
+            raise HTTPException(status_code=400, detail=ds2_msg)
+        if suffix not in ALLOWED_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported audio format '{suffix}'. Allowed: {sorted(ALLOWED_EXTS)}",
+            )
+
+        patient_meta_raw = str(form.get("patient_meta") or "{}")
+        parsed_meta = {}
+        if patient_meta_raw.strip():
+            try:
+                loaded_meta = json.loads(patient_meta_raw)
+                if isinstance(loaded_meta, dict):
+                    parsed_meta = _normalize_patient_meta(loaded_meta)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail="patient_meta must be valid JSON object.") from exc
+
+        tmp_path, size_bytes = await _stream_upload_to_tempfile(file, suffix, max_audio_bytes, label="audio file")
+        lane_val = str(form.get("lane") or "auto")
+        job_lane, duration_sec, lane_reason = await asyncio.to_thread(
+            classify_lane,
+            tmp_path,
+            size_bytes,
+            lane_val,
+        )
+
+        sr_mode = str(form.get("smart_review_mode") or "apply_patches").strip().lower()
+        if sr_mode not in ("apply_patches", "suggest"):
+            raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+
+        filename = file.filename or f"mic_recording{suffix}"
+        template_id = str(form.get("template_id") or "").strip()
+        run_smart_review = _as_bool_form(form.get("run_smart_review"), True)
+        apply_template_defaults = _as_bool_form(form.get("apply_template_defaults"), True)
+        apply_postprocess = _as_bool_form(form.get("apply_postprocess"), True)
+        rewrite_commands = _as_bool_form(form.get("rewrite_commands"), True)
+        normalize_dates = _as_bool_form(form.get("normalize_dates"), True)
+        apply_lexicon = _as_bool_form(form.get("apply_lexicon"), True)
+        allow_base_fallback = _as_bool_form(form.get("allow_base_fallback"), False)
+        decode_mode = str(form.get("decode_mode") or "accurate")
 
     stage_b_params: Optional[Dict[str, Any]] = None
-    if template_id.strip() or run_smart_review:
+    if template_id or template_s3_key or run_smart_review:
         stage_b_params = {
-            "template_id": template_id.strip(),
-            "run_smart_review": bool(run_smart_review),
+            "template_id": template_id,
+            "template_s3_key": template_s3_key,
+            "run_smart_review": run_smart_review,
             "smart_review_mode": sr_mode,
-            "apply_template_defaults": bool(apply_template_defaults),
+            "apply_template_defaults": apply_template_defaults,
             "patient_meta": parsed_meta,
             "smart_review_model_id": "us.anthropic.claude-sonnet-5-5",
             "structurer_model_id": DEFAULT_BEDROCK_MODEL,
@@ -715,9 +1025,14 @@ async def create_transcription_job(
             tenant_slug=client.tenant_slug,
             client_id=client.client_id,
             doctor_id=eff_doctor,
+            model_id=effective_model_id,
             lane=job_lane,
-            filename=file.filename or f"mic_recording{suffix}",
+            filename=filename,
             audio_path=tmp_path,
+            s3_key=s3_key,
+            webhook_url=webhook_url,
+            client_job_ref=client_job_ref,
+            batch_id=batch_id,
             size_bytes=size_bytes,
             duration_sec=duration_sec,
             lane_reason=lane_reason,
@@ -751,6 +1066,8 @@ async def create_transcription_job(
         "lane": job.lane,
         "lane_reason": job.lane_reason,
         "duration_sec": job.duration_sec,
+        "doctor_id": job.doctor_id,
+        "model_id": job.model_id,
         "queue_position": status_info.get("queue_position", 1),
         "status_url": f"/v1/jobs/{job.job_id}",
         "events_url": f"/v1/jobs/{job.job_id}/events",
@@ -839,17 +1156,38 @@ def delete_job(job_id: str, client: ApiClient = Depends(require_api_client)):
     return {"status": "deleted", "job_id": job_id}
 
 
+@app.get("/api/templates")
+def get_tenant_templates(
+    doctor_id: str = Query(""),
+    client: ApiClient = Depends(require_api_client),
+):
+    """List built-in templates merged with ONLY available custom templates for (tenant_slug, doctor_id)."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    for item in list_templates(TEMPLATES_DIR):
+        tid = str(item.get("template_id") or "")
+        if tid:
+            merged[tid] = {**item, "source": "builtin"}
+
+    if not client.is_local_dev or doctor_id.strip():
+        tenant_dir = _client_templates_dir(client, doctor_id)
+        if tenant_dir.is_dir():
+            for item in list_templates(tenant_dir):
+                if item.get("available") is True:
+                    tid = str(item.get("template_id") or "")
+                    if tid:
+                        merged[tid] = {**item, "source": "custom"}
+
+    templates = sorted(merged.values(), key=lambda t: (0 if t.get("source") == "custom" else 1, str(t.get("display_name") or "")))
+    _log_api_event(client, "/api/templates", "GET", "ok")
+    return {"templates": templates}
+
+
 @app.post("/api/templates/upload")
 async def upload_template(
     file: UploadFile = File(...),
+    doctor_id: str = Form(""),
     client: ApiClient = Depends(require_api_client),
 ):
-    allow_shared = os.environ.get("SCRIBIN_ALLOW_CLIENT_TEMPLATE_UPLOAD", "").strip().lower() in ("1", "true", "yes")
-    if not client.is_local_dev and not allow_shared:
-        raise HTTPException(
-            status_code=403,
-            detail="Shared template uploads are disabled for multi-tenant API clients to prevent cross-tenant overwrite.",
-        )
     suffix = Path(file.filename or "").suffix.lower()
     if suffix != ".docx":
         raise HTTPException(status_code=400, detail="Custom templates must be uploaded as .docx files.")
@@ -858,22 +1196,32 @@ async def upload_template(
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded template file is empty.")
 
-    TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+    eff_dir = _client_templates_dir(client, doctor_id)
+    eff_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9 ._\-]", "_", Path(file.filename or "custom_template.docx").name)
-    cleaned_bytes, scrub_notes = scrub_docx_template_bytes(data)
-    target = TEMPLATES_DIR / safe_name
-    target.write_bytes(cleaned_bytes)
+    try:
+        cleaned_bytes, scrub_notes = scrub_docx_template_bytes(data)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid .docx archive.") from exc
+    target = eff_dir / safe_name
+    _atomic_write_bytes(target, cleaned_bytes)
     _cached_introspect.cache_clear()
 
     s3_synced = False
-    s3_bucket = os.environ.get("SCRIBIN_TEMPLATES_S3_BUCKET", "").strip()
+    s3_key = ""
+    s3_bucket = (
+        os.environ.get("SCRIBIN_TEMPLATES_S3_BUCKET", "").strip()
+        if client.is_local_dev
+        else (os.environ.get("SCRIBIN_S3_BUCKET", "").strip() or os.environ.get("SCRIBIN_TEMPLATES_S3_BUCKET", "").strip())
+    )
     if s3_bucket:
-        s3_prefix = os.environ.get("SCRIBIN_TEMPLATES_S3_PREFIX", "templates").strip().strip("/")
-        s3_key = f"{s3_prefix}/{safe_name}" if s3_prefix else safe_name
+        if client.is_local_dev and not doctor_id.strip():
+            s3_prefix = os.environ.get("SCRIBIN_TEMPLATES_S3_PREFIX", "templates").strip().strip("/")
+            s3_key = f"{s3_prefix}/{safe_name}" if s3_prefix else safe_name
+        else:
+            s3_key = f"tenants/{client.tenant_slug}/templates/{_safe_doctor_folder(doctor_id)}/{safe_name}"
         try:
-            import boto3
-
-            boto3.client("s3").put_object(
+            _get_scribin_s3_client().put_object(
                 Bucket=s3_bucket,
                 Key=s3_key,
                 Body=cleaned_bytes,
@@ -883,10 +1231,11 @@ async def upload_template(
         except Exception:
             s3_synced = False
 
-    reg = discover_templates(TEMPLATES_DIR)
+    reg = discover_templates(eff_dir)
     target_id = _slugify_key(target.stem)
     matched = next((s for s in reg.values() if s.filename.lower() == safe_name.lower()), reg.get(target_id))
     _log_api_event(client, "/api/templates/upload", "POST", "ok")
+    merged_list = get_tenant_templates(doctor_id=doctor_id, client=client)["templates"]
     return {
         "status": "uploaded",
         "template_id": matched.template_id if matched else target_id,
@@ -894,7 +1243,8 @@ async def upload_template(
         "sections": matched.sections if matched else [],
         "scrub_notes": scrub_notes,
         "s3_synced": s3_synced,
-        "templates": list_templates(TEMPLATES_DIR),
+        "s3_key": s3_key if s3_synced else "",
+        "templates": merged_list,
     }
 
 

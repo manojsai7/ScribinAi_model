@@ -311,6 +311,19 @@ async def _security_headers_middleware(request: Request, call_next):
     if request.url.path.startswith(("/api/", "/v1/")):
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["Pragma"] = "no-cache"
+        if resp.status_code in (401, 403, 404, 429):
+            try:
+                phi_vault.audit_logger.log_event(
+                    "API_ACCESS_DENIED",
+                    "auth_guard",
+                    meta={
+                        "endpoint": request.url.path,
+                        "method": request.method,
+                        "status_code": resp.status_code,
+                    },
+                )
+            except Exception:
+                pass
     if os.environ.get("SCRIBIN_ENABLE_HSTS", "").strip().lower() in ("1", "true", "yes"):
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return resp

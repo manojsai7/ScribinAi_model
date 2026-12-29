@@ -809,12 +809,6 @@ class TranscriberEngine:
         t0 = time.time()
         audio = decode_audio_16k(audio_path)
         audio_dur = round(len(audio) / SR, 2)
-        if audio_dur <= MAX_DIRECT_SEC:
-            chunks = vad_chunk_audio(audio, vad_model=None)
-        else:
-            vad_model = self._get_vad()
-            with self._vad_lock:
-                chunks = vad_chunk_audio(audio, vad_model=vad_model)
 
         loaded = self._load_backend(doctor_id, allow_base_fallback=allow_base_fallback)
         resolved_model_id = (
@@ -883,6 +877,12 @@ class TranscriberEngine:
                 raw_segments = []
 
         if not batched_done:
+            if audio_dur <= MAX_DIRECT_SEC:
+                chunks = vad_chunk_audio(audio, vad_model=None)
+            else:
+                vad_model = self._get_vad()
+                with self._vad_lock:
+                    chunks = vad_chunk_audio(audio, vad_model=vad_model)
             for idx, (s_sec, e_sec) in enumerate(chunks):
                 clip = audio[int(s_sec * SR) : int(e_sec * SR)]
                 if len(clip) == 0:

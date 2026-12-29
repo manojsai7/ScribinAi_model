@@ -505,3 +505,76 @@ def test_decode_overrides_from_scribinai_meta(tmp_path):
     assert seen_kw["beam_size"] == 5
     assert seen_kw["patience"] == 1.0
     assert seen_kw["no_repeat_ngram_size"] == 5
+
+
+def test_mixed_compute_type_coexistence_in_gpu_cache(tmp_path, monkeypatch):
+    """GENERAL_v2 (int8_bfloat16) and DC-22089_v4_dora (int8_float16) must coexist independently."""
+    for doc, overrides in (
+        (
+            "GENERAL_v2",
+            {
+                "compute_type": "int8_bfloat16",
+                "beam_size": 3,
+                "no_repeat_ngram_size": 6,
+                "patience": 1.5,
+                "temperature": [0.0, 0.2, 0.4],
+                "repetition_penalty": 1.0,
+                "without_timestamps": True,
+                "word_timestamps": False,
+            },
+        ),
+        (
+            "DC-22089_v4_dora",
+            {
+                "compute_type": "int8_float16",
+                "beam_size": 3,
+                "no_repeat_ngram_size": 5,
+                "patience": 1.0,
+                "temperature": [0.0, 0.2, 0.4],
+                "repetition_penalty": 1.0,
+            },
+        ),
+    ):
+        d = tmp_path / "ct2" / doc
+        d.mkdir(parents=True)
+        (d / "model.bin").write_bytes(b"weights")
+        (d / "scribinai_meta.json").write_text(
+            json.dumps({"doctor_id": doc, "decode_overrides": overrides}),
+            encoding="utf-8",
+        )
+
+    init_calls = []
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            init_calls.append((Path(source).name, kwargs.get("compute_type")))
+
+        def transcribe(self, audio, **kwargs):
+            return [], None
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = FakeWhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setattr(infer, "ensure_ct2_alignment_heads", lambda *a, **kw: False)
+    monkeypatch.setattr(infer, "ct2_has_alignment_heads", lambda *a, **kw: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: types.SimpleNamespace(total_memory=24 * 1024**3),
+    )
+
+    eng = infer.TranscriberEngine(models_root=tmp_path)
+    loaded_g = eng._load_backend("GENERAL_v2", allow_base_fallback=False)
+    loaded_d = eng._load_backend("DC-22089_v4_dora", allow_base_fallback=False)
+
+    assert len(eng._cache) == 2
+    assert init_calls == [("GENERAL_v2", "int8_bfloat16"), ("DC-22089_v4_dora", "int8_float16")]
+    assert loaded_g.compute_type == "int8_bfloat16"
+    assert loaded_g.decode_overrides["no_repeat_ngram_size"] == 6
+    assert loaded_g.decode_overrides["patience"] == 1.5
+    assert loaded_g.decode_overrides["without_timestamps"] is True
+    assert loaded_g.decode_overrides["word_timestamps"] is False
+    assert loaded_d.compute_type == "int8_float16"
+    assert loaded_d.decode_overrides["no_repeat_ngram_size"] == 5
+    assert loaded_d.decode_overrides["patience"] == 1.0

@@ -1,0 +1,23 @@
+[Unit]
+Description=ScribinAI GPU Transcription & Structuring API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/ScribinAi_model
+EnvironmentFile=/home/ubuntu/ScribinAi_model/.env
+ExecStart=/opt/pytorch/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/home/ubuntu/ScribinAi_model/outputs /tmp
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=scribin-api
+
+[Install]
+WantedBy=multi-user.target

@@ -54,3 +54,6 @@ runs/
 merged/
 ct2/
 quarantine_manifest.json
+
+# Local Netlify folder
+.netlify

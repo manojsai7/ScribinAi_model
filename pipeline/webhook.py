@@ -56,6 +56,16 @@ def _is_blocked_ip(addr: str) -> bool:
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so outbound webhooks cannot bypass SSRF host/IP checks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Webhook redirect blocked ({code})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def validate_webhook_url(url: str) -> Tuple[bool, str]:
     """Validate outbound webhook URL (HTTPS, optional host allowlist, SSRF IP block)."""
     raw = (url or "").strip()
@@ -241,6 +251,11 @@ class WebhookDispatcher:
         if not secret:
             logger.warning("SCRIBIN_WEBHOOK_SECRET not set; skipping webhook delivery_id=%s", delivery_id)
             return False, 0
+        # Re-validate target URL right before connect to close DNS-rebinding TOCTOU windows.
+        ok_url, reason = validate_webhook_url(url)
+        if not ok_url:
+            logger.warning("Webhook blocked by SSRF guard delivery_id=%s reason=%s", delivery_id, reason)
+            return False, 400
         ts = int(time.time())
         sig = sign_webhook_payload(secret, ts, raw_body)
         req = urllib.request.Request(
@@ -256,7 +271,7 @@ class WebhookDispatcher:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self._timeout_sec) as resp:
                 code = int(getattr(resp, "status", 200))
                 resp.read()
                 return (200 <= code < 300), code

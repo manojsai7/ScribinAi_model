@@ -336,13 +336,19 @@ def test_per_doctor_template_upload_and_isolation(monkeypatch: pytest.MonkeyPatc
         assert up_data["s3_key"].startswith(f"tenants/{slug_a}/templates/DC-22248/")
         uploaded_tid = up_data["template_id"]
 
-        # Same tenant + same doctor sees the custom template (available=True)
+        # Same tenant + same doctor sees the custom template (available=True) AND filename is returned for dedup
         r_list_same = tc.get("/api/templates?doctor_id=DC-22248", headers={"Authorization": f"Bearer {raw_a}"})
         assert r_list_same.status_code == 200
         ids_same = {t["template_id"]: t for t in r_list_same.json()["templates"]}
         assert uploaded_tid in ids_same
         assert ids_same[uploaded_tid]["source"] == "custom"
         assert ids_same[uploaded_tid]["available"] is True
+        assert ids_same[uploaded_tid]["filename"] == "Ortho Followup Custom.docx"
+
+        # Case-insensitive doctor_id lookup (dc-22248 -> DC-22248 on Linux)
+        r_list_lower = tc.get("/api/templates?doctor_id=dc-22248", headers={"Authorization": f"Bearer {raw_a}"})
+        assert r_list_lower.status_code == 200
+        assert uploaded_tid in {t["template_id"] for t in r_list_lower.json()["templates"]}
 
         # Same tenant + DIFFERENT doctor does NOT see DC-22248's custom template
         r_list_other_doc = tc.get("/api/templates?doctor_id=DC-22380", headers={"Authorization": f"Bearer {raw_a}"})
@@ -513,3 +519,181 @@ def test_fast_lane_cuts_ahead_of_bulk_without_starvation():
         assert sorted(order) == sorted([f"bulk:b{i}.m4a" for i in range(4)] + [f"fast:f{i}.m4a" for i in range(5)])
     finally:
         q.stop()
+
+
+# ---------------------------------------------------------------------------
+# 5. Patient meta camelCase aliases, safe DOCX output_filename & zero-PHI check
+# ---------------------------------------------------------------------------
+
+
+def test_patient_meta_camel_case_aliases_and_canonical_precedence():
+    norm = app_mod._normalize_patient_meta(
+        {
+            "patientName": "Jane Doe",
+            "patientLastName": "Legacy Last",
+            "patient_last_name": "Snake Last",
+            "patientDob": "1980-05-12",
+            "encounterDate": "2026-12-29",
+            "chart_number": "MRN-77",
+        }
+    )
+    assert norm["patient_name"] == "Jane Doe"
+    assert norm["dob"] == "1980-05-12"
+    assert norm["visit_date"] == "2026-12-29"
+    assert norm["record_number"] == "MRN-77"
+
+    # Fallback chain when patientName is absent
+    norm_last = app_mod._normalize_patient_meta({"patientLastName": "Okafor"})
+    assert norm_last["patient_name"] == "Okafor"
+    norm_snake = app_mod._normalize_patient_meta({"patient_last_name": "Smith"})
+    assert norm_snake["patient_name"] == "Smith"
+
+    # Canonical snake_case keys always take precedence over aliases
+    norm_canon = app_mod._normalize_patient_meta(
+        {
+            "patient_name": "Canonical Name",
+            "patientName": "Alias Name",
+            "dob": "1975-01-02",
+            "patientDob": "1999-12-31",
+            "visit_date": "2026-12-29",
+            "encounterDate": "2025-01-01",
+            "dos": "2024-01-01",
+        }
+    )
+    assert norm_canon["patient_name"] == "Canonical Name"
+    assert norm_canon["dob"] == "1975-01-02"
+    assert norm_canon["visit_date"] == "2026-12-29"
+
+
+def test_build_safe_docx_filename_sanitization_and_guards():
+    # Windows client path strips cleanly on any OS
+    assert (
+        app_mod._build_safe_docx_filename(r"C:\fakepath\visit.m4a", "Jane Doe", "doc_123")
+        == "AI_Jane_Doe_visit.docx"
+    )
+
+    # Path traversal in filename_hint is rejected
+    assert (
+        app_mod._build_safe_docx_filename("../../secret/visit.m4a", "Jane Doe", "doc_123")
+        == "AI_Jane_Doe_doc_123.docx"
+    )
+    assert app_mod._build_safe_docx_filename("../secret.m4a", "", "doc_123") == "doc_123.docx"
+
+    # Duplicate-name guard avoids repeating patient name already in stem
+    assert (
+        app_mod._build_safe_docx_filename("DC-22248_Jane-Doe_followup.m4a", "Jane Doe", "doc_123")
+        == "AI_DC-22248_Jane-Doe_followup.docx"
+    )
+
+    # AI_ prefix guard avoids double AI_AI_ prefix
+    assert (
+        app_mod._build_safe_docx_filename("AI_Jane_Doe_followup.m4a", "Jane Doe", "doc_123")
+        == "AI_Jane_Doe_followup.docx"
+    )
+    assert (
+        app_mod._build_safe_docx_filename("AI_visit_01.m4a", "", "doc_123")
+        == "AI_visit_01.docx"
+    )
+
+    # <= 180 char clamp preserves .docx suffix
+    clamped = app_mod._build_safe_docx_filename("S" * 220 + ".m4a", "VeryLongPatientName", "doc_123")
+    assert clamped.endswith(".docx")
+    assert len(clamped) <= 180
+
+
+def test_document_output_filename_and_zero_phi_webhook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    raw_a, _raw_b, _slug_a, _slug_b, keys = _two_tenant_keys()
+    _make_auth_env(monkeypatch, keys)
+    monkeypatch.setenv("SCRIBIN_ALLOW_FAKE_IN_PROD", "true")
+    monkeypatch.setenv("SCRIBIN_FAKE_LLM", "true")
+    monkeypatch.setattr(app_mod, "GENERATED_DIR", tmp_path / "generated")
+    monkeypatch.setattr(
+        app_mod,
+        "_get_prior_store",
+        lambda _c: app_mod.PriorDocStore(tmp_path / "prior_docs"),
+    )
+
+    with TestClient(app_mod.app) as tc:
+        r_gen = tc.post(
+            "/api/generate-document",
+            headers={"Authorization": f"Bearer {raw_a}"},
+            json={
+                "transcript": "Patient presents for follow-up. No known drug allergies.",
+                "template_id": "connecticut_followup_tel",
+                "doctor_id": "GENERAL_v2",
+                "use_bedrock": False,
+                "patient_meta": {
+                    "patientName": "Jane Doe",
+                    "patientDob": "1980-05-12",
+                    "encounterDate": "2026-12-29",
+                },
+            },
+        )
+        assert r_gen.status_code == 200, r_gen.text
+        data = r_gen.json()
+        assert data["output_filename"].startswith("AI_Jane_Doe_")
+        assert data["output_filename"].endswith(".docx")
+        assert len(data["output_filename"]) <= 180
+        assert data["docx_download_url"] == f"/api/download/{data['doc_id']}?fmt=docx"
+        assert "Jane" not in data["docx_download_url"]
+
+    # Stage B job populates document.output_filename while webhook payload stays zero-PHI
+    job = JobRecord(
+        job_id="job_stageb_name01",
+        tenant_slug="clinic_a_11111111",
+        client_id="clinic_a",
+        doctor_id="DC-22248",
+        model_id="GENERAL_v2",
+        lane="fast",
+        filename=r"C:\fakepath\visit_01.m4a",
+        audio_path=None,
+        s3_key="tenants/clinic_a_11111111/audio/visit_01.m4a",
+        size_bytes=128,
+        duration_sec=10.0,
+        lane_reason="explicit_priority",
+        stage_b_params={
+            "template_id": "connecticut_followup_tel",
+            "run_smart_review": False,
+            "patient_meta": {"patientName": "Jane Doe", "patientDob": "1980-05-12"},
+        },
+    )
+    with patch.object(app_mod, "structure_clinical_transcript") as mock_struct:
+        fake_structured = types.SimpleNamespace(
+            header={"patient_name": "Jane Doe"},
+            to_dict=lambda: {"header": {"patient_name": "Jane Doe"}, "sections": {}},
+            bedrock_error="",
+        )
+        mock_struct.return_value = fake_structured
+        with (
+            patch.object(app_mod, "validate_structured_document", return_value={"status": "ok", "warnings": []}),
+            patch.object(app_mod, "render_docx_bytes", return_value=_minimal_docx_bytes()),
+            patch.object(app_mod, "render_txt", return_value="Note text."),
+        ):
+            stage_b_out = app_mod._run_stage_b_job(job, {"clean_text": "No known drug allergies."})
+
+    doc_out = stage_b_out["document"]
+    assert doc_out["output_filename"] == "AI_Jane_Doe_visit_01.docx"
+    assert doc_out["docx_download_url"] == f"/api/download/{doc_out['doc_id']}?fmt=docx"
+
+    wh_payload = build_webhook_payload(
+        event="job.done",
+        delivery_id="dlv_phi_check",
+        job_id=job.job_id,
+        client_job_ref="",
+        batch_id="",
+        tenant_slug=job.tenant_slug,
+        doctor_id=job.doctor_id,
+        resolved_model_id="GENERAL_v2",
+        status="done",
+        audio_duration_sec=10.0,
+        processing_sec=0.5,
+        stage_b_used=True,
+        doc_id=doc_out["doc_id"],
+        error="",
+        finished_at=1700000005.0,
+    )
+    wh_serialized = json.dumps(wh_payload).lower()
+    assert "jane" not in wh_serialized
+    assert "doe" not in wh_serialized
+    assert "1980-05-12" not in wh_serialized
+    assert "output_filename" not in wh_payload

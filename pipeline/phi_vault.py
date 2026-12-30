@@ -388,12 +388,7 @@ _PAT_PHONE_LABELED_RAW = re.compile(
     r"(\+?\d{10,13}|\d{3}[-. /\t]\d{4})(?!\d)",
     re.I,
 )
-_PAT_RESIDUAL_PHI = (
-    ("EMAIL", _PAT_EMAIL),
-    ("SSN", _PAT_SSN),
-    ("PHONE", _PAT_PHONE),
-    ("PHONE_LABELED", _PAT_PHONE_LABELED_RAW),
-)
+# (_PAT_RESIDUAL_PHI is defined below after _PAT_ID_MRN and all identifier regexes.)
 
 # Dates: 4-part malformed dates, consistent-separator numeric dates, ISO dates, month-name dates, month+year
 _PAT_DATE_4PART = re.compile(r"(?<![A-Za-z\d/-])\d{1,2}([/-])\d{1,2}\1\d{1,2}\1\d{2,4}(?![\d/-])")
@@ -554,17 +549,34 @@ def _find_presidio_person_phone_spans(text: str) -> List[Tuple[int, int, str]]:
         return []
 
 
+_PAT_RESIDUAL_PHI = (
+    ("EMAIL", _PAT_EMAIL),
+    ("SSN", _PAT_SSN),
+    ("SSN", _PAT_SSN_LABELED),
+    ("PHONE", _PAT_PHONE),
+    ("PHONE_LABELED", _PAT_PHONE_LABELED_RAW),
+    ("FAX", _PAT_FAX),
+    ("URL", _PAT_URL),
+    ("IP", _PAT_IPV4),
+    ("MRN", _PAT_ID_MRN),
+)
+
+
 def detect_residual_phi(text: str) -> List[str]:
     """Fail-closed check returning residual PHI category names if obvious unredacted identifiers remain."""
     if not text:
         return []
     hits: List[str] = []
+    seen: Set[str] = set()
     for cat, pat in _PAT_RESIDUAL_PHI:
+        if cat in seen:
+            continue
         for m in pat.finditer(text):
             val = m.group(0)
             if VAULT_TOKEN_RE.fullmatch(val.strip()):
                 continue
             hits.append(cat)
+            seen.add(cat)
             break
     return hits
 

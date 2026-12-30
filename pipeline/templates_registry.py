@@ -478,13 +478,28 @@ def _scrub_header_sdt_ins_dates(txt: str, filename: str) -> Tuple[str, int]:
     return out_txt, total_cleared
 
 
+_MAX_DOCX_ENTRIES = 250
+_MAX_DOCX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB
+_MAX_DOCX_COMPRESS_RATIO = 100
+
+
 def scrub_docx_template_bytes(raw_bytes: bytes) -> Tuple[bytes, List[str]]:
     """Strip Word <w:smartTag> dates, header <w:sdt>/<w:ins> dates, comments XML, and hidden runs from template XML."""
     notes: List[str] = []
     src = io.BytesIO(raw_bytes)
     dst = io.BytesIO()
     with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
-        for item in zin.infolist():
+        infos = zin.infolist()
+        if len(infos) > _MAX_DOCX_ENTRIES:
+            raise ValueError(f"DOCX archive has too many entries ({len(infos)} > {_MAX_DOCX_ENTRIES}).")
+        total_uncompressed = 0
+        for item in infos:
+            total_uncompressed += max(0, int(item.file_size))
+            if total_uncompressed > _MAX_DOCX_UNCOMPRESSED_BYTES:
+                raise ValueError("DOCX uncompressed content exceeds safety limit.")
+            if item.compress_size > 0 and item.file_size > item.compress_size * _MAX_DOCX_COMPRESS_RATIO:
+                raise ValueError("DOCX entry compression ratio exceeds safety limit.")
+        for item in infos:
             if re.match(r"^word/comments.*\.xml$", item.filename, re.IGNORECASE):
                 notes.append(f"Removed comments XML {item.filename}")
                 continue
@@ -1283,6 +1298,7 @@ def list_templates(templates_dir: Path = TEMPLATES_DIR) -> List[Dict[str, object
         out.append({
             "template_id": spec.template_id,
             "display_name": spec.display_name,
+            "filename": spec.filename,
             "title": spec.title,
             "kind": spec.kind,
             "available": spec.path(templates_dir).is_file(),

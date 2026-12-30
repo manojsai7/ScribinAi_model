@@ -1569,6 +1569,10 @@ def structure_clinical_transcript(
             residual_phi = set(detect_residual_phi(redacted_text))
             if redacted_prior:
                 residual_phi.update(detect_residual_phi(json.dumps(redacted_prior, ensure_ascii=False)))
+            if redacted_low_conf:
+                residual_phi.update(detect_residual_phi(json.dumps(redacted_low_conf, ensure_ascii=False)))
+            if redacted_asr_flags:
+                residual_phi.update(detect_residual_phi(json.dumps(redacted_asr_flags, ensure_ascii=False)))
             if residual_phi:
                 bedrock_err = f"phi_residual_detected:{','.join(sorted(residual_phi))}"
                 model_used = "blocked_residual_phi"
@@ -1720,6 +1724,10 @@ def structure_clinical_transcript(
                 try:
                     redacted_uncovered = vault.redact_value(session_id, uncovered)
                     redacted_issues = vault.redact_value(session_id, issues)
+                    repair_residual = set(detect_residual_phi(json.dumps(redacted_uncovered, ensure_ascii=False)))
+                    repair_residual.update(detect_residual_phi(json.dumps(redacted_issues, ensure_ascii=False)))
+                    if repair_residual:
+                        raise RuntimeError(f"phi_residual_detected:{','.join(sorted(repair_residual))}")
                     repair_prompt = (
                         usr_p
                         + "\n\nVERIFICATION REPAIR NEEDED:\n"

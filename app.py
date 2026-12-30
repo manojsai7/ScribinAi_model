@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import posixpath
 import re
 import socket
 import tempfile
@@ -103,7 +104,12 @@ def _client_gen_dir(client: ApiClient) -> Path:
 
 def _safe_doctor_folder(doctor_id: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._\-]", "_", (doctor_id or "").strip()).strip("._-")
-    return cleaned[:64] if cleaned else "_shared"
+    if not cleaned:
+        return "_shared"
+    # Normalize doctor codes case-insensitively on Linux (e.g. dc-22248 -> DC-22248)
+    if re.fullmatch(r"[A-Za-z]{1,6}-\d+", cleaned):
+        cleaned = cleaned.upper()
+    return cleaned[:64]
 
 
 def _client_templates_dir(client: ApiClient, doctor_id: str = "") -> Path:
@@ -143,12 +149,101 @@ def _normalize_patient_meta(raw_meta: Any) -> Dict[str, str]:
         if not ks or not vs:
             continue
         out[ks] = vs
+    lower_lookup: Dict[str, str] = {}
+    for k, v in out.items():
+        kl = k.lower()
+        if kl not in lower_lookup:
+            lower_lookup[kl] = v
+
+    def _first_nonempty(*keys: str) -> str:
+        for key in keys:
+            if out.get(key):
+                return out[key]
+        for key in keys:
+            val = lower_lookup.get(key.lower())
+            if val:
+                return val
+        return ""
+
     # Normalize client aliases cleanly for PhiVault, structurer, prior_docs, and docx_renderer
-    if "dos" in out and "visit_date" not in out:
-        out["visit_date"] = out["dos"]
-    if "chart_number" in out and "record_number" not in out:
-        out["record_number"] = out["chart_number"]
+    def _iso_to_us(val: str) -> str:
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(val or "").strip())
+        return f"{m.group(2)}/{m.group(3)}/{m.group(1)}" if m else str(val or "").strip()
+
+    if not out.get("patient_name"):
+        resolved_name = _first_nonempty("patient_name", "patientName", "patientLastName", "patient_last_name")
+        if resolved_name:
+            out["patient_name"] = resolved_name
+    if not out.get("dob"):
+        resolved_dob = _first_nonempty("dob", "patientDob")
+        if resolved_dob:
+            out["dob"] = resolved_dob
+    if not out.get("visit_date"):
+        resolved_visit_date = _first_nonempty("visit_date", "dos", "encounterDate")
+        if resolved_visit_date:
+            out["visit_date"] = resolved_visit_date
+    if not out.get("doi"):
+        resolved_doi = _first_nonempty("doi", "dateOfInjury", "date_of_injury")
+        if resolved_doi:
+            out["doi"] = resolved_doi
+    if not out.get("record_number"):
+        resolved_record = _first_nonempty("record_number", "chart_number", "chartNumber")
+        if resolved_record:
+            out["record_number"] = resolved_record
+    for dk in ("dob", "visit_date", "doi"):
+        if out.get(dk):
+            out[dk] = _iso_to_us(out[dk])
     return out
+
+
+def _build_safe_docx_filename(
+    filename_hint: str,
+    patient_name: str,
+    doc_id: str,
+    ext: str = "docx",
+) -> str:
+    safe_ext = re.sub(r"[^A-Za-z0-9]+", "", str(ext or "docx").lstrip(".")) or "docx"
+    safe_doc_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(doc_id or "")).strip("_") or "document"
+
+    raw_hint = re.sub(r"[\x00-\x1f\x7f]+", "", str(filename_hint or "").replace("\\", "/")).strip()
+    hint_parts = [p for p in raw_hint.split("/") if p]
+    if not raw_hint or ".." in hint_parts:
+        safe_stem = ""
+    else:
+        base_hint = posixpath.basename(raw_hint.rstrip("/"))
+        if base_hint in ("", ".", ".."):
+            safe_stem = ""
+        else:
+            stem = posixpath.splitext(base_hint)[0]
+            safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("_")
+
+    raw_patient = re.sub(r"[\x00-\x1f\x7f/\\]+", " ", str(patient_name or "")).replace("..", " ").strip()
+    safe_patient = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_patient).strip("_")
+
+    if safe_patient:
+        norm_patient = re.sub(r"[_-]+", "", safe_patient).lower()
+        norm_stem = re.sub(r"[_-]+", "", safe_stem).lower()
+        if not safe_stem:
+            base_name = f"AI_{safe_patient}_{safe_doc_id}"
+        elif norm_patient and norm_patient not in norm_stem:
+            base_name = f"AI_{safe_patient}_{safe_stem}"
+        elif safe_stem.lower().startswith("ai_"):
+            base_name = safe_stem
+        else:
+            base_name = f"AI_{safe_stem}"
+    elif safe_stem:
+        if safe_stem.lower().startswith("ai_"):
+            base_name = safe_stem
+        else:
+            base_name = f"AI_{safe_stem}"
+    else:
+        base_name = safe_doc_id
+
+    suffix = f".{safe_ext}"
+    max_base_len = max(1, 180 - len(suffix))
+    if len(base_name) > max_base_len:
+        base_name = base_name[:max_base_len].rstrip("_-") or safe_doc_id[:max_base_len]
+    return f"{base_name}{suffix}"
 
 
 def _get_scribin_s3_client():
@@ -521,8 +616,12 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
     transcript = str(stage_a_result.get("clean_text") or "")
     out: Dict[str, Any] = {}
     client = ApiClient(client_id=job.client_id)
-    patient_meta = _normalize_patient_meta(sb.get("patient_meta") or {})
+    fn_meta = stage_a_result.get("filename_meta") if isinstance(stage_a_result.get("filename_meta"), dict) else {}
+    raw_explicit_meta = sb.get("patient_meta") if isinstance(sb.get("patient_meta"), dict) else {}
+    merged_meta = {**fn_meta, **{k: v for k, v in raw_explicit_meta.items() if v is not None and str(v).strip() != ""}}
+    patient_meta = _normalize_patient_meta(merged_meta)
 
+    b1_blocked_phi = False
     if sb.get("run_smart_review"):
         sr_mode = str(sb.get("smart_review_mode") or "apply_patches").strip().lower()
         try:
@@ -540,16 +639,31 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
                 n_best_hypotheses=stage_a_result.get("n_best_segments") or [],
             )
             out["smart_review"] = sr
-            if sr.get("mode") == "apply_patches" and sr.get("repaired_text"):
+            if sr.get("model_id") == "blocked_residual_phi":
+                b1_blocked_phi = True
+            elif sr.get("mode") == "apply_patches" and sr.get("repaired_text"):
                 transcript = str(sr["repaired_text"])
         except Exception as exc:
-            safe_err = phi_vault.sanitize_error(exc)
+            err_sid = phi_vault.create_session()
+            try:
+                if patient_meta:
+                    phi_vault.redact_text(err_sid, "", patient_meta=patient_meta)
+                safe_err = phi_vault.sanitize_error(exc, session_id=err_sid)
+            finally:
+                phi_vault.purge_session(err_sid)
             logger.warning("Auto Smart Review failed (returning Stage A transcript cleanly): %s", safe_err)
             out["smart_review_error"] = safe_err
 
     raw_template_id = str(sb.get("template_id") or "").strip()
     template_s3_key = str(sb.get("template_s3_key") or "").strip()
-    if raw_template_id or template_s3_key:
+    if b1_blocked_phi and (raw_template_id or template_s3_key):
+        logger.warning("Skipping Stage B2 structuring because Stage B1 blocked residual PHI.")
+        out["document_error"] = "blocked_residual_phi"
+    elif (raw_template_id or template_s3_key) and job.status != "cancelled":
+        try:
+            job_queue.mark_stage(job.job_id, "structuring")
+        except Exception:
+            pass
         eff_templates_dir, template_id = _resolve_stage_b_templates(
             client, job.doctor_id, raw_template_id, template_s3_key
         )
@@ -585,13 +699,22 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
         finally:
             phi_vault.purge_session(phi_sid)
 
+        if job.status == "cancelled":
+            return out
+
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
         out_dir = _client_gen_dir(client)
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"{doc_id}.docx").write_bytes(docx_bytes)
-        (out_dir / f"{doc_id}.txt").write_text(txt_str, encoding="utf-8")
+        _atomic_write_bytes(out_dir / f"{doc_id}.docx", docx_bytes)
+        _atomic_write_bytes(out_dir / f"{doc_id}.txt", txt_str.encode("utf-8"))
+        output_filename = _build_safe_docx_filename(
+            job.filename,
+            str(structured.header.get("patient_name") or patient_meta.get("patient_name") or ""),
+            doc_id,
+        )
         out["document"] = {
             "doc_id": doc_id,
+            "output_filename": output_filename,
             "structured": structured.to_dict(),
             "validation": validation,
             "bedrock_fallback_used": bool(getattr(structured, "bedrock_error", "")),
@@ -984,17 +1107,25 @@ async def create_transcription_job(
                 raise HTTPException(status_code=400, detail="patient_meta must be valid JSON object.") from exc
 
         tmp_path, size_bytes = await _stream_upload_to_tempfile(file, suffix, max_audio_bytes, label="audio file")
-        lane_val = str(form.get("lane") or "auto")
-        job_lane, duration_sec, lane_reason = await asyncio.to_thread(
-            classify_lane,
-            tmp_path,
-            size_bytes,
-            lane_val,
-        )
+        try:
+            lane_val = str(form.get("lane") or "auto")
+            job_lane, duration_sec, lane_reason = await asyncio.to_thread(
+                classify_lane,
+                tmp_path,
+                size_bytes,
+                lane_val,
+            )
 
-        sr_mode = str(form.get("smart_review_mode") or "apply_patches").strip().lower()
-        if sr_mode not in ("apply_patches", "suggest"):
-            raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+            sr_mode = str(form.get("smart_review_mode") or "apply_patches").strip().lower()
+            if sr_mode not in ("apply_patches", "suggest"):
+                raise HTTPException(status_code=400, detail="smart_review_mode must be 'apply_patches' or 'suggest'.")
+        except BaseException:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
 
         filename = file.filename or f"mic_recording{suffix}"
         template_id = str(form.get("template_id") or "").strip()
@@ -1149,9 +1280,24 @@ async def stream_job_events(job_id: str, request: Request, client: ApiClient = D
 def delete_job(job_id: str, client: ApiClient = Depends(require_api_client)):
     if not SAFE_ID_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job ID.")
+    doc_id_to_remove: Optional[str] = None
+    existing = job_queue.get_result(job_id, client.tenant_slug)
+    if existing is not None and existing[0] == "done" and isinstance(existing[1], dict):
+        doc_obj = existing[1].get("document")
+        if isinstance(doc_obj, dict) and isinstance(doc_obj.get("doc_id"), str):
+            doc_id_to_remove = doc_obj["doc_id"].strip()
     ok = job_queue.delete(job_id, client.tenant_slug)
     if ok is None:
         raise HTTPException(status_code=404, detail="Job not found.")
+    if doc_id_to_remove and SAFE_ID_RE.match(doc_id_to_remove):
+        gen_dir = _client_gen_dir(client).resolve()
+        for ext in ("docx", "txt"):
+            cand = (gen_dir / f"{doc_id_to_remove}.{ext}").resolve()
+            if cand.is_relative_to(gen_dir) and cand.is_file():
+                try:
+                    cand.unlink()
+                except OSError:
+                    pass
     _log_api_event(client, "/v1/jobs", "DELETE", "ok")
     return {"status": "deleted", "job_id": job_id}
 
@@ -1221,12 +1367,19 @@ async def upload_template(
         else:
             s3_key = f"tenants/{client.tenant_slug}/templates/{_safe_doctor_folder(doctor_id)}/{safe_name}"
         try:
-            _get_scribin_s3_client().put_object(
-                Bucket=s3_bucket,
-                Key=s3_key,
-                Body=cleaned_bytes,
-                ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
+            put_kw: Dict[str, Any] = {
+                "Bucket": s3_bucket,
+                "Key": s3_key,
+                "Body": cleaned_bytes,
+                "ContentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            }
+            kms_key = os.environ.get("SCRIBIN_KMS_KEY_ID", "").strip()
+            if kms_key:
+                put_kw["ServerSideEncryption"] = "aws:kms"
+                put_kw["SSEKMSKeyId"] = kms_key
+            else:
+                put_kw["ServerSideEncryption"] = "AES256"
+            _get_scribin_s3_client().put_object(**put_kw)
             s3_synced = True
         except Exception:
             s3_synced = False
@@ -1308,16 +1461,17 @@ def generate_document(
         raise HTTPException(status_code=400, detail="Transcript text is empty.")
 
     _cleanup_expired_session_artifacts()
+    patient_meta = _normalize_patient_meta(req.patient_meta)
     tenant_prior = _get_prior_store(client)
     phi_sid = phi_vault.create_session()
     try:
         # Pre-seed patient_meta values into vault so even early-stage errors scrub them
-        if req.patient_meta:
-            phi_vault.redact_text(phi_sid, "", patient_meta=req.patient_meta)
+        if patient_meta:
+            phi_vault.redact_text(phi_sid, "", patient_meta=patient_meta)
         structured = structure_clinical_transcript(
             req.transcript,
             req.template_id,
-            patient_meta=req.patient_meta,
+            patient_meta=patient_meta,
             prior_store=tenant_prior,
             explicit_prior_doc_id=req.explicit_prior_doc_id,
             apply_template_defaults=req.apply_template_defaults,
@@ -1356,9 +1510,15 @@ def generate_document(
     (out_dir / f"{doc_id}.txt").write_text(txt_str, encoding="utf-8")
     _log_api_event(client, "/api/generate-document", "POST", "ok")
 
+    output_filename = _build_safe_docx_filename(
+        "",
+        str(patient_meta.get("patient_name") or structured.header.get("patient_name") or ""),
+        doc_id,
+    )
     bedrock_err = getattr(structured, "bedrock_error", "") or ""
     return {
         "doc_id": doc_id,
+        "output_filename": output_filename,
         "structured": structured.to_dict(),
         "validation": validation,
         "bedrock_fallback_used": bool(bedrock_err),

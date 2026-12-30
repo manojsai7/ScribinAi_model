@@ -660,6 +660,10 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
         logger.warning("Skipping Stage B2 structuring because Stage B1 blocked residual PHI.")
         out["document_error"] = "blocked_residual_phi"
     elif (raw_template_id or template_s3_key) and job.status != "cancelled":
+        try:
+            job_queue.mark_stage(job.job_id, "structuring")
+        except Exception:
+            pass
         eff_templates_dir, template_id = _resolve_stage_b_templates(
             client, job.doctor_id, raw_template_id, template_s3_key
         )

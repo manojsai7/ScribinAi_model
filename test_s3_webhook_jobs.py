@@ -214,7 +214,7 @@ def test_patient_meta_alias_normalization():
     norm = app_mod._normalize_patient_meta(
         {"patient_name": "Test Patient", "dos": "2026-12-29", "chart_number": "MRN-42", "empty": "  ", "none": None}
     )
-    assert norm["visit_date"] == "2026-12-29"
+    assert norm["visit_date"] == "12/29/2026"
     assert norm["record_number"] == "MRN-42"
     assert "empty" not in norm
     assert "none" not in norm
@@ -538,8 +538,8 @@ def test_patient_meta_camel_case_aliases_and_canonical_precedence():
         }
     )
     assert norm["patient_name"] == "Jane Doe"
-    assert norm["dob"] == "1980-05-12"
-    assert norm["visit_date"] == "2026-12-29"
+    assert norm["dob"] == "05/12/1980"
+    assert norm["visit_date"] == "12/29/2026"
     assert norm["record_number"] == "MRN-77"
 
     # Fallback chain when patientName is absent
@@ -561,8 +561,8 @@ def test_patient_meta_camel_case_aliases_and_canonical_precedence():
         }
     )
     assert norm_canon["patient_name"] == "Canonical Name"
-    assert norm_canon["dob"] == "1975-01-02"
-    assert norm_canon["visit_date"] == "2026-12-29"
+    assert norm_canon["dob"] == "01/02/1975"
+    assert norm_canon["visit_date"] == "12/29/2026"
 
 
 def test_build_safe_docx_filename_sanitization_and_guards():

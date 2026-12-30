@@ -59,6 +59,8 @@ class JobQueueBackend(Protocol):
         batch_id: str = "",
     ) -> "JobRecord": ...
 
+    def mark_stage(self, job_id: str, stage: str) -> None: ...
+
     def get_status(self, job_id: str, tenant_slug: str) -> Optional[Dict[str, Any]]: ...
 
     def get_result(self, job_id: str, tenant_slug: str) -> Optional[Tuple[str, Any]]: ...
@@ -118,6 +120,51 @@ class JobRecord:
             end_t = self.finished_at if self.finished_at is not None else time.time()
             processing_sec = round(max(0.0, end_t - self.started_at), 3)
 
+        stage = self.status
+        est_a = (
+            max(6.0, (float(self.duration_sec) / 60.0) * 1.2 + 4.0)
+            if (self.duration_sec is not None and float(self.duration_sec) > 0)
+            else 18.0
+        )
+        est_b = 14.0 if self.stage_b_params else 0.0
+        eta_sec = None
+        if self.status == "queued":
+            q_pos = max(1, int(queue_position or 1))
+            progress_pct = 5
+            stage_label = f"Queued (#{q_pos})"
+            eta_sec = round(est_a * q_pos + est_b, 1)
+        elif self.status == "transcribing":
+            elapsed_a = max(0.0, time.time() - (self.started_at or time.time()))
+            frac = min(0.96, elapsed_a / est_a)
+            progress_pct = int(round(10 + 52 * frac))
+            stage_label = "Transcribing audio…"
+            eta_sec = round(max(1.0, (est_a - elapsed_a) + est_b), 1)
+        elif self.status == "reviewing":
+            elapsed_b = max(0.0, time.time() - (self.stage_b_started_at or time.time()))
+            frac = min(0.95, elapsed_b / 8.0)
+            progress_pct = int(round(68 + 12 * frac))
+            stage_label = "Medical term review…"
+            eta_sec = round(max(1.0, 8.0 - elapsed_b), 1)
+        elif self.status == "structuring":
+            elapsed_b = max(0.0, time.time() - (self.stage_b_started_at or time.time()))
+            frac = min(0.95, elapsed_b / 14.0)
+            progress_pct = int(round(74 + 20 * frac))
+            stage_label = "Building .docx note…"
+            eta_sec = round(max(1.0, 14.0 - elapsed_b), 1)
+        elif self.status == "done":
+            progress_pct = 100
+            stage_label = "Complete"
+            eta_sec = 0.0
+        elif self.status == "failed":
+            progress_pct = 0
+            stage_label = "Failed"
+        elif self.status == "cancelled":
+            progress_pct = 0
+            stage_label = "Cancelled"
+        else:
+            progress_pct = 10
+            stage_label = self.status.replace("_", " ").capitalize()
+
         out: Dict[str, Any] = {
             "job_id": self.job_id,
             "doctor_id": self.doctor_id,
@@ -126,6 +173,10 @@ class JobRecord:
             "lane_reason": self.lane_reason,
             "duration_sec": self.duration_sec,
             "status": self.status,
+            "stage": stage,
+            "stage_label": stage_label,
+            "progress_pct": progress_pct,
+            "eta_sec": eta_sec,
             "queue_position": queue_position if self.status == "queued" else 0,
             "queue_wait_sec": queue_wait_sec,
             "processing_sec": processing_sec,
@@ -577,11 +628,7 @@ class InMemoryJobQueue:
                         fail_cb = self._on_job_failed
                         fail_snapshot = (cur, err_msg)
                 elif cur.stage_b_params and self._stage_b_runner is not None:
-                    has_template = bool(
-                        str(cur.stage_b_params.get("template_id") or "").strip()
-                        or str(cur.stage_b_params.get("template_s3_key") or "").strip()
-                    )
-                    cur.status = "structuring" if has_template else "reviewing"
+                    cur.status = "reviewing"
                     cur.stage_b_started_at = time.time()
                     self._stage_b_queue.append((job_id, stage_a_result or {}))
                     self._notify_locked(cur)
@@ -664,6 +711,17 @@ class InMemoryJobQueue:
                     fail_cb(fail_snapshot[0], fail_snapshot[1])
                 except Exception as cb_exc:
                     logger.warning("on_job_failed callback failed (non-fatal): %s", type(cb_exc).__name__)
+
+    def mark_stage(self, job_id: str, stage: str) -> None:
+        """Update an in-flight Stage B job's sub-stage (e.g. 'reviewing' -> 'structuring')."""
+        with self._lock:
+            cur = self._jobs.get(job_id)
+            if cur is None or cur.status in TERMINAL_STATES:
+                return
+            cur.status = stage
+            if stage == "structuring":
+                cur.stage_b_started_at = time.time()
+            self._notify_locked(cur)
 
     def get_status(self, job_id: str, tenant_slug: str) -> Optional[Dict[str, Any]]:
         with self._lock:

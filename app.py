@@ -166,6 +166,10 @@ def _normalize_patient_meta(raw_meta: Any) -> Dict[str, str]:
         return ""
 
     # Normalize client aliases cleanly for PhiVault, structurer, prior_docs, and docx_renderer
+    def _iso_to_us(val: str) -> str:
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(val or "").strip())
+        return f"{m.group(2)}/{m.group(3)}/{m.group(1)}" if m else str(val or "").strip()
+
     if not out.get("patient_name"):
         resolved_name = _first_nonempty("patient_name", "patientName", "patientLastName", "patient_last_name")
         if resolved_name:
@@ -178,10 +182,17 @@ def _normalize_patient_meta(raw_meta: Any) -> Dict[str, str]:
         resolved_visit_date = _first_nonempty("visit_date", "dos", "encounterDate")
         if resolved_visit_date:
             out["visit_date"] = resolved_visit_date
+    if not out.get("doi"):
+        resolved_doi = _first_nonempty("doi", "dateOfInjury", "date_of_injury")
+        if resolved_doi:
+            out["doi"] = resolved_doi
     if not out.get("record_number"):
-        resolved_record = _first_nonempty("record_number", "chart_number")
+        resolved_record = _first_nonempty("record_number", "chart_number", "chartNumber")
         if resolved_record:
             out["record_number"] = resolved_record
+    for dk in ("dob", "visit_date", "doi"):
+        if out.get(dk):
+            out[dk] = _iso_to_us(out[dk])
     return out
 
 
@@ -605,7 +616,10 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
     transcript = str(stage_a_result.get("clean_text") or "")
     out: Dict[str, Any] = {}
     client = ApiClient(client_id=job.client_id)
-    patient_meta = _normalize_patient_meta(sb.get("patient_meta") or {})
+    fn_meta = stage_a_result.get("filename_meta") if isinstance(stage_a_result.get("filename_meta"), dict) else {}
+    raw_explicit_meta = sb.get("patient_meta") if isinstance(sb.get("patient_meta"), dict) else {}
+    merged_meta = {**fn_meta, **{k: v for k, v in raw_explicit_meta.items() if v is not None and str(v).strip() != ""}}
+    patient_meta = _normalize_patient_meta(merged_meta)
 
     b1_blocked_phi = False
     if sb.get("run_smart_review"):

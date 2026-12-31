@@ -74,6 +74,7 @@ _ALLOWED_META_KEYS: Set[str] = {
     "session_active",
     "endpoint",
     "method",
+    "status_code",
 }
 
 _FORBIDDEN_META_KEYS: Set[str] = {
@@ -117,6 +118,7 @@ class PhiAuditLogger:
         "PURGE_EXPLICIT",
         "CLEAR_ALL",
         "API_REQUEST",
+        "API_ACCESS_DENIED",
     }
 
     def __init__(
@@ -558,6 +560,7 @@ _PAT_RESIDUAL_PHI = (
     ("FAX", _PAT_FAX),
     ("URL", _PAT_URL),
     ("IP", _PAT_IPV4),
+    ("IPV6", _PAT_IPV6),
     ("MRN", _PAT_ID_MRN),
 )
 

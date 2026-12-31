@@ -15,6 +15,7 @@ import posixpath
 import re
 import socket
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -67,7 +68,7 @@ TENANT_TEMPLATES_ROOT = Path(
 ALLOWED_EXTS = {".wav", ".m4a", ".mp3", ".ogg", ".flac", ".webm", ".mp4", ".dss"}
 ALLOWED_PRIOR_EXTS = {".docx", ".txt"}
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
-GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "60"))
+GENERATED_TTL_MINUTES = float(os.environ.get("SCRIBIN_ARTIFACT_TTL_MIN", "15"))
 
 BEDROCK_MODEL_OPTIONS = [
     {"id": "us.anthropic.claude-sonnet-5-5", "label": "Claude Sonnet 5.5"},
@@ -442,9 +443,14 @@ def _enrich_and_dedupe_doctors(doctors: List[Dict[str, Any]]) -> tuple[List[Dict
 
 
 def _assert_no_accidental_fake_in_prod() -> None:
-    """Block SCRIBIN_FAKE_WORKER/SCRIBIN_FAKE_LLM when API auth is enabled unless explicitly overridden."""
+    """Block fake flags and missing BAA confirmation when API auth is enabled."""
     if not is_api_key_required():
         return
+    if os.environ.get("SCRIBIN_AWS_BAA_CONFIRMED", "").strip().lower() not in ("1", "true", "yes"):
+        raise RuntimeError(
+            "Refusing to start with SCRIBIN_REQUIRE_API_KEY=true unless SCRIBIN_AWS_BAA_CONFIRMED=true. "
+            "Verify your signed AWS BAA in AWS Artifact before enabling production API auth."
+        )
     if os.environ.get("SCRIBIN_ALLOW_FAKE_IN_PROD", "").strip().lower() in ("1", "true", "yes"):
         return
     fake_worker = os.environ.get("SCRIBIN_FAKE_WORKER", "").strip().lower() in ("1", "true", "yes")
@@ -457,15 +463,32 @@ def _assert_no_accidental_fake_in_prod() -> None:
         )
 
 
+def _start_periodic_ttl_sweeper(stop_event: threading.Event, interval_sec: float = 300.0) -> threading.Thread:
+    def _loop() -> None:
+        while not stop_event.wait(interval_sec):
+            try:
+                _cleanup_expired_session_artifacts()
+            except Exception as exc:
+                logger.warning("Periodic TTL artifact purge failed (non-fatal): %s", type(exc).__name__)
+
+    t = threading.Thread(target=_loop, name="scribin-ttl-sweeper", daemon=True)
+    t.start()
+    return t
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _assert_no_accidental_fake_in_prod()
     _cleanup_expired_session_artifacts()
+    ttl_stop = threading.Event()
+    ttl_thread = _start_periodic_ttl_sweeper(ttl_stop, interval_sec=300.0)
     webhook_dispatcher.start()
     job_queue.start()
     try:
         yield
     finally:
+        ttl_stop.set()
+        ttl_thread.join(timeout=2.0)
         job_queue.stop()
         webhook_dispatcher.stop()
 
@@ -664,65 +687,70 @@ def _run_stage_b_job(job: JobRecord, stage_a_result: Dict[str, Any]) -> Dict[str
             job_queue.mark_stage(job.job_id, "structuring")
         except Exception:
             pass
-        eff_templates_dir, template_id = _resolve_stage_b_templates(
-            client, job.doctor_id, raw_template_id, template_s3_key
-        )
-        tenant_prior = _get_prior_store(client)
-        phi_sid = phi_vault.create_session()
         try:
-            if patient_meta:
-                phi_vault.redact_text(phi_sid, "", patient_meta=patient_meta)
-            structured = structure_clinical_transcript(
-                transcript,
-                template_id,
-                patient_meta=patient_meta,
-                prior_store=tenant_prior,
-                apply_template_defaults=bool(sb.get("apply_template_defaults", True)),
-                bedrock_model_id=sb.get("structurer_model_id") or DEFAULT_BEDROCK_MODEL,
-                use_bedrock=True,
-                profile_name=os.environ.get("AWS_PROFILE") or None,
-                doctor_id=job.doctor_id,
-                templates_dir=eff_templates_dir,
-                low_conf_spans=stage_a_result.get("low_conf_spans") or [],
-                asr_review_flags=stage_a_result.get("review_flags") or [],
-                phi_vault=phi_vault,
-                phi_session_id=phi_sid,
+            eff_templates_dir, template_id = _resolve_stage_b_templates(
+                client, job.doctor_id, raw_template_id, template_s3_key
             )
-            validation = validate_structured_document(
-                structured,
-                transcript,
-                templates_dir=eff_templates_dir,
-                low_conf_spans=stage_a_result.get("low_conf_spans") or [],
+            tenant_prior = _get_prior_store(client)
+            phi_sid = phi_vault.create_session()
+            try:
+                if patient_meta:
+                    phi_vault.redact_text(phi_sid, "", patient_meta=patient_meta)
+                structured = structure_clinical_transcript(
+                    transcript,
+                    template_id,
+                    patient_meta=patient_meta,
+                    prior_store=tenant_prior,
+                    apply_template_defaults=bool(sb.get("apply_template_defaults", True)),
+                    bedrock_model_id=sb.get("structurer_model_id") or DEFAULT_BEDROCK_MODEL,
+                    use_bedrock=True,
+                    profile_name=os.environ.get("AWS_PROFILE") or None,
+                    doctor_id=job.doctor_id,
+                    templates_dir=eff_templates_dir,
+                    low_conf_spans=stage_a_result.get("low_conf_spans") or [],
+                    asr_review_flags=stage_a_result.get("review_flags") or [],
+                    phi_vault=phi_vault,
+                    phi_session_id=phi_sid,
+                )
+                validation = validate_structured_document(
+                    structured,
+                    transcript,
+                    templates_dir=eff_templates_dir,
+                    low_conf_spans=stage_a_result.get("low_conf_spans") or [],
+                )
+                docx_bytes = render_docx_bytes(structured, doctor_id=job.doctor_id, templates_dir=eff_templates_dir)
+                txt_str = render_txt(structured, doctor_id=job.doctor_id, templates_dir=eff_templates_dir)
+            finally:
+                phi_vault.purge_session(phi_sid)
+
+            if job.status == "cancelled":
+                return out
+
+            doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+            out_dir = _client_gen_dir(client)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(out_dir / f"{doc_id}.docx", docx_bytes)
+            _atomic_write_bytes(out_dir / f"{doc_id}.txt", txt_str.encode("utf-8"))
+            output_filename = _build_safe_docx_filename(
+                job.filename,
+                str(structured.header.get("patient_name") or patient_meta.get("patient_name") or ""),
+                doc_id,
             )
-            docx_bytes = render_docx_bytes(structured, doctor_id=job.doctor_id, templates_dir=eff_templates_dir)
-            txt_str = render_txt(structured, doctor_id=job.doctor_id, templates_dir=eff_templates_dir)
-        finally:
-            phi_vault.purge_session(phi_sid)
-
-        if job.status == "cancelled":
-            return out
-
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
-        out_dir = _client_gen_dir(client)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(out_dir / f"{doc_id}.docx", docx_bytes)
-        _atomic_write_bytes(out_dir / f"{doc_id}.txt", txt_str.encode("utf-8"))
-        output_filename = _build_safe_docx_filename(
-            job.filename,
-            str(structured.header.get("patient_name") or patient_meta.get("patient_name") or ""),
-            doc_id,
-        )
-        out["document"] = {
-            "doc_id": doc_id,
-            "output_filename": output_filename,
-            "structured": structured.to_dict(),
-            "validation": validation,
-            "bedrock_fallback_used": bool(getattr(structured, "bedrock_error", "")),
-            "bedrock_error": getattr(structured, "bedrock_error", "") or "",
-            "rendered_txt": txt_str,
-            "docx_download_url": f"/api/download/{doc_id}?fmt=docx",
-            "txt_download_url": f"/api/download/{doc_id}?fmt=txt",
-        }
+            out["document"] = {
+                "doc_id": doc_id,
+                "output_filename": output_filename,
+                "structured": structured.to_dict(),
+                "validation": validation,
+                "bedrock_fallback_used": bool(getattr(structured, "bedrock_error", "")),
+                "bedrock_error": getattr(structured, "bedrock_error", "") or "",
+                "rendered_txt": txt_str,
+                "docx_download_url": f"/api/download/{doc_id}?fmt=docx",
+                "txt_download_url": f"/api/download/{doc_id}?fmt=txt",
+            }
+        except Exception as exc:
+            safe_err = type(exc).__name__
+            logger.warning("Stage B2 structuring failed (preserving Stage A+B1 output): %s", safe_err)
+            out["document_error"] = safe_err
     return out
 
 
@@ -1415,6 +1443,11 @@ async def upload_prior_doc(
     data = await _read_upload_capped(file, max_doc_bytes, label="prior document")
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded prior document is empty.")
+    if suffix == ".docx":
+        try:
+            data, _ = scrub_docx_template_bytes(data)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Uploaded prior document is not a valid or safe .docx archive.") from exc
 
     _cleanup_expired_session_artifacts()
     tenant_prior = _get_prior_store(client)

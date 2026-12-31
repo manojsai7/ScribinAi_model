@@ -1228,7 +1228,9 @@ def _invoke_bedrock(
             tool_input = block["toolUse"].get("input")
             break
     if not isinstance(tool_input, dict):
-        raise ValueError(f"Bedrock model {model_id} did not return structured toolUse JSON: {content}")
+        raise ValueError(
+            f"Bedrock model {model_id} did not return structured toolUse JSON (block_count={len(content)})."
+        )
 
     usage_raw = resp.get("usage", {})
     in_tok = int(usage_raw.get("inputTokens", 0))
@@ -1582,6 +1584,16 @@ def structure_clinical_transcript(
                     "reason": "phi_residual_detected",
                     "original": bedrock_err,
                 })
+                if phi_vault is not None and getattr(phi_vault, "audit", None) is not None:
+                    try:
+                        phi_vault.audit.log_event(
+                            "BEDROCK_BLOCKED_PHI",
+                            session_id=phi_session_id,
+                            categories=sorted(residual_phi),
+                            meta={"model_id": bedrock_model_id, "template_id": template_id, "stage": "structurer"},
+                        )
+                    except Exception:
+                        pass
                 use_bedrock = False
 
         fake_llm = os.environ.get("SCRIBIN_FAKE_LLM", "").strip().lower() in ("1", "true", "yes")

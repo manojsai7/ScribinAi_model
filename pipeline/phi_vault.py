@@ -372,12 +372,26 @@ _PAT_URL = re.compile(
     re.I,
 )
 _PAT_IPV4 = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
-_PAT_IPV6 = re.compile(r"\b(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}\b")
+_PAT_IPV6 = re.compile(
+    r"(?<![A-Za-z0-9:])"
+    r"(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
+    r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
+    r"|:(?::[0-9A-Fa-f]{1,4}){1,7}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){2,6}[0-9A-Fa-f]{1,4})"
+    r"(?![A-Za-z0-9:])"
+)
 _PAT_SSN = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
-_PAT_SSN_LABELED = re.compile(r"\b(?:SSN|Social\s+Security(?:\s+Number)?)\s*(?:#|No\.?|is|:)?\s*(\d{9}|\d{3}[-\s]\d{2}[-\s]\d{4})\b", re.I)
+_PAT_SSN_SEP = re.compile(r"(?<!\d)(?!000|666|9\d\d)(\d{3})([ .])(?!00)(\d{2})\2(?!0000)(\d{4})(?!\d)")
+_PAT_SSN_LABELED = re.compile(r"\b(?:SSN|Social\s+Security(?:\s+Number)?)\s*(?:#|No\.?|is|:)?\s*(\d{9}|\d{3}[-\s.]\d{2}[-\s.]\d{4})\b", re.I)
 
 _PAT_FAX = re.compile(
-    r"\b(?:Fax|Facsimile)[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*((?:\+?1[-. \t]?)?(?:\(\d{3}\)[ \t]*|\d{3}[-. \t])\d{3}[-. \t]\d{4})\b",
+    r"\b(?:Fax|Facsimile)[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*((?:\+?1[-. \t]?)?(?:\(\d{3}\)[ \t]*|\d{3}[-. \t])\d{3}[-. \t]\d{4}|\+?1?\d{10})(?!\d)",
     re.I,
 )
 _PAT_PHONE = re.compile(
@@ -395,25 +409,33 @@ _PAT_PHONE_LABELED_RAW = re.compile(
 # Dates: 4-part malformed dates, consistent-separator numeric dates, ISO dates, month-name dates, month+year
 _PAT_DATE_4PART = re.compile(r"(?<![A-Za-z\d/-])\d{1,2}([/-])\d{1,2}\1\d{1,2}\1\d{2,4}(?![\d/-])")
 _PAT_DATE_NUM = re.compile(r"(?<![A-Za-z\d/-])(\d{1,2})([/-])(\d{1,2})\2(\d{2,4})(?![A-Za-z\d/-])")
+_PAT_DATE_DOT = re.compile(r"(?<![A-Za-z\d.])(\d{1,2})\.(\d{1,2})\.((?:19|20)\d{2})(?![A-Za-z\d.])")
 _PAT_DATE_ISO = re.compile(r"(?<![A-Za-z\d-])(19\d{2}|20\d{2})-(\d{2})-(\d{2})(?![\d-])")
 _PAT_DATE_MM_YYYY = re.compile(r"(?<![A-Za-z\d/-])(0?[1-9]|1[0-2])([/-])((?:19|20)\d{2})(?![\d/-])")
 _PAT_DATE_MONTH = re.compile(
     r"\b(?:January|Jan|February|Feb|March|Mar|April|Apr|May|June|Jun|July|Jul|"
     r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)\.?\s+"
-    r"(\d{1,2})(?:st|nd|rd|th)?(?:(?:,\s*|\s+)((?:19|20)\d{2}))?\b"
+    r"(\d{1,2})(?:st|nd|rd|th)?(?![/\d-])(?:(?:,\s*|\s+)((?:19|20)\d{2}))?\b",
+    re.I,
 )
 _PAT_DATE_MONTH_YEAR = re.compile(
     r"\b(?:January|Jan|February|Feb|March|Mar|April|Apr|May|June|Jun|July|Jul|"
-    r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)\.?,?\s+(?:19|20)\d{2}\b"
+    r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)\.?,?\s+(?:19|20)\d{2}\b",
+    re.I,
 )
 _PAT_DATE_DMY = re.compile(
     r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(?:January|Jan|February|Feb|March|Mar|April|Apr|May|June|Jun|July|Jul|"
-    r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)\.?(?:,?\s+(?:19|20)\d{2})?\b"
+    r"August|Aug|September|Sept|Sep|October|Oct|November|Nov|December|Dec)\.?(?:,?\s+(?:19|20)\d{2})?\b",
+    re.I,
 )
 
-# Ages >= 90
+# Ages >= 90 (numeric, terse clinical '92F'/'is 92', and spoken words)
 _PAT_AGE_90_PLUS = re.compile(
-    r"\b(?:(9\d|1[0-4]\d)[-\s]*(?:year[-\s]*old|y/?o|yo|yrs?\s+old)|age(?:d)?\s+(?:of\s+)?(9\d|1[0-4]\d))\b",
+    r"\b(?:(9\d|1[0-4]\d)[-\s]*(?:year[-\s]*old|y/?o|yo|yrs?\s+old)"
+    r"|age(?:d)?\s+(?:of\s+)?(9\d|1[0-4]\d)"
+    r"|(?:patient|he|she)\s+is\s+(9\d|1[0-4]\d)(?=[,.;\s]|$)"
+    r"|(9\d|1[0-4]\d)\s*(?:F|M|female|male)(?=[,.;\s]|$)"
+    r"|ninety(?:[-\s]+(?:one|two|three|four|five|six|seven|eight|nine))?[-\s]*(?:year[-\s]*old|yrs?\s+old|y/?o))\b",
     re.I,
 )
 
@@ -425,13 +447,23 @@ _PAT_STREET_ADDR = re.compile(
     r"Highway|Hwy\.?|Pike|Square|Sq\.?)"
     r"(?:[ \t]*,?[ \t]*(?i:Suite|Ste\.?|Apt\.?|Apartment|Unit|Fl\.?|Floor|Bldg\.?|Building|#)[ \t]*[A-Za-z0-9\-]+)?(?=[ \t]|,|\.|\r|\n|$)"
 )
+_PAT_STREET_ADDR_LOWER = re.compile(
+    r"\b\d{1,6}[ \t]+(?:[nswe]\.?[ \t]+)?(?:[a-z0-9][a-z0-9'\-]*[ \t]+){1,5}"
+    r"(?:street|avenue|boulevard|road|drive|lane|court|parkway|terrace|trail|highway)"
+    r"(?:[ \t]*,?[ \t]*(?:suite|ste\.?|apt\.?|apartment|unit|floor|bldg\.?|building|#)[ \t]*[a-z0-9\-]+)?(?=[ \t]|,|\.|\r|\n|$)",
+    re.I,
+)
 _PAT_PO_BOX = re.compile(r"\bP\.?[ \t]*O\.?[ \t]*Box[ \t]+\d{1,10}\b", re.I)
 _PAT_CITY_STATE = re.compile(
     rf"\b([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){{0,2}}),[ \t]*({_US_STATE_NAMES})\b"
 )
+_PAT_CITY_STATE_LOOSE = re.compile(
+    rf"\b([A-Za-z]+(?:[ \t]+[A-Za-z]+){{0,2}}),[ \t]*({_US_STATE_NAMES})\b",
+    re.I,
+)
 _PAT_COUNTY = re.compile(r"\b([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){0,2})[ \t]+County\b")
 # Context-anchored ZIP codes ONLY (never bare 5-digit CPT codes like 22551, 63047)
-_PAT_ZIP_STATE = re.compile(rf"(?:,[ \t]*(?:{_US_STATE_NAMES})[ \t]+)(\d{{5}}(?:-\d{{4}})?)\b")
+_PAT_ZIP_STATE = re.compile(rf"(?:,?[ \t]+(?:{_US_STATE_NAMES})[ \t]+)(\d{{5}}(?:-\d{{4}})?)\b", re.I)
 _PAT_ZIP_LABELED = re.compile(r"\bZIP[ \t]*(?:code)?[ \t]*(?::|\bis\b)?[ \t]*(\d{5}(?:-\d{4})?)\b", re.I)
 
 # Healthcare facilities / imaging centers / orgs
@@ -446,21 +478,23 @@ _PAT_ORG_FACILITY = re.compile(
 
 # Identifiers (#8, #9, #10, #11, #12, #13, #16, #17, #18)
 _PAT_ID_MRN = re.compile(
-    r"\b(?:MRN|Medical[ \t]+Record(?:[ \t]*(?:#|No\.?|Number))?|Record[ \t]*(?:#|No\.?|Number)|"
+    r"\b(?:MRN|Medical[ \t]+Record(?:[ \t]*(?:#|No\.?|Number))?|Med\.?[ \t]+Rec\.?(?:[ \t]*(?:#|No\.?|Number))?|"
+    r"Record[ \t]*(?:#|No\.?|Number)|Rec\.?[ \t]*(?:#|No\.?|Number)|"
     r"Chart[ \t]*(?:#|No\.?|Number)|Medicare[ \t]*(?:#|ID|No\.?|Number)?)[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,20})\b",
     re.I,
 )
 _PAT_ID_PLAN = re.compile(
-    r"\b(?:Policy|Member[ \t]+ID|Subscriber[ \t]+ID|Beneficiary(?:[ \t]+ID)?|Medicaid|Group|Insurance[ \t]+ID|Plan[ \t]+ID)"
+    r"\b(?:Policy|Member[ \t]+ID|Subscriber[ \t]+ID|Beneficiary(?:[ \t]+ID)?|MBI|Medicaid|Group|Insurance[ \t]+ID|Plan[ \t]+ID|"
+    r"(?:Aetna|Cigna|UHC|Humana|Anthem|Blue[ \t]+Cross|BCBS)[ \t]+(?:ID|Member(?:[ \t]+ID)?|Policy))"
     r"[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,24})\b",
     re.I,
 )
 _PAT_ID_ACCT = re.compile(
-    r"\b(?:Account|Acct\.?)[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,24})\b",
+    r"\b(?:Account|Acct\.?|Billing|Encounter|Invoice|FIN|HAR)[ \t]*(?:#|No\.?|Number|ID)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,24})\b",
     re.I,
 )
 _PAT_ID_LICENSE = re.compile(
-    r"\b(?:Driver'?s?[ \t]+License|License|DL|Certificate|Cert\.?|DEA|NPI)"
+    r"\b(?:Driver'?s?[ \t]+License|Medical[ \t]+License|License|DL|Passport|State[ \t]+ID|Bar|Certificate|Cert\.?|DEA|NPI)"
     r"[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,20})\b",
     re.I,
 )
@@ -468,16 +502,18 @@ _PAT_ID_VIN = re.compile(
     r"\bVIN[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-HJ-NPR-Z0-9]{11,17})\b",
     re.I,
 )
+_PAT_ID_VIN_BARE = re.compile(r"\b(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])(?=[A-HJ-NPR-Z0-9]*\d)[A-HJ-NPR-Z0-9]{17}\b")
 _PAT_ID_PLATE = re.compile(
     r"\b(?:License[ \t]+Plate|Vehicle[ \t]+Plate|Tag|Plate)[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,10})\b",
     re.I,
 )
 _PAT_ID_DEVICE = re.compile(
-    r"\b(?:Serial|UDI|Device[ \t]+ID|Implant[ \t]+ID|Lot)[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,30})\b",
+    r"\b(?:Serial|UDI|Device[ \t]+ID|Implant(?:[ \t]+ID)?|Model|Catalog|Cat\.?|Lot)[ \t]*(?:#|No\.?|Number)?[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,30})\b",
     re.I,
 )
 _PAT_ID_OTHER = re.compile(
-    r"\b(?:Claim|Case|Docket|Matter|File|Reference|Ref\.?)[ \t]*(?:#|No\.?|Number|ID)[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,24})\b",
+    r"\b(?:Claim|Case|Docket|Matter|File|Reference|Ref\.?|Prior[ \t]+Auth(?:orization)?|Auth(?:orization)?|"
+    r"Workers'?[ \t]+Comp(?:ensation)?|WC|Accession|Order)[ \t]*(?:#|No\.?|Number|ID)[ \t]*(?::|\bis\b)?[ \t]*([A-Za-z0-9\-]{4,24})\b",
     re.I,
 )
 _PAT_BIOMETRIC = re.compile(
@@ -506,11 +542,29 @@ _PAT_PERSON_DR = re.compile(
 _PAT_PERSON_HONORIFIC = re.compile(
     rf"\b(?:Mr|Mrs|Ms|Mx|Miss)\.?[ \t]+((?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{0,4}})\b"
 )
+_PAT_PERSON_HONORIFIC_LOWER = re.compile(
+    r"\b(?:mr|mrs|ms|mx|miss)\.?[ \t]+([a-z][a-z'\-]{2,}(?:[ \t]+[a-z][a-z'\-]{2,}){0,2})\b",
+    re.I,
+)
+_NON_PERSON_CONTEXT_WORDS: Set[str] = {
+    "is", "was", "were", "are", "has", "had", "have", "present", "presented", "deceased",
+    "living", "alive", "healthy", "works", "worked", "lives", "lived", "reports", "reported",
+    "states", "stated", "denies", "denied", "died", "here", "with", "who", "at", "in", "on",
+    "of", "to", "for", "from", "by", "not", "no", "none", "unknown", "unavailable", "involved",
+    "positive", "negative", "history", "aware", "calling", "called", "accompanied", "picked",
+    "drove", "brought", "helped", "spoke", "talked", "said", "and", "or", "that", "the", "a",
+    "an", "also", "still", "will", "would", "can", "could", "may", "might", "did", "does", "do",
+    "passed", "away", "same", "only", "one", "two", "three", "care", "physician", "provider",
+    "office", "contact", "manager", "reviewed", "returned", "came", "went", "noted", "notes",
+    "asks", "asked", "feels", "felt", "needs", "needed", "wants", "wanted", "takes", "took",
+    "received", "underwent", "complained", "complains", "chart", "patient", "visit", "today",
+    "yesterday", "last", "next", "now", "then", "very", "well", "better", "worse",
+}
 _PAT_PERSON_CONTEXT = re.compile(
-    r"\b(?:Referred(?:[ \t]+(?:by|to))?|Ref\.?[ \t]+by|PCP|Primary[ \t]+Care(?:[ \t]+(?:Physician|Provider))?|"
+    r"\b(?i:Referred(?:[ \t]+(?:by|to))?|Ref\.?[ \t]+by|PCP|Primary[ \t]+Care(?:[ \t]+(?:Physician|Provider))?|"
     r"Attorney|Adjuster|Case[ \t]+Manager|Spouse|Wife|Husband|Mother|Father|Daughter|Son|Caregiver|"
-    r"Emergency[ \t]+Contact|Witness|Interpreter)[ \t]*(?::|\bis\b|\bwas\b)?[ \t]*"
-    rf"([A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{1,4}})\b"
+    r"Emergency[ \t]+Contact|Witness|Interpreter)(?:[ \t]*(?i::|\bis\b|\bwas\b))?[ \t]+"
+    rf"([A-Z][A-Za-z'\-]+(?:[ \t]+[A-Z]\.?)?(?:[ \t]+(?!(?:{_PERSON_NON_NAME_CAPS})\b)(?:St\.[ \t]+[A-Z][A-Za-z'\-]+|[A-Z][A-Za-z'\-]+)){{0,4}})\b"
 )
 # Conservative bare-name detection after conversational verbs (Title-Case 2-3 word names) & strong lowercase labels
 _PAT_PERSON_CONV_TITLE = re.compile(
@@ -554,6 +608,7 @@ def _find_presidio_person_phone_spans(text: str) -> List[Tuple[int, int, str]]:
 _PAT_RESIDUAL_PHI = (
     ("EMAIL", _PAT_EMAIL),
     ("SSN", _PAT_SSN),
+    ("SSN", _PAT_SSN_SEP),
     ("SSN", _PAT_SSN_LABELED),
     ("PHONE", _PAT_PHONE),
     ("PHONE_LABELED", _PAT_PHONE_LABELED_RAW),
@@ -562,6 +617,8 @@ _PAT_RESIDUAL_PHI = (
     ("IP", _PAT_IPV4),
     ("IPV6", _PAT_IPV6),
     ("MRN", _PAT_ID_MRN),
+    ("VIN", _PAT_ID_VIN_BARE),
+    ("OTHER_ID", _PAT_ID_OTHER),
 )
 
 
@@ -856,9 +913,9 @@ def _collect_safe_harbor_spans(
             for m in re.finditer(rf"\b{re.escape(pat_surname)}\b", t, flags=re.IGNORECASE):
                 _add(m.start(), m.end(), "PATIENT_SURNAME", "PATIENT_SURNAME", "[PATIENT_SURNAME]", priority=85)
 
-    # First-name-only occurrences if not a common clinical/English word
+    # First-name-only occurrences if not a common clinical/English word (case-insensitive for ASR)
     if pat_firstname and len(pat_firstname) >= 3 and pat_firstname.lower() not in _CLINICAL_ALLOWLIST_LOWER:
-        for m in re.finditer(rf"\b{re.escape(pat_firstname)}\b", t):
+        for m in re.finditer(rf"\b{re.escape(pat_firstname)}\b", t, flags=re.IGNORECASE):
             _add(m.start(), m.end(), "NAME", "PERSON", None, priority=78)
 
     # 4. Electronic identifiers (#6 Email, #14 URL, #15 IP)
@@ -873,6 +930,8 @@ def _collect_safe_harbor_spans(
 
     # 5. SSN (#7)
     for m in _PAT_SSN.finditer(t):
+        _add(m.start(), m.end(), "SSN", "SSN", None, priority=93)
+    for m in _PAT_SSN_SEP.finditer(t):
         _add(m.start(), m.end(), "SSN", "SSN", None, priority=93)
     for m in _PAT_SSN_LABELED.finditer(t):
         _add(m.start(1), m.end(1), "SSN", "SSN", None, priority=93)
@@ -900,6 +959,10 @@ def _collect_safe_harbor_spans(
         mo, da = int(m.group(1)), int(m.group(3))
         if 1 <= mo <= 12 and 1 <= da <= 31:
             _add(m.start(), m.end(), "DATE", "DATE", None, priority=84)
+    for m in _PAT_DATE_DOT.finditer(t):
+        mo, da = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12 and 1 <= da <= 31:
+            _add(m.start(), m.end(), "DATE", "DATE", None, priority=84)
     for m in _PAT_DATE_MONTH.finditer(t):
         da = int(m.group(1))
         if 1 <= da <= 31:
@@ -918,6 +981,8 @@ def _collect_safe_harbor_spans(
     # 8. Geographic Subdivisions (#2) & Facility/Org names
     for m in _PAT_STREET_ADDR.finditer(t):
         _add(m.start(), m.end(), "ADDRESS", "ADDRESS", None, priority=86)
+    for m in _PAT_STREET_ADDR_LOWER.finditer(t):
+        _add(m.start(), m.end(), "ADDRESS", "ADDRESS", None, priority=85)
     for m in _PAT_PO_BOX.finditer(t):
         _add(m.start(), m.end(), "ADDRESS", "ADDRESS", None, priority=86)
     for m in _PAT_ZIP_STATE.finditer(t):
@@ -928,6 +993,12 @@ def _collect_safe_harbor_spans(
         city = m.group(1).strip()
         if not _is_clinical_allowlisted(city):
             _add(m.start(), m.end(), "LOC", "LOC", None, priority=82)
+    for m in _PAT_CITY_STATE_LOOSE.finditer(t):
+        city = m.group(1).strip()
+        if not _is_clinical_allowlisted(city):
+            # Avoid matching generic leading verbs/stopwords before a state name when lowercase
+            if all(w.lower() not in _NON_PERSON_CONTEXT_WORDS for w in city.split()):
+                _add(m.start(), m.end(), "LOC", "LOC", None, priority=81)
     for m in _PAT_COUNTY.finditer(t):
         cnty = m.group(1).strip()
         if not _is_clinical_allowlisted(cnty):
@@ -950,6 +1021,8 @@ def _collect_safe_harbor_spans(
         (_PAT_BIOMETRIC, "BIOMETRIC", "BIOMETRIC", 84),
         (_PAT_PHOTO_ID, "PHOTO_ID", "ID", 82),
     )
+    for m in _PAT_ID_VIN_BARE.finditer(t):
+        _add(m.start(), m.end(), "VEHICLE_ID", "ID", None, priority=83)
     for pat, cat, tok_pref, prio in id_specs:
         for m in pat.finditer(t):
             val = m.group(1).strip()
@@ -975,8 +1048,29 @@ def _collect_safe_harbor_spans(
             continue
         if not _is_clinical_allowlisted(name_part):
             _add(m.start(1), m.end(1), "PERSON", "PERSON", None, priority=79)
+    for m in _PAT_PERSON_HONORIFIC_LOWER.finditer(t):
+        raw_np = m.group(1)
+        # Keep only leading non-stopword/non-allowlisted tokens (prevents "mr. ortiz reviewed the" over-capture)
+        kept: List[str] = []
+        for tok in raw_np.split():
+            tl = tok.lower().strip(".,;:")
+            if tl in _NON_PERSON_CONTEXT_WORDS or _is_clinical_allowlisted(tl):
+                break
+            kept.append(tok)
+        if not kept:
+            continue
+        name_part = " ".join(kept)
+        if pat_surname and name_part.lower() == pat_surname.lower():
+            continue
+        end_pos = m.start(1) + len(name_part)
+        if not _is_clinical_allowlisted(name_part):
+            _add(m.start(1), end_pos, "PERSON", "PERSON", None, priority=78)
     for m in _PAT_PERSON_CONTEXT.finditer(t):
         name_part = m.group(1).strip()
+        toks = name_part.split()
+        # Allow 1-word names (e.g. "wife Maria") while filtering common verbs/status words
+        if len(toks) == 1 and (len(toks[0]) < 3 or toks[0].lower() in _NON_PERSON_CONTEXT_WORDS):
+            continue
         if not _is_clinical_allowlisted(name_part):
             _add(m.start(1), m.end(1), "PERSON", "PERSON", None, priority=79)
     for m in _PAT_PERSON_CONV_TITLE.finditer(t):

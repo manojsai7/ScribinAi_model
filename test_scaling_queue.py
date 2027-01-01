@@ -28,6 +28,7 @@ from pipeline.term_repair import proofread_transcript
 
 def _make_auth_env(monkeypatch: pytest.MonkeyPatch, keys: list[dict]) -> None:
     monkeypatch.setenv("SCRIBIN_REQUIRE_API_KEY", "true")
+    monkeypatch.setenv("SCRIBIN_AWS_BAA_CONFIRMED", "true")
     monkeypatch.setenv("SCRIBIN_API_KEYS", json.dumps(keys))
     rate_limiter.reset()
 

@@ -483,12 +483,9 @@ _MAX_DOCX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB
 _MAX_DOCX_COMPRESS_RATIO = 100
 
 
-def scrub_docx_template_bytes(raw_bytes: bytes) -> Tuple[bytes, List[str]]:
-    """Strip Word <w:smartTag> dates, header <w:sdt>/<w:ins> dates, comments XML, and hidden runs from template XML."""
-    notes: List[str] = []
-    src = io.BytesIO(raw_bytes)
-    dst = io.BytesIO()
-    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+def validate_docx_archive_safety(raw_bytes: bytes) -> None:
+    """Validate that a .docx ZIP archive is well-formed and within safe zip-bomb limits."""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
         infos = zin.infolist()
         if len(infos) > _MAX_DOCX_ENTRIES:
             raise ValueError(f"DOCX archive has too many entries ({len(infos)} > {_MAX_DOCX_ENTRIES}).")
@@ -499,6 +496,16 @@ def scrub_docx_template_bytes(raw_bytes: bytes) -> Tuple[bytes, List[str]]:
                 raise ValueError("DOCX uncompressed content exceeds safety limit.")
             if item.compress_size > 0 and item.file_size > item.compress_size * _MAX_DOCX_COMPRESS_RATIO:
                 raise ValueError("DOCX entry compression ratio exceeds safety limit.")
+
+
+def scrub_docx_template_bytes(raw_bytes: bytes) -> Tuple[bytes, List[str]]:
+    """Strip Word <w:smartTag> dates, header <w:sdt>/<w:ins> dates, comments XML, and hidden runs from template XML."""
+    validate_docx_archive_safety(raw_bytes)
+    notes: List[str] = []
+    src = io.BytesIO(raw_bytes)
+    dst = io.BytesIO()
+    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        infos = zin.infolist()
         for item in infos:
             if re.match(r"^word/comments.*\.xml$", item.filename, re.IGNORECASE):
                 notes.append(f"Removed comments XML {item.filename}")

@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScribinAI — Production API Console</title>
+  <style>
+    :root {
+      --bg: #f3f6f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #dde5ec;
+      --text: #0f1d28;
+      --muted: #5a6d7d;
+      --brand: #0c746c;
+      --brand-dark: #085650;
+      --brand-soft: #e6f4f2;
+      --ok-bg: #e7f7ef;
+      --ok-text: #0f6b3e;
+      --danger: #c62828;
+      --danger-bg: #fdecec;
+      --warn-bg: #fff5e0;
+      --warn-text: #8f5600;
+      --info-bg: #e9f3ff;
+      --info-text: #1559a6;
+      --purple-bg: #f3ecff;
+      --purple-text: #5b2ca0;
+      --radius: 12px;
+      --shadow: 0 1px 2px rgba(15, 29, 40, 0.05), 0 8px 24px rgba(15, 29, 40, 0.04);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; }
+    header {
+      background: linear-gradient(120deg, #074742 0%, #0c746c 100%);
+      color: #fff; padding: 14px 24px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+      box-shadow: 0 2px 12px rgba(7, 71, 66, 0.18);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.28);
+      display: grid; place-items: center; font-weight: 800; font-size: 15px;
+    }
+    .brand h1 { margin: 0; font-size: 17px; letter-spacing: -0.01em; }
+    .brand p { margin: 2px 0 0; font-size: 11.5px; opacity: 0.85; }
+    .header-right { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .engine-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.28);
+      cursor: pointer; color: #fff;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; }
+    .dot.online { background: #34d399; box-shadow: 0 0 0 3px rgba(52,211,153,0.3); }
+    .dot.offline { background: #fbbf24; }
+    nav.tabs {
+      background: var(--surface); border-bottom: 1px solid var(--border);
+      padding: 0 24px; display: flex; gap: 4px; overflow-x: auto;
+    }
+    .tab-btn {
+      background: none; border: none; border-bottom: 3px solid transparent;
+      padding: 13px 16px; font-size: 13px; font-weight: 600; color: var(--muted);
+      cursor: pointer; white-space: nowrap; transition: color 0.15s, border-color 0.15s;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { color: var(--brand); border-bottom-color: var(--brand); }
+    main { max-width: 1320px; margin: 22px auto; padding: 0 20px 56px; }
+    .pane { display: none; }
+    .pane.active { display: block; }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    .stat {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 15px 17px; box-shadow: var(--shadow);
+    }
+    .stat-label { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-size: 26px; font-weight: 700; margin-top: 4px; line-height: 1.15; }
+    .stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; margin-bottom: 18px;
+    }
+    .card-head {
+      padding: 13px 18px; border-bottom: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    }
+    .card-head h2 { margin: 0; font-size: 15px; }
+    .toolbar-left { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input[type="search"], input[type="text"], input[type="number"], input[type="month"], input[type="password"], select {
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 7px 10px; font-size: 13px; color: var(--text); background: #fff; font-family: inherit;
+    }
+    input:focus, select:focus { outline: 2px solid var(--brand-soft); border-color: var(--brand); }
+    .btn {
+      border: 1px solid transparent; border-radius: 8px; padding: 8px 13px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; transition: 0.15s;
+    }
+    .btn-primary { background: var(--brand); color: #fff; }
+    .btn-primary:hover { background: var(--brand-dark); }
+    .btn-white { background: #fff; color: var(--brand); }
+    .btn-white:hover { background: var(--brand-soft); }
+    .btn-secondary { background: #fff; color: var(--text); border-color: var(--border); }
+    .btn-secondary:hover { background: var(--surface-alt); }
+    .btn-danger { background: var(--danger-bg); color: var(--danger); border-color: #f4c2c2; }
+    .btn-danger:hover { background: #f8d4d4; }
+    .btn-xs { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th {
+      text-align: left; padding: 10px 14px; font-size: 11px;
+      text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted);
+      background: var(--surface-alt); border-bottom: 1px solid var(--border); white-space: nowrap;
+    }
+    td { padding: 11px 14px; border-bottom: 1px solid #eef2f5; vertical-align: top; }
+    tr:last-child td { border-bottom: none; }
+    .clinic-name { font-weight: 600; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+    .sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2.5px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap;
+    }
+    .b-ok { background: var(--ok-bg); color: var(--ok-text); }
+    .b-err { background: var(--danger-bg); color: var(--danger); }
+    .b-warn { background: var(--warn-bg); color: var(--warn-text); }
+    .b-info { background: var(--info-bg); color: var(--info-text); }
+    .b-purple { background: var(--purple-bg); color: var(--purple-text); }
+    .b-model { background: var(--brand-soft); color: var(--brand); margin: 1px 3px 1px 0; font-weight: 600; }
+    .actions { display: flex; gap: 5px; justify-content: flex-end; flex-wrap: wrap; }
+    .empty { padding: 38px 18px; text-align: center; color: var(--muted); font-size: 13.5px; }
+    .info-box {
+      background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; font-size: 13px; line-height: 1.55; margin-bottom: 14px;
+    }
+    .warn-box {
+      background: var(--warn-bg); color: var(--warn-text); border: 1px solid #f2d59a;
+      border-radius: 10px; padding: 11px 14px; font-size: 12.5px; line-height: 1.45;
+    }
+    pre.code {
+      background: #0f1d28; color: #b7f5d8; padding: 12px 14px; border-radius: 9px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+      overflow-x: auto; margin: 8px 0 0; white-space: pre-wrap; word-break: break-all;
+    }
+    code { background: #ecf1f5; padding: 1px 5px; border-radius: 5px; font-size: 12px; }
+    dialog {
+      border: 1px solid var(--border); border-radius: 14px; padding: 0;
+      width: min(550px, 95vw); box-shadow: 0 24px 60px rgba(0,0,0,0.22);
+    }
+    dialog::backdrop { background: rgba(10, 25, 34, 0.5); }
+    .modal-head { padding: 15px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    .modal-head h2 { margin: 0; font-size: 16px; }
+    .modal-body { padding: 18px 20px; display: grid; gap: 12px; }
+    .modal-foot { padding: 13px 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; background: var(--surface-alt); }
+    .field label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+    .field input, .field select { width: 100%; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .checks { display: flex; gap: 14px; flex-wrap: wrap; padding-top: 3px; }
+    .checks label { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; font-size: 13px; cursor: pointer; }
+    .hint { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 9999;
+      background: #0f1d28; color: #fff; padding: 10px 16px; border-radius: 9px;
+      font-size: 13px; box-shadow: 0 12px 28px rgba(0,0,0,0.22); display: none;
+    }
+    .toast.show { display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">SA</div>
+      <div>
+        <h1>ScribinAI Production API Console</h1>
+        <p>Multi-clinic API Keys, Zero-PHI Logs &amp; Failures, Model Controls &amp; Usage Billing</p>
+      </div>
+    </div>
+    <div class="header-right">
+      <button class="engine-pill" id="enginePill" title="Click to refresh GPU engine status">
+        <span class="dot" id="engineDot"></span>
+        <span id="engineLabel">GPU: Checking…</span>
+      </button>
+      <button class="btn btn-secondary btn-xs" id="btnSignOut" style="display:none">Sign Out</button>
+      <button class="btn btn-white" id="btnOpenCreate">+ New API Key</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="keys">API Keys &amp; Controls</button>
+    <button class="tab-btn" data-tab="logs">API Logs &amp; Failures</button>
+    <button class="tab-btn" data-tab="usage">Usage &amp; Billing</button>
+    <button class="tab-btn" data-tab="docs">Docs &amp; Production Setup</button>
+  </nav>
+
+  <main>
+    <!-- TAB 1: API KEYS -->
+    <section class="pane active" id="pane-keys">
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Active Keys</div><div class="stat-val" style="color:var(--ok-text)" id="kActive">0</div><div class="stat-sub" id="kTotalSub">0 total keys</div></div>
+        <div class="stat"><div class="stat-label">Revoked</div><div class="stat-val" style="color:var(--danger)" id="kRevoked">0</div><div class="stat-sub">Blocked immediately (401)</div></div>
+        <div class="stat"><div class="stat-label">Clinics</div><div class="stat-val" id="kClinics">0</div><div class="stat-sub" id="kEnvSub">0 inline .env</div></div>
+        <div class="stat"><div class="stat-label">Failure Rate</div><div class="stat-val" id="kFailRate">0%</div><div class="stat-sub" id="kReqSub">0 HTTP calls logged</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="toolbar-left">
+            <input type="search" id="keySearch" placeholder="Search clinic, client_id, prefix…" style="min-width:240px" />
+            <select id="keyStatus">
+              <option value="all">All keys</option>
+              <option value="active">Active only</option>
+              <option value="revoked">Revoked only</option>
+              <option value="env">Inline .env only</option>
+            </select>
+          </div>
+          <button class="btn btn-secondary btn-xs" id="btnRefreshKeys">↻ Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Clinic / Client ID</th>
+                <th>Key Fingerprint</th>
+                <th>Source / Status</th>
+                <th>Created / Last Used</th>
+                <th>Allowed Models</th>
+                <th>Rate Limit</th>
+                <th>Usage (Est. USD)</th>
+                <th style="text-align:right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="keysBody"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="info-box">
+        <strong>How key revocation works:</strong> Keys stored in <code id="metaKeysFile">—</code> (<code>SCRIBIN_API_KEYS_FILE</code>) reload on every request — <strong>Revoke / Edit RPM / Change Models</strong> takes effect instantly with zero restart. Existing keys stored inline inside <code>SCRIBIN_API_KEYS</code> (<code>.env</code>) are visible and monitored here, and can be migrated to <code>api_keys.json</code> (see <em>Docs &amp; Production Setup</em>) for 1-click UI control.
+      </div>
+    </section>
+
+    <!-- TAB 2: API LOGS -->
+    <section class="pane" id="pane-logs">
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Total Events</div><div class="stat-val" id="lTotal">0</div><div class="stat-sub">Zero-PHI JSONL audit</div></div>
+        <div class="stat"><div class="stat-label">OK Requests</div><div class="stat-val" style="color:var(--ok-text)" id="lOk">0</div><div class="stat-sub">API_REQUEST (2xx)</div></div>
+        <div class="stat"><div class="stat-label">Denied / Failures</div><div class="stat-val" style="color:var(--danger)" id="lDenied">0</div><div class="stat-sub" id="lStatusBreak">401/403/404/429</div></div>
+        <div class="stat"><div class="stat-label">PHI Blocks</div><div class="stat-val" style="color:var(--purple-text)" id="lPhi">0</div><div class="stat-sub">BEDROCK_BLOCKED_PHI</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="toolbar-left">
+            <input type="search" id="logSearch" placeholder="Search endpoint, client, status…" style="min-width:220px" />
+            <select id="logEvent">
+              <option value="all">All events</option>
+              <option value="API_REQUEST">API_REQUEST (OK)</option>
+              <option value="API_ACCESS_DENIED">API_ACCESS_DENIED (Failures)</option>
+              <option value="BEDROCK_BLOCKED_PHI">BEDROCK_BLOCKED_PHI</option>
+              <option value="BEDROCK_REQUEST">BEDROCK_REQUEST</option>
+            </select>
+            <label class="toggle"><input type="checkbox" id="logFailOnly" /> Failures only</label>
+          </div>
+          <div class="toolbar-left">
+            <label class="toggle"><input type="checkbox" id="logAutoRefresh" /> Auto-refresh (10s)</label>
+            <button class="btn btn-secondary btn-xs" id="btnExportLogs">⬇ CSV</button>
+            <button class="btn btn-secondary btn-xs" id="btnRefreshLogs">↻ Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Timestamp (UTC)</th>
+                <th>Event</th>
+                <th>Status</th>
+                <th>Client / Source</th>
+                <th>Method &amp; Endpoint</th>
+                <th>Model / Details</th>
+              </tr>
+            </thead>
+            <tbody id="logsBody"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: USAGE & BILLING -->
+    <section class="pane" id="pane-usage">
+      <div class="stats">
+        <div class="stat"><div class="stat-label">Completed Jobs</div><div class="stat-val" id="uJobs">0</div><div class="stat-sub">Idempotent per job_id</div></div>
+        <div class="stat"><div class="stat-label">Audio Minutes</div><div class="stat-val" id="uMins">0.0</div><div class="stat-sub">Decoded Stage A duration</div></div>
+        <div class="stat"><div class="stat-label">Stage B Jobs</div><div class="stat-val" id="uStageB">0</div><div class="stat-sub">Sonnet 5.5 + Haiku 5.5</div></div>
+        <div class="stat"><div class="stat-label">Est. Bedrock Cost</div><div class="stat-val" style="color:var(--brand)" id="uCost">$0.00</div><div class="stat-sub">Excludes GPU compute</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Per-Clinic Zero-PHI Usage Breakdown</h2>
+          <div class="toolbar-left">
+            <input type="month" id="usageMonth" title="Filter by YYYY-MM (blank = all time)" />
+            <button class="btn btn-secondary btn-xs" id="btnClearMonth">All Time</button>
+            <button class="btn btn-secondary btn-xs" id="btnRefreshUsage">↻ Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tenant Slug</th>
+                <th>Jobs</th>
+                <th>Audio Min</th>
+                <th>Stage B Jobs</th>
+                <th>Sonnet 5.5 Tokens (In/Out)</th>
+                <th>Haiku 5.5 Tokens (In/Out)</th>
+                <th>Est. Bedrock USD</th>
+              </tr>
+            </thead>
+            <tbody id="usageBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="info-box">
+        <strong>Token pricing reference (per 1M tokens):</strong> Sonnet 5.5 Smart Review = <code>$3.30</code> in / <code>$16.50</code> out · Haiku 5.5 Structuring = <code>$0.11</code> in / <code>$0.55</code> out. Verify exact account rates in AWS Cost Explorer.
+      </div>
+    </section>
+
+    <!-- TAB 4: DOCS & SETUP -->
+    <section class="pane" id="pane-docs">
+      <div class="card">
+        <div class="card-head">
+          <h2>Clinic Integration Guide &amp; Subdomain Deployment</h2>
+          <button class="btn btn-primary btn-xs" id="btnDownloadGuide">⬇ Download Clinic Guide (.md)</button>
+        </div>
+        <div style="padding:18px 20px;display:grid;gap:14px">
+          <div class="info-box" style="margin:0">
+            <strong>1. Seeing &amp; Controlling Your Existing Production Key (<code>AMT_ScribeinAI</code>)</strong><br />
+            Right now, your existing production key sits inline in <code>SCRIBIN_API_KEYS</code> inside <code>/home/ubuntu/ScribinAi_model/.env</code> on <code>scribin-retrain</code>. This console automatically displays it as <code>source: env</code> so you can monitor its status and usage.<br />
+            To unlock <strong>1-click Revoke, Edit RPM, and Change Allowed Models</strong> (zero restart), migrate that JSON array once on <code>scribin-retrain</code>:
+            <pre class="code"># On scribin-retrain (keeps the exact same key — ZERO change needed on AMT_ScribeinAI!)
+cd /home/ubuntu/ScribinAi_model
+python3 -c 'import os,json; print(json.dumps(json.loads(os.environ["SCRIBIN_API_KEYS"]), indent=2))' &gt; api_keys.json
+chmod 600 api_keys.json
+# Then replace SCRIBIN_API_KEYS=... in .env with:
+#   SCRIBIN_API_KEYS_FILE=/home/ubuntu/ScribinAi_model/api_keys.json
+sudo systemctl restart scribin-api</pre>
+          </div>
+
+          <div class="info-box" style="margin:0">
+            <strong>2. Updating a Key When You Issue a New One</strong><br />
+            • <strong>For your own backend (<code>AMT_ScribeinAI</code>):</strong> paste the new raw <code>sk_live_…</code> key into <code>SCRIBIN_API_KEY=...</code> inside <code>/home/ubuntu/scribeinai_back/.env</code> and run <code>pm2 restart scribeinai --update-env</code>.<br />
+            • <strong>For an external US clinic:</strong> hand them the one-time raw key for <em>their</em> backend secret store — never touch <code>AMT_ScribeinAI</code>.
+          </div>
+
+          <div class="info-box" style="margin:0">
+            <strong>3. Deploying This Console on a Separate Subdomain (e.g. <code>apikeys.scribeinai.com</code>)</strong>
+            <pre class="code">SCRIBIN_ADMIN_HOST=127.0.0.1
+SCRIBIN_ADMIN_PORT=8090
+SCRIBIN_ADMIN_TOKEN=&lt;strong-random-secret&gt;
+SCRIBIN_API_KEYS_FILE=/home/ubuntu/ScribinAi_model/api_keys.json
+SCRIBIN_AUDIT_LOG_PATH=/home/ubuntu/ScribinAi_model/outputs/logs/phi_audit.jsonl
+SCRIBIN_USAGE_DB_PATH=/home/ubuntu/ScribinAi_model/outputs/logs/usage_meter.sqlite3
+SCRIBIN_ENGINE_URL=http://127.0.0.1:8000</pre>
+            <div class="hint" style="margin-top:6px">Put behind HTTPS (ALB / nginx + ACM cert), restrict access to admin IPs/VPN, and enable <code>SCRIBIN_ADMIN_TOKEN</code> (enforced automatically on non-local binds).</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Create / Edit Key Modal -->
+  <dialog id="keyDialog">
+    <form id="keyForm">
+      <div class="modal-head">
+        <h2 id="keyDialogTitle">Issue New Clinic API Key</h2>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="closeDialog('keyDialog')">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editKeyId" value="" />
+        <div class="grid-2">
+          <div class="field">
+            <label for="fClinicName">Clinic Name</label>
+            <input id="fClinicName" type="text" placeholder="e.g. Metro Spine Clinic" required />
+          </div>
+          <div class="field">
+            <label for="fClientId">Client ID</label>
+            <input id="fClientId" type="text" placeholder="e.g. metro_spine" pattern="^[A-Za-z0-9][A-Za-z0-9._\-]{1,63}$" required />
+            <div class="hint">Letters, digits, <code>.</code> <code>_</code> <code>-</code></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field" id="envWrap">
+            <label for="fEnv">Environment</label>
+            <select id="fEnv">
+              <option value="live">live (sk_live_…)</option>
+              <option value="test">test (sk_test_…)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fRpm">Rate Limit (req/min)</label>
+            <input id="fRpm" type="number" min="0" max="10000" value="60" />
+            <div class="hint"><code>0</code> = unlimited</div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Allowed AI Models (leave all unchecked for any model)</label>
+          <div class="checks" id="fModels"></div>
+        </div>
+        <div class="field">
+          <label for="fNotes">Notes</label>
+          <input id="fNotes" type="text" placeholder="e.g. Prod backend key / pilot" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-secondary" onclick="closeDialog('keyDialog')">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="keyDialogSubmit">Generate Key</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- One-time Secret Reveal -->
+  <dialog id="revealDialog">
+    <div class="modal-head">
+      <h2>API Key Created — Copy It Now</h2>
+      <button type="button" class="btn btn-secondary btn-xs" onclick="closeDialog('revealDialog')">Done</button>
+    </div>
+    <div class="modal-body">
+      <div class="warn-box"><strong>Shown only once.</strong> Only the SHA-256 hash is stored on disk.</div>
+      <div class="field">
+        <label>Raw API Key (<span id="revClinic"></span>)</label>
+        <pre class="code" id="revKey"></pre>
+        <button type="button" class="btn btn-secondary btn-xs" style="margin-top:6px" onclick="copyText('revKey','Raw key copied.')">Copy raw key</button>
+      </div>
+      <div class="field">
+        <label>Paste into client backend <code>.env</code></label>
+        <pre class="code" id="revSnippet"></pre>
+        <button type="button" class="btn btn-secondary btn-xs" style="margin-top:6px" onclick="copyText('revSnippet','.env snippet copied.')">Copy .env line</button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-primary" onclick="closeDialog('revealDialog')">I Saved It Safely</button>
+    </div>
+  </dialog>
+
+  <!-- Admin Token Modal (only when SCRIBIN_ADMIN_TOKEN enabled) -->
+  <dialog id="authDialog">
+    <form id="authForm">
+      <div class="modal-head"><h2>Admin Sign In</h2></div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="adminTokenInput">SCRIBIN_ADMIN_TOKEN</label>
+          <input id="adminTokenInput" type="password" placeholder="Enter admin token" required />
+          <div class="hint">Stored in <code>sessionStorage</code> for this tab only.</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="submit" class="btn btn-primary">Unlock Console</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let availableModels = ["GENERAL_v2", "DC-22089_v4_dora"];
+    let lastLogs = [];
+    let autoRefreshTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+    function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+    function fmtDate(iso) { if (!iso) return "—"; const d = new Date(iso); return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleString(); }
+    function closeDialog(id) { $(id).close(); }
+    function showToast(msg) {
+      $("toast").textContent = msg; $("toast").classList.add("show");
+      clearTimeout(showToast._t); showToast._t = setTimeout(() => $("toast").classList.remove("show"), 2700);
+    }
+    async function copyText(id, msg) { await navigator.clipboard.writeText($(id).textContent); showToast(msg); }
+
+    function authHeaders(extra = {}) {
+      const tok = sessionStorage.getItem("scribin_admin_token") || "";
+      return tok ? { ...extra, Authorization: `Bearer ${tok}` } : { ...extra };
+    }
+    async function apiFetch(url, opts = {}) {
+      const res = await fetch(url, { ...opts, headers: authHeaders(opts.headers || {}) });
+      if (res.status === 401) { $("authDialog").showModal(); throw new Error("auth"); }
+      return res;
+    }
+
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        $(`pane-${btn.dataset.tab}`).classList.add("active");
+        if (btn.dataset.tab === "logs") loadLogs();
+        if (btn.dataset.tab === "usage") loadUsage();
+      });
+    });
+
+    function renderModelChecks(selected = []) {
+      const selSet = new Set(selected);
+      $("fModels").innerHTML = availableModels.map((m) =>
+        `<label><input type="checkbox" value="${esc(m)}" ${selSet.has(m) ? "checked" : ""} /> ${esc(m)}</label>`
+      ).join("");
+    }
+
+    async function loadEngineStatus() {
+      try {
+        const r = await apiFetch("/admin/engine-status");
+        if (!r.ok) return;
+        const d = await r.json();
+        $("engineDot").className = `dot ${d.status}`;
+        $("engineLabel").textContent = d.status === "online" ? "GPU: Online" : "GPU: Offline";
+      } catch (_) {}
+    }
+
+    async function loadMeta() {
+      const r = await apiFetch("/admin/api-keys/meta");
+      if (!r.ok) return;
+      const d = await r.json();
+      $("metaKeysFile").textContent = d.keys_file;
+      if (Array.isArray(d.available_models) && d.available_models.length) availableModels = d.available_models;
+      if (d.auth_protected) $("btnSignOut").style.display = "inline-flex";
+    }
+
+    async function loadKeys() {
+      const qs = new URLSearchParams({ q: $("keySearch").value.trim(), status: $("keyStatus").value });
+      const r = await apiFetch(`/admin/api-keys?${qs}`);
+      if (!r.ok) { $("keysBody").innerHTML = `<tr><td colspan="8" class="empty">Error HTTP ${r.status}</td></tr>`; return; }
+      const d = await r.json();
+      $("kActive").textContent = d.summary.active;
+      $("kTotalSub").textContent = `${d.summary.total} total keys`;
+      $("kRevoked").textContent = d.summary.revoked;
+      $("kClinics").textContent = d.summary.clinics;
+      $("kEnvSub").textContent = `${d.summary.env_managed} inline .env`;
+
+      if (!d.keys.length) {
+        $("keysBody").innerHTML = `<tr><td colspan="8" class="empty">No keys found. Click <strong>+ New API Key</strong> to create one.</td></tr>`;
+        return;
+      }
+      window._keysCache = d.keys;
+      $("keysBody").innerHTML = d.keys.map((k) => {
+        const statusBadge = k.active ? `<span class="badge b-ok">● Active</span>` : `<span class="badge b-err">● Revoked</span>`;
+        const srcBadge = k.source === "env" ? `<span class="badge b-warn">.env</span>` : `<span class="badge b-info">file</span>`;
+        const models = k.allowed_doctors.length
+          ? k.allowed_doctors.map((m) => `<span class="badge b-model">${esc(m)}</span>`).join("")
+          : `<span class="sub">All models</span>`;
+        const u = k.usage || {};
+        const actions = k.mutable
+          ? `<button class="btn btn-secondary btn-xs" onclick="openEditKey('${esc(k.key_id)}')">Edit</button>` +
+            (k.active
+              ? `<button class="btn btn-danger btn-xs" onclick="revokeKey('${esc(k.key_id)}','${esc(k.clinic_name)}')">Revoke</button>`
+              : `<button class="btn btn-secondary btn-xs" onclick="reactivateKey('${esc(k.key_id)}')">Reactivate</button>`) +
+            `<button class="btn btn-secondary btn-xs" onclick="deleteKey('${esc(k.key_id)}','${esc(k.clinic_name)}')" title="Remove record">🗑</button>`
+          : `<span class="sub">Migrate to file<br/>to edit/revoke</span>`;
+        return `<tr>
+          <td><div class="clinic-name">${esc(k.clinic_name)}</div><div class="sub mono">${esc(k.client_id)} · ${esc(k.tenant_slug)}</div>${k.notes ? `<div class="sub">${esc(k.notes)}</div>` : ""}</td>
+          <td><code>${esc(k.key_prefix)}</code><div class="sub">${esc(k.env)}</div></td>
+          <td><div style="display:flex;gap:4px;flex-wrap:wrap">${statusBadge}${srcBadge}</div>${k.revoked_at ? `<div class="sub">Revoked ${fmtDate(k.revoked_at)}</div>` : ""}</td>
+          <td><div>${fmtDate(k.created_at)}</div><div class="sub">Used: ${fmtDate(k.last_used_at)}</div></td>
+          <td>${models}</td>
+          <td>${k.rate_limit_rpm === 0 ? "Unlimited" : `${k.rate_limit_rpm} rpm`}</td>
+          <td><div><strong>${u.completed_jobs || 0}</strong> jobs · ${Number(u.audio_minutes || 0).toFixed(1)} min</div><div class="sub">Est. $${Number(u.estimated_bedrock_usd || 0).toFixed(3)}</div></td>
+          <td><div class="actions">${actions}</div></td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function loadLogs() {
+      const qs = new URLSearchParams({
+        event: $("logEvent").value,
+        failures_only: $("logFailOnly").checked ? "true" : "false",
+        q: $("logSearch").value.trim(),
+        limit: "250",
+      });
+      const r = await apiFetch(`/admin/api-logs?${qs}`);
+      if (!r.ok) return;
+      const d = await r.json();
+      lastLogs = d.logs || [];
+      const s = d.summary || {};
+      $("lTotal").textContent = s.total_events || 0;
+      $("lOk").textContent = s.ok_requests || 0;
+      $("lDenied").textContent = s.denied_requests || 0;
+      $("lPhi").textContent = s.phi_blocks || 0;
+      $("kFailRate").textContent = `${s.failure_rate_pct || 0}%`;
+      $("kReqSub").textContent = `${(s.ok_requests || 0) + (s.denied_requests || 0)} HTTP calls logged`;
+      const sb = Object.entries(s.status_breakdown || {}).map(([k,v]) => `${k}:${v}`).join(" · ");
+      $("lStatusBreak").textContent = sb || "No HTTP events yet";
+
+      if (!lastLogs.length) {
+        $("logsBody").innerHTML = `<tr><td colspan="6" class="empty">No matching audit log entries yet.</td></tr>`;
+        return;
+      }
+      $("logsBody").innerHTML = lastLogs.map((l) => {
+        const eb = l.event === "API_REQUEST" ? "b-ok" : l.event === "API_ACCESS_DENIED" ? "b-err" : l.event === "BEDROCK_BLOCKED_PHI" ? "b-purple" : "b-info";
+        const sc = l.status_code ? `<span class="badge ${Number(l.status_code) >= 400 ? "b-err" : "b-ok"}">${esc(l.status_code)}</span>` : "—";
+        const details = [l.model_id, l.reason, l.status].filter(Boolean).join(" · ") || (Object.keys(l.category_counts || {}).length ? JSON.stringify(l.category_counts) : "—");
+        return `<tr>
+          <td class="mono">${fmtDate(l.ts_utc)}</td>
+          <td><span class="badge ${eb}">${esc(l.event)}</span></td>
+          <td>${sc}</td>
+          <td class="mono">${esc(l.client_id || "—")}</td>
+          <td class="mono">${esc(l.method)} ${esc(l.endpoint)}</td>
+          <td class="sub" style="margin:0">${esc(details)}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function loadUsage() {
+      const m = $("usageMonth").value || "";
+      const r = await apiFetch(`/admin/usage${m ? `?month=${encodeURIComponent(m)}` : ""}`);
+      if (!r.ok) return;
+      const d = await r.json();
+      const t = d.totals || {};
+      $("uJobs").textContent = t.completed_jobs || 0;
+      $("uMins").textContent = Number(t.audio_minutes || 0).toFixed(1);
+      $("uStageB").textContent = t.stage_b_jobs || 0;
+      $("uCost").textContent = `$${Number(t.estimated_bedrock_usd || 0).toFixed(4)}`;
+      if (!d.tenants || !d.tenants.length) {
+        $("usageBody").innerHTML = `<tr><td colspan="7" class="empty">No completed billing events yet for this period.</td></tr>`;
+        return;
+      }
+      $("usageBody").innerHTML = d.tenants.map((x) => `<tr>
+        <td class="mono"><strong>${esc(x.tenant_slug)}</strong></td>
+        <td>${x.completed_jobs}</td>
+        <td>${Number(x.audio_minutes).toFixed(2)}</td>
+        <td>${x.stage_b_jobs}</td>
+        <td class="mono">${x.smart_review_tokens_in.toLocaleString()} / ${x.smart_review_tokens_out.toLocaleString()}</td>
+        <td class="mono">${x.structuring_tokens_in.toLocaleString()} / ${x.structuring_tokens_out.toLocaleString()}</td>
+        <td><strong>$${Number(x.estimated_bedrock_usd).toFixed(4)}</strong></td>
+      </tr>`).join("");
+    }
+
+    function openCreateKey() {
+      $("editKeyId").value = "";
+      $("keyDialogTitle").textContent = "Issue New Clinic API Key";
+      $("keyDialogSubmit").textContent = "Generate Key";
+      $("fClientId").disabled = false;
+      $("envWrap").style.display = "block";
+      $("keyForm").reset();
+      $("fRpm").value = "60";
+      renderModelChecks(["GENERAL_v2"]);
+      $("keyDialog").showModal();
+    }
+    function openEditKey(id) {
+      const k = (window._keysCache || []).find((x) => x.key_id === id);
+      if (!k) return;
+      $("editKeyId").value = id;
+      $("keyDialogTitle").textContent = `Edit Key — ${k.clinic_name}`;
+      $("keyDialogSubmit").textContent = "Save Changes";
+      $("fClinicName").value = k.clinic_name;
+      $("fClientId").value = k.client_id;
+      $("fClientId").disabled = true;
+      $("envWrap").style.display = "none";
+      $("fRpm").value = k.rate_limit_rpm;
+      $("fNotes").value = k.notes || "";
+      renderModelChecks(k.allowed_doctors || []);
+      $("keyDialog").showModal();
+    }
+    async function revokeKey(id, name) {
+      if (!confirm(`Revoke API key for "${name}"?\n\nRequests using this key will immediately get HTTP 401.`)) return;
+      const r = await apiFetch(`/admin/api-keys/${encodeURIComponent(id)}/revoke`, { method: "POST" });
+      if (r.ok) { showToast("Key revoked immediately."); loadKeys(); }
+      else showToast((await r.json().catch(()=>({}))).detail || "Revoke failed.");
+    }
+    async function reactivateKey(id) {
+      const r = await apiFetch(`/admin/api-keys/${encodeURIComponent(id)}/reactivate`, { method: "POST" });
+      if (r.ok) { showToast("Key reactivated."); loadKeys(); }
+    }
+    async function deleteKey(id, name) {
+      if (!confirm(`Delete hash record for "${name}" permanently?`)) return;
+      const r = await apiFetch(`/admin/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (r.ok) { showToast("Key record deleted."); loadKeys(); }
+    }
+
+    $("keyForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const editId = $("editKeyId").value;
+      const allowed_doctors = Array.from(document.querySelectorAll("#fModels input:checked")).map((c) => c.value);
+      if (editId) {
+        const r = await apiFetch(`/admin/api-keys/${encodeURIComponent(editId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            clinic_name: $("fClinicName").value.trim(),
+            rate_limit_rpm: Number($("fRpm").value || 0),
+            allowed_doctors,
+            notes: $("fNotes").value.trim(),
+          }),
+        });
+        if (!r.ok) { showToast((await r.json().catch(()=>({}))).detail || "Update failed."); return; }
+        closeDialog("keyDialog"); showToast("Key updated live."); loadKeys(); return;
+      }
+      const r = await apiFetch("/admin/api-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clinic_name: $("fClinicName").value.trim(),
+          client_id: $("fClientId").value.trim(),
+          env: $("fEnv").value,
+          rate_limit_rpm: Number($("fRpm").value || 0),
+          allowed_doctors,
+          notes: $("fNotes").value.trim(),
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { showToast(d.detail || "Could not create key."); return; }
+      closeDialog("keyDialog");
+      $("revClinic").textContent = `${d.record.clinic_name} (${d.record.client_id})`;
+      $("revKey").textContent = d.raw_key;
+      $("revSnippet").textContent = d.env_snippet_client;
+      $("revealDialog").showModal();
+      loadKeys();
+    });
+
+    $("btnOpenCreate").addEventListener("click", openCreateKey);
+    $("btnRefreshKeys").addEventListener("click", () => { loadKeys(); loadLogs(); });
+    $("btnRefreshLogs").addEventListener("click", loadLogs);
+    $("btnRefreshUsage").addEventListener("click", loadUsage);
+    $("btnClearMonth").addEventListener("click", () => { $("usageMonth").value = ""; loadUsage(); });
+    $("usageMonth").addEventListener("change", loadUsage);
+    $("enginePill").addEventListener("click", loadEngineStatus);
+    $("keySearch").addEventListener("input", loadKeys);
+    $("keyStatus").addEventListener("change", loadKeys);
+    $("logSearch").addEventListener("input", loadLogs);
+    $("logEvent").addEventListener("change", loadLogs);
+    $("logFailOnly").addEventListener("change", loadLogs);
+    $("logAutoRefresh").addEventListener("change", (e) => {
+      if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+      if (e.target.checked) autoRefreshTimer = setInterval(loadLogs, 10000);
+    });
+    $("btnExportLogs").addEventListener("click", () => {
+      const header = ["ts_utc","event","status_code","client_id","method","endpoint","model_id","reason"];
+      const rows = [header.join(",")].concat(lastLogs.map((l) =>
+        header.map((h) => `"${String(l[h] ?? "").replace(/"/g, '""')}"`).join(",")
+      ));
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([rows.join("\n")], { type: "text/csv" }));
+      a.download = `scribinai_api_logs_${new Date().toISOString().slice(0,10)}.csv`;
+      a.click();
+    });
+    $("btnDownloadGuide").addEventListener("click", async () => {
+      const r = await apiFetch("/admin/docs/clinic-guide");
+      if (!r.ok) { showToast("Guide unavailable."); return; }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([await r.text()], { type: "text/markdown" }));
+      a.download = "SCRIBINAI_CLINIC_API_INTEGRATION_GUIDE.md";
+      a.click();
+    });
+    $("authForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      sessionStorage.setItem("scribin_admin_token", $("adminTokenInput").value.trim());
+      closeDialog("authDialog");
+      boot();
+    });
+    $("btnSignOut").addEventListener("click", () => {
+      sessionStorage.removeItem("scribin_admin_token");
+      location.reload();
+    });
+
+    async function boot() {
+      try {
+        await loadMeta();
+        await Promise.all([loadKeys(), loadLogs(), loadUsage(), loadEngineStatus()]);
+      } catch (_) {}
+    }
+    boot();
+  </script>
+</body>
+</html>

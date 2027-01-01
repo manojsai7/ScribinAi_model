@@ -1336,8 +1336,8 @@ def get_tenant_templates(
     client: ApiClient = Depends(require_api_client),
 ):
     """List built-in templates merged with ONLY available custom templates for (tenant_slug, doctor_id)."""
-    if doctor_id.strip():
-        client.check_doctor_allowed(doctor_id.strip())
+    # Note: templates are strictly tenant-isolated via TENANT_TEMPLATES_ROOT/<tenant_slug>/<doctor_folder>.
+    # `allowed_doctors` on the API key governs ASR model selection (e.g. GENERAL_v2), not clinic doctor template folders.
     merged: Dict[str, Dict[str, Any]] = {}
     for item in list_templates(TEMPLATES_DIR):
         tid = str(item.get("template_id") or "")
@@ -1364,8 +1364,6 @@ async def upload_template(
     doctor_id: str = Form(""),
     client: ApiClient = Depends(require_api_client),
 ):
-    if doctor_id.strip():
-        client.check_doctor_allowed(doctor_id.strip())
     suffix = Path(file.filename or "").suffix.lower()
     if suffix != ".docx":
         raise HTTPException(status_code=400, detail="Custom templates must be uploaded as .docx files.")

@@ -1699,6 +1699,10 @@ def download_document(
     )
 
 
+from pipeline.internal_admin_router import router as internal_admin_router
+
+app.include_router(internal_admin_router)
+
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

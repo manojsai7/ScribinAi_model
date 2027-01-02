@@ -1584,16 +1584,17 @@ def structure_clinical_transcript(
                     "reason": "phi_residual_detected",
                     "original": bedrock_err,
                 })
-                if phi_vault is not None and getattr(phi_vault, "audit", None) is not None:
-                    try:
-                        phi_vault.audit.log_event(
-                            "BEDROCK_BLOCKED_PHI",
-                            session_id=phi_session_id,
-                            categories=sorted(residual_phi),
-                            meta={"model_id": bedrock_model_id, "template_id": template_id, "stage": "structurer"},
-                        )
-                    except Exception:
-                        pass
+                vault.audit_logger.log_event(
+                    "BEDROCK_BLOCKED_PHI",
+                    session_id,
+                    category_counts={c: 1 for c in sorted(residual_phi)},
+                    meta={
+                        "reason": "phi_residual_detected",
+                        "model_id": bedrock_model_id,
+                        "template_id": spec.template_id,
+                        "status": "blocked_residual_phi",
+                    },
+                )
                 use_bedrock = False
 
         fake_llm = os.environ.get("SCRIBIN_FAKE_LLM", "").strip().lower() in ("1", "true", "yes")
@@ -1739,6 +1740,18 @@ def structure_clinical_transcript(
                     repair_residual = set(detect_residual_phi(json.dumps(redacted_uncovered, ensure_ascii=False)))
                     repair_residual.update(detect_residual_phi(json.dumps(redacted_issues, ensure_ascii=False)))
                     if repair_residual:
+                        vault.audit_logger.log_event(
+                            "BEDROCK_BLOCKED_PHI",
+                            session_id,
+                            category_counts={c: 1 for c in sorted(repair_residual)},
+                            meta={
+                                "reason": "phi_residual_detected",
+                                "model_id": model_used,
+                                "template_id": spec.template_id,
+                                "repair_pass": True,
+                                "status": "blocked_residual_phi",
+                            },
+                        )
                         raise RuntimeError(f"phi_residual_detected:{','.join(sorted(repair_residual))}")
                     repair_prompt = (
                         usr_p

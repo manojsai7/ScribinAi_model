@@ -1336,6 +1336,8 @@ def get_tenant_templates(
     client: ApiClient = Depends(require_api_client),
 ):
     """List built-in templates merged with ONLY available custom templates for (tenant_slug, doctor_id)."""
+    # Note: templates are strictly tenant-isolated via TENANT_TEMPLATES_ROOT/<tenant_slug>/<doctor_folder>.
+    # `allowed_doctors` on the API key governs ASR model selection (e.g. GENERAL_v2), not clinic doctor template folders.
     merged: Dict[str, Dict[str, Any]] = {}
     for item in list_templates(TEMPLATES_DIR):
         tid = str(item.get("template_id") or "")
@@ -1377,7 +1379,9 @@ async def upload_template(
         cleaned_bytes, scrub_notes = scrub_docx_template_bytes(data)
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid .docx archive.") from exc
-    target = eff_dir / safe_name
+    target = (eff_dir / safe_name).resolve()
+    if not target.is_relative_to(eff_dir.resolve()):
+        raise HTTPException(status_code=400, detail="Invalid template filename.")
     _atomic_write_bytes(target, cleaned_bytes)
     _cached_introspect.cache_clear()
 
@@ -1453,8 +1457,10 @@ async def upload_prior_doc(
     tenant_prior = _get_prior_store(client)
     tenant_prior.store_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", Path(file.filename or f"prior{suffix}").name)
-    saved_path = tenant_prior.store_dir / safe_name
-    saved_path.write_bytes(data)
+    saved_path = (tenant_prior.store_dir / safe_name).resolve()
+    if not saved_path.is_relative_to(tenant_prior.store_dir.resolve()):
+        raise HTTPException(status_code=400, detail="Invalid prior document filename.")
+    _atomic_write_bytes(saved_path, data)
 
     parsed = tenant_prior.add_file(saved_path, doc_id=doc_id.strip() or None)
     _log_api_event(client, "/api/prior-docs/upload", "POST", "ok")

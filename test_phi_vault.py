@@ -514,5 +514,75 @@ def test_phi_vault_hardened_phones_bare_names_and_residual_check(tmp_path):
     assert detect_residual_phi("SSN 123-45-6789") == ["SSN"]
 
 
+def test_phi_vault_18_id_asr_lowercase_and_missing_id_hardening(tmp_path):
+    from pipeline.phi_vault import detect_residual_phi
+
+    vault = PhiVault(log_path=tmp_path / "audit.jsonl")
+    sid = vault.create_session()
+    txt = (
+        "Patient Name: Elena Morales\n"
+        "elena arrived with her husband Carlos. mr. ortiz reviewed the chart.\n"
+        "Born january 5, 1940, seen 12.05.2026 and 5th of march 2025.\n"
+        "Patient is 92. Also documented as ninety-two-year-old and 93F.\n"
+        "Lives at 123 oak street apt 4b, miami, florida 33101.\n"
+        "Fax: 3055551234. SSN 123 45 6789 and 123.45.6789.\n"
+        "Med Rec #987654, Encounter #445566, FIN #778899, WC #WC-2026-881.\n"
+        "Prior Auth #PA-123456, Accession #ACC-9911, Implant #IMP-5544.\n"
+        "Vehicle 1HGCM82633A123456, Passport #A9876543, Aetna ID AET123456.\n"
+        "Server fe80::1 and 2001:db8::8a2e:370:7334.\n"
+        "Exam: Spurling positive, Hoffmann negative, pain 6-7/10, strength 5-/5, "
+        "CPT 22551, patient may return, strength may 5/5."
+    )
+    red, _, _ = vault.redact_text(sid, txt)
+    must_redact = (
+        "Elena Morales", "elena", "Carlos", "ortiz",
+        "january 5, 1940", "12.05.2026", "5th of march 2025",
+        "92", "ninety-two-year-old", "93F",
+        "123 oak street apt 4b", "miami, florida", "33101",
+        "3055551234", "123 45 6789", "123.45.6789",
+        "987654", "445566", "778899", "WC-2026-881",
+        "PA-123456", "ACC-9911", "IMP-5544",
+        "1HGCM82633A123456", "A9876543", "AET123456",
+        "fe80::1", "2001:db8::8a2e:370:7334",
+    )
+    for raw in must_redact:
+        assert raw not in red, f"PHI leaked {raw!r} in:\n{red}"
+
+    must_preserve = (
+        "Spurling", "Hoffmann", "6-7/10", "5-/5", "22551", "patient may return", "may 5/5",
+    )
+    for clin in must_preserve:
+        assert clin in red, f"Clinical text wrongly redacted {clin!r} in:\n{red}"
+
+    assert detect_residual_phi(red) == []
+    assert "IPV6" in detect_residual_phi("addr fe80::1")
+    assert "VIN" in detect_residual_phi("car 1HGCM82633A123456")
+    assert "OTHER_ID" in detect_residual_phi("Prior Auth #PA-123456")
+    assert "SSN" in detect_residual_phi("ssn 123 45 6789")
+    assert vault.rehydrate(sid, red) == txt
+
+
+def test_phi_vault_non_person_relative_words_not_redacted(tmp_path):
+    vault = PhiVault(log_path=tmp_path / "audit.jsonl")
+    sid = vault.create_session()
+    txt = "Wife present at visit. Father deceased. Mother healthy. Spouse works locally."
+    red, _, _ = vault.redact_text(sid, txt)
+    for word in ("present", "deceased", "healthy", "works"):
+        assert word in red, f"Non-name word wrongly redacted {word!r}: {red}"
+
+
+def test_phi_audit_logger_accepts_api_access_denied_and_status_code(tmp_path):
+    log_path = tmp_path / "audit.jsonl"
+    vault = PhiVault(log_path=log_path)
+    entry = vault.audit_logger.log_event(
+        "API_ACCESS_DENIED",
+        "auth_guard",
+        meta={"endpoint": "/v1/jobs", "method": "GET", "status_code": 401},
+    )
+    assert entry["event"] == "API_ACCESS_DENIED"
+    assert entry["meta"]["status_code"] == 401
+
+
+
 
 
